@@ -1,5 +1,6 @@
 // The page: Status, Control Room, Processor, System (docs/web/REDESIGN-2026-11.md,
-// phases 1 to 3).
+// phases 1 to 3). For a browser the device let in without a login (its
+// --open-monitor; role.mjs), the Control Room alone.
 // This file owns the state, the events and everything that talks to the
 // device. The tabs are drawn by the view-*.mjs modules, which are pure
 // (state in, HTML out); the testable logic is in the modules beside them.
@@ -13,7 +14,8 @@ import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, devi
 import { confirmDialog, passwordProblem, actionNote, bundlePath, BUNDLE_FILE } from './actions.mjs';
 import { reduceMonitor, Overlay, patchKeys, monitorValues, MonitorSender, setPatch, patchKey, soloPress, mutePress, setLabels, controlRoom, safetyNotes, clampLevel, clampTrim, clampMax,
   monitorOffered, monitorKind, readGroups, saveGroups, addGroup, removeGroup, peakText, dbWords, MONITOR_POLL_MS, DRAG_DB_PER_PX, KEY_STEP_DB, BUTTON_STEP_DB, TRIM_STEP_DB } from './monitor.mjs';
-import { controlRoomView } from './view-control.mjs';
+import { controlRoomView, controlUnavailableView } from './view-control.mjs';
+import { pageRole, operatorRole, tabsShown, settleTab } from './role.mjs';
 import { LiveQueue } from './live.mjs';
 import { History } from './history.mjs';
 import { delaysFromDistances, parseDistance } from './align.mjs';
@@ -64,6 +66,11 @@ const logLive = {all: '', stack: '', usb: ''};
 let health = null;
 // A sign-in problem (401, 403, 429) seen on the last health read or request; null otherwise.
 let access = null;
+// 'operator', or 'monitor' for a browser the device let in without a login
+// (role.mjs): then the page shows the Control Room alone and asks the device
+// for nothing but health, meters and the monitor, since any other route
+// would answer 401 and make the browser ask for a password.
+let role = 'operator';
 // The engine's meter taps: the last window, when it was read, and a hold per row.
 let meterBody = null, meterAt = 0, meterBusy = false, meterShown = null;
 const holds = {computer: new MeterHold(), 'to-network': new MeterHold(), 'from-network': new MeterHold()};
@@ -175,7 +182,7 @@ const monitorFlag = () => monitorEngine(health);
 /** Every edit: compile in the fixed shape and, when the running preset has
  *  the same shape, hand the numbers to the engine through the queue. */
 async function scheduleLive() {
-  if (!health) return;
+  if (!health || !operatorRole(role)) return;
   if (gate(liveState(health, null)).state !== 'live') { liveQueue.cancel(); return; }
   let compiled;
   // At the rate the engine runs: an artifact for another rate is refused by it.
@@ -613,7 +620,7 @@ function runAction(kind) {
 }
 
 function startApplyPolling() {
-  if (applyPoll) return;
+  if (applyPoll || !operatorRole(role)) return;
   const tick = async () => {
     try { applyStatus = await fetchApplyStatus(); }
     catch (e) {
@@ -640,7 +647,7 @@ function stopApplyPolling() { clearInterval(applyPoll); applyPoll = null; }
 function settleWaiters(outcome) { const waiting = applyWaiters; applyWaiters = []; waiting.forEach(done => done(outcome)); return waiting.length > 0; }
 
 async function loadLogs() {
-  if (!health || logBusy) return;
+  if (!health || logBusy || !operatorRole(role)) return;
   logBusy = true; render();
   const service = logService;
   try { logLive[service] = await fetchLogs(service, 200); }
@@ -757,6 +764,7 @@ function refocus(key) {
 
 function render() {
   renderQueued = false;
+  tab = settleTab(role, tab);
   endEqDrag(true);
   eqObserver?.disconnect();
   const key = $('#view').contains(document.activeElement) || $('#eq-dialog').contains(document.activeElement) ? focusKey(document.activeElement) : null;
@@ -801,8 +809,9 @@ for (const type of ['pointerup', 'pointercancel']) document.addEventListener(typ
 /** Everything outside the tab's own view: header, notices, the change bar. */
 let lastNoticesHtml = null;
 function renderChrome() {
-  const crTab = document.querySelector('[data-tab="control"]');
-  if (crTab) crTab.hidden = !monitorOffered(health);
+  const shown = tabsShown(role, monitorOffered(health));
+  for (const button of document.querySelectorAll('[data-tab]')) button.hidden = !shown.includes(button.dataset.tab);
+  $('#signin').hidden = operatorRole(role);
   const pill = $('#pill'), state = pillState(health, access);
   $('#pill-text').textContent = state.text;
   pill.dataset.state = state.state; pill.title = state.title;
@@ -827,7 +836,7 @@ function renderBar() {
   const state = changeBar({connected: Boolean(health), applyAvailable: profileChoices(health).available, live: effectiveLive(), changes: changes(), fresh,
     outage: terms().outage, running: health ? deviceModeLabel(health) : null});
   // A preset that is simply not the running one is said where presets are edited, not on every tab.
-  const open = state.kind !== 'none' && !(state.kind === 'not-running' && tab !== 'processor');
+  const open = operatorRole(role) && state.kind !== 'none' && !(state.kind === 'not-running' && tab !== 'processor');
   const status = applyStatus || health?.apply || null, working = busyNow();
   const html = !open ? '' : `<div class="bar-inner kind-${state.kind}"><div role="status"><span><strong>${esc(state.text)}</strong> ${esc(state.detail)}</span>
       ${working ? `<span class="muted">${esc(applyLine(status))}</span>` : liveLine ? `<span class="warn-text">${esc(liveLine)}</span>` : ''}</div>
@@ -911,17 +920,24 @@ async function refreshMonitor() {
     }
   } finally { monitorReading = false; }
   if (tab === 'control') {
-    if (monitor && !monitor.available) { toast(`The Control Room is not available: ${monitor.reason || 'the device did not say why'}`); tab = 'status'; render(); }
+    // The monitor role has nowhere else to go: the tab says it is not available.
+    if (monitor && !monitor.available && operatorRole(role)) { toast(`The Control Room is not available: ${monitor.reason || 'the device did not say why'}`); tab = 'status'; render(); }
     else renderControl();
   } else if (tab === 'system') renderLive();
 }
-setInterval(() => { if (tab === 'control' && health && !document.hidden) refreshMonitor(); }, MONITOR_POLL_MS);
+setInterval(() => { if (tab === 'control' && monitorOffered(health) && !document.hidden) refreshMonitor(); }, MONITOR_POLL_MS);
 
 function controlHtml() {
+  if (!operatorRole(role) && (!monitorOffered(health) || (monitor && !monitor.available))) {
+    crModel = null;
+    return controlUnavailableView(monitorOffered(health) ? monitor.reason : health?.control?.monitor?.reason || '');
+  }
   if (!monitor?.available) { crModel = null; return '<p class="muted">Reading the Control Room from the device…</p>'; }
-  crModel = controlRoom({model: monitor, values: monitorValues(monitor, overlay), labels: setLabels(monitor.sets, presetForLiveProfile(health)?.document),
+  // The monitor role reads no presets: the labels are the device's own.
+  const operator = operatorRole(role);
+  crModel = controlRoom({model: monitor, values: monitorValues(monitor, overlay), labels: setLabels(monitor.sets, operator ? presetForLiveProfile(health)?.document : null),
     meters: freshMeters()?.['to-network'] || null, keysOpen: crKeys, refOpen: crRefOpen, groups: crGroups, groupEdit: crGroupEdit, busy: busyNow(),
-    preMeters: Boolean(freshPre()), overview: prefs.overview});
+    preMeters: Boolean(freshPre()), overview: prefs.overview, canStore: operator});
   return controlRoomView(crModel);
 }
 
@@ -1014,7 +1030,7 @@ function setLevel(c, value, options) {
 
 /** A reference level and note, root's: a request to the applier, followed to its receipt. */
 async function storeReference(c, levelDb, note) {
-  if (!c || monitor?.limits.lock) return;
+  if (!c || monitor?.limits.lock || !operatorRole(role)) return;
   if (/[^\x20-\x7E]|["\\]/.test(note) || note.length > 64) { toast('A note is at most 64 plain characters, without quotes or backslashes.'); renderControl(); return; }
   applyBusy = true; renderControl();
   try {
@@ -1028,6 +1044,7 @@ async function storeReference(c, levelDb, note) {
 
 /** Level safety, root's: a request to the applier, followed to its receipt. */
 async function changeLimits(fields) {
+  if (!operatorRole(role)) return;
   applyBusy = true; safetyNote = {text: 'Asking the device…', tone: 'busy'}; render();
   try {
     const result = await requestMonitorLimits(fields);
@@ -1483,7 +1500,7 @@ document.addEventListener('click', event => {
   for (const menu of document.querySelectorAll('details.menu[open]')) if (!menu.contains(event.target) || event.target.closest('.menu-items button')) menu.open = false;
   const b = event.target.closest('button');
   if (!b || b.disabled) return;
-  if (b.dataset.tab) { tab = b.dataset.tab; if (tab === 'control' || tab === 'system') refreshMonitor(); render(); return; }
+  if (b.dataset.tab) { tab = settleTab(role, b.dataset.tab); if (tab === 'control' || tab === 'system') refreshMonitor(); render(); return; }
   if (b.dataset.cr) { controlClick(b.dataset.cr, event); return; }
   if (b.dataset.ptab) { ptab = b.dataset.ptab; render(); return; }
   if (b.dataset.bar) { ({discard: discardChanges, keep: keepLive, apply: () => applyDraft(), 'save-as': () => applyDraft({saveAs: true}), save: saveOnly})[b.dataset.bar](); return; }
@@ -1583,28 +1600,36 @@ async function pollHealth() {
   access = null;
   const next = read.health, wasConnected = Boolean(health), before = JSON.stringify(health?.profile);
   health = next;
+  const wasRole = role;
+  role = pageRole(next, role);
+  // The monitor role reads no presets and follows no Apply (role.mjs).
+  const operator = operatorRole(role);
   if (!wasConnected && next) {
     if (rebootRequested) { rebootRequested = false; actionLocal = null; toast('The Pi is back.'); }
-    await adoptStore(piStore());
-    followLivePreset(next);
+    if (operator) { await adoptStore(piStore()); followLivePreset(next); } else render();
   } else if (wasConnected && !next) {
-    toast(shutdownRequested ? 'The device has powered off. When its lights stop, unplug the USB cable, then the network cable.'
+    toast(!operator ? 'Lost the device. The Control Room comes back when it answers again.'
+      : shutdownRequested ? 'The device has powered off. When its lights stop, unplug the USB cable, then the network cable.'
       : rebootRequested ? 'The Pi is rebooting. This page reconnects by itself when it answers again; your draft is still here.'
       : 'Lost the device. Your draft is still here; presets are back in this browser.');
     shutdownRequested = false; meterShown = null;
     await adoptStore(browserStore(storageKey));
-  } else if (next && before !== JSON.stringify(next.profile)) {
+  } else if (role !== wasRole) {
+    // Signed in or out without a reload: what the page reads follows the role.
+    if (operator) { await adoptStore(piStore()); followLivePreset(next); }
+    else { stopApplyPolling(); liveQueue.cancel(); render(); }
+  } else if (next && operator && before !== JSON.stringify(next.profile)) {
     // The running preset changed (from here or elsewhere): the list of presets may have too.
     try { await presetStore.refresh(); } catch { /* the next poll tries again */ }
     followLivePreset(next);
   }
-  if (next?.apply && !applyPoll) {
+  if (next?.apply && !applyPoll && operator) {
     applyStatus = null; // the snapshot is the truth while nothing of ours is running
     if (next.apply.inFlight || next.apply.pending) startApplyPolling();
   }
   if (!next) { liveQueue.cancel(); liveLastSent = null; sender.cancel(); overlay.clear(); monitor = null; }
   // The Control Room is drawn only while the device offers it.
-  if (tab === 'control' && !monitorOffered(next)) { tab = 'status'; render(); }
+  if (tab === 'control' && !monitorOffered(next) && operator) { tab = 'status'; render(); }
   if (tab === 'system' && monitorKind(next, 'monitor-limits')) refreshMonitor();
   // Self-heal: the engine runs something other than what this page last
   // sent, and nothing is pending or in flight: send the draft again.

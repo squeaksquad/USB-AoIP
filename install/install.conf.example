@@ -88,6 +88,15 @@ PTP_SANDBOX=0
 #    leader".
 PTP_STATE=0
 
+# --- The page -------------------------------------------------------------
+# 0: every route of the page needs a login. 1: anyone who can reach the page
+#    on the management network uses the Control Room without one (level,
+#    mute, dim, solo, Listen as, speaker set; the level stops at the maximum
+#    set under Level safety) and reads the device's status and meters; all
+#    else still needs a login, through the page's Sign in link.
+#    docs/web/ACCESS.md, "Open monitor access".
+MONITOR_OPEN=0
+
 # --- Kernel --------------------------------------------------------------
 # The kernel release the gadget modules are built for and the unit is held
 # on. The patches in kernel/ apply to 6.18.34 through 6.18.49; every

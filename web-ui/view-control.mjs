@@ -8,6 +8,7 @@
 // (data-x, data-y) and every meter level (by id). No inline styles.
 import { esc, pressed, disabledAttr } from './ui.mjs';
 import { dbWords } from './monitor.mjs';
+import { SIGNIN_PATH } from './role.mjs';
 
 const cr = (...parts) => `data-cr="${esc(parts.join(';'))}"`;
 
@@ -33,7 +34,9 @@ function card(c) {
   const subs = !c.subs ? '' : `<button type="button" class="cr-subs${c.subs.on ? '' : ' off'}" ${cr('subs')} ${pressed(c.subs.on)}
       title="${c.subs.on ? 'The subwoofers are playing. Click to mute them; their bass is not sent to the main speakers.' : 'The subwoofers are muted, and their bass is not sent to the main speakers. Click to turn them on.'}"
       aria-label="${c.subs.on ? 'Subwoofers on. Mute the subwoofers; their bass is not sent to the main speakers.' : 'Subwoofers off: muted, their bass is not sent to the main speakers. Turn them on.'}">${c.subs.on ? 'Subwoofers on' : 'Subwoofers off'}</button>`;
-  const refFields = !c.refOpen ? '' : c.locked
+  const refFields = !c.refOpen ? '' : !c.canStore
+    ? `<span class="muted">Reference ${esc(dbWords(c.ref))}${c.note ? ` · ${esc(c.note)}` : ''}.</span>`
+    : c.locked
     ? `<span class="muted">Reference ${esc(dbWords(c.ref))}${c.note ? ` · ${esc(c.note)}` : ''}. The reference is locked on the System tab.</span>`
     : `<span class="muted">Reference</span><input type="text" inputmode="decimal" class="cr-num cr-ref" data-m="ref" data-v="${esc(k)}" value="${esc(dbWords(c.ref))}" aria-label="${esc(t)} reference level in dB" ${disabledAttr(c.busy)}>
       <input type="text" class="cr-note" data-m="note" data-v="${esc(k)}" value="${esc(c.note)}" maxlength="64" placeholder="What it measures, e.g. 79 dB SPL" aria-label="What the ${esc(t)} reference measures" ${disabledAttr(c.busy)}>`;
@@ -54,7 +57,7 @@ function card(c) {
         <button type="button" class="cr-dim" ${cr('dim', k)} ${pressed(c.dim)}>Dim</button>
         <button type="button" class="cr-mute" ${cr('mute', k)} ${pressed(c.mute)}>Mute</button>
         <button type="button" ${cr('to-ref', k)} aria-label="Go to the reference level, ${esc(dbWords(c.ref))}" title="Go to the reference level, ${esc(dbWords(c.ref))}">Ref</button>
-        ${c.locked ? '' : `<button type="button" class="cr-set" ${cr('set-ref', k)} aria-label="Store ${esc(dbWords(c.level))} as the reference for ${esc(t)}" title="Store ${esc(dbWords(c.level))} as the reference for ${esc(t)}" ${disabledAttr(c.busy)}>Set</button>`}
+        ${c.locked || !c.canStore ? '' : `<button type="button" class="cr-set" ${cr('set-ref', k)} aria-label="Store ${esc(dbWords(c.level))} as the reference for ${esc(t)}" title="Store ${esc(dbWords(c.level))} as the reference for ${esc(t)}" ${disabledAttr(c.busy)}>Set</button>`}
       </div>
     </div>
     <div class="cr-side">
@@ -117,9 +120,21 @@ export function controlRoomView(C) {
       <span class="muted cr-keys-note">They work while the Control Room has the keyboard focus (click anywhere on it first) and not while you are typing in a field.</span></div>` : ''}
     ${C.refused ? `<p class="banner warn" role="status"><strong>Warning:</strong> The device refused the last change and kept what it had: ${esc(C.refused)}</p>` : ''}
   </section>`;
-  if (C.empty) return `${head}<p class="muted">This preset has no speaker sets or headphones, so there is nothing to control. Add one on Processor.</p>`;
+  if (C.empty) return `${head}<p class="muted">This preset has no speaker sets or headphones, so there is nothing to control.${C.canStore ? ' Add one on Processor.' : ''}</p>`;
   return `${head}
     <div class="cr-cards${C.several || C.cards.length > 2 ? ' grid' : ''}">${C.cards.map(card).join('')}</div>
     ${setSwitch(C)}
     ${C.rooms.map(r => room(C, r)).join('')}`;
+}
+
+/**
+ * The monitor role's Control Room when the device does not offer it (the
+ * Dante service down, no monitor in the running preset): a sentence, the
+ * device's reason when it gave one, and the way in for an operator.
+ */
+export function controlUnavailableView(reason = '') {
+  return `<section class="cr-header" aria-label="Control Room">
+    <p><strong>The Control Room is not available right now.</strong>${reason ? ` <span class="muted">${esc(reason)}</span>` : ''}</p>
+    <p class="muted">It comes back by itself when the device offers it again. To change anything else on the device, <a href="${SIGNIN_PATH}">sign in</a>.</p>
+  </section>`;
 }

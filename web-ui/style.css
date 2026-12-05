@@ -81,6 +81,7 @@ body.big .dense button, body.big .dense input { min-height: 0; }
 .pill[data-state="warn"] { border-color: var(--bad); }
 .pill[data-state="warn"] i { background: var(--bad); }
 .pill[data-state="unknown"] i { background: var(--warn); }
+.topbar .signin { font-size: 13px; font-weight: 600; }
 main { max-width: 1280px; margin: 0 auto; padding: 20px 24px 32px; display: flex; flex-direction: column; gap: 16px; }
 #view { display: flex; flex-direction: column; gap: 16px; }
 .page-notices { display: flex; flex-direction: column; gap: 8px; }

@@ -61,7 +61,7 @@ KEEPALIVE_TARGETS DEVICE_NAME USB_MANUFACTURER USB_SERIAL USB_VID USB_PID USB_UD
 DANTE_RATES DANTE_DEVICE_ID DANTE_STATE_ID KERNEL_PIN"
 # Keys added after the first release of this file: absent from an older
 # install.conf they take these values, which are the behaviour it had.
-optional_keys="WEB_BIND= WEB_TLS=off WEB_TLS_CERT= WEB_TLS_KEY= PTP_SANDBOX=0 PTP_STATE=0"
+optional_keys="WEB_BIND= WEB_TLS=off WEB_TLS_CERT= WEB_TLS_KEY= PTP_SANDBOX=0 PTP_STATE=0 MONITOR_OPEN=0"
 optional_names=$(for k in $optional_keys; do printf '%s ' "${k%%=*}"; done)
 clock_dir=/run/usb16x16-statime
 clock_state_file=/run/usb16x16-clock/port-state
@@ -90,7 +90,7 @@ check_key() {
     WEB_BIND)          [[ -z $v || $v =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] ;;
     WEB_TLS)           [[ $v =~ ^(self-signed|provided|off)$ ]] ;;
     WEB_TLS_CERT|WEB_TLS_KEY) [[ -z $v || ( $v =~ ^/[A-Za-z0-9/_.-]+$ && $v != *..* ) ]] ;;
-    PTP_SANDBOX|PTP_STATE) [[ $v =~ ^[01]$ ]] ;;
+    PTP_SANDBOX|PTP_STATE|MONITOR_OPEN) [[ $v =~ ^[01]$ ]] ;;
     *) return 1 ;;
   esac
 }
@@ -598,7 +598,9 @@ setup_tls() {
       args="--tls-cert $dir/web.crt --tls-key $dir/web.key" ;;
   esac
   [ -z "$WEB_BIND" ] || args="$args --bind $WEB_BIND"
-  printf '# Written by install.sh from install.conf (WEB_TLS, WEB_BIND).\nUSB_AOIP_WEB_ARGS=%s\n' "${args# }" > /etc/usb-aoip/web.env
+  # MONITOR_OPEN=1: the Control Room without a login (docs/web/ACCESS.md, "Open monitor access").
+  [ "$MONITOR_OPEN" = 0 ] || args="$args --open-monitor"
+  printf '# Written by install.sh from install.conf (WEB_TLS, WEB_BIND, MONITOR_OPEN).\nUSB_AOIP_WEB_ARGS=%s\n' "${args# }" > /etc/usb-aoip/web.env
   chmod 644 /etc/usb-aoip/web.env
 }
 
