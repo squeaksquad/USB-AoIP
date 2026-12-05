@@ -190,6 +190,7 @@ refused WEB_TLS 'yes'
 refused WEB_BIND 'localhost; id'
 refused PTP_SANDBOX '2'
 refused PTP_STATE 'yes'
+refused MONITOR_OPEN 'yes'
 { cat "$repo/install/test/fresh-unit.conf"; echo "NOT_A_KEY=1"; } > "$tmp/bad.conf"
 "$repo/install/install.sh" render --root "$tmp/bad" --config "$tmp/bad.conf" >/dev/null 2>&1 && bad "config: an unknown key was accepted"
 [ $fail = $before ] && ok "config: bad values and unknown keys are refused"

@@ -25,6 +25,13 @@ the Dante owner polls, validates and clamps to the limits only the applier
 writes (monitor-limits in its state directory). docs/web/MONITOR-FILES.md has
 the three files; docs/web/ACCESS.md, "The monitor path", the reasons.
 
+Open monitor access (1.10.0, --open-monitor, off by default): a request with
+no Authorization header may still read the page, /api/health, /api/meters and
+/api/monitor and send POST /api/monitor, so anyone on the network can work the
+Control Room without signing in. Everything else still asks for a login, and
+GET /signin is how an operator gets the browser to send one.
+docs/web/ACCESS.md, "Open monitor access".
+
 Design constraints this file honours:
 
   * One collector thread owns every Pi read. HTTP handlers copy a cached
@@ -39,7 +46,8 @@ Design constraints this file honours:
     the Dante owner writes.
   * Runs unprivileged. Nothing here needs root and nothing here is given it;
     the request is a file, and the privilege lives in usb16x16-apply.
-  * HTTP Basic auth guards every route. Verifying a password costs a real KDF,
+  * HTTP Basic auth guards every route (with --open-monitor, every route but
+    the Control Room's few, for a request that sends no credentials). Verifying a password costs a real KDF,
     so a successful credential is cached briefly and repeated failures are rate
     limited per client: the 2 s health poll must not turn into a PBKDF2 load on
     the machine running the audio.
@@ -80,7 +88,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse, parse_qs
 
-VERSION = "1.9.0"
+VERSION = "1.10.0"
 
 RUN_DIR = Path(os.environ.get("USB16X16_RUN_DIR", "/run/usb16x16"))
 DAEMON_API = os.environ.get("USB16X16_DAEMON_API", "http://127.0.0.1:8080")
@@ -236,6 +244,10 @@ SECURITY_HEADERS = (
     ("X-Frame-Options", "DENY"),
 )
 HSTS = "max-age=31536000"
+# What a request without credentials may reach under --open-monitor
+# (Handler.open_route): these reads, the static files, and POST /api/monitor.
+OPEN_MONITOR_READS = frozenset(("/api/health", "/api/meters", "/api/monitor"))
+
 # What a state-changing request must carry (see Handler.cross_site_refusal).
 CSRF_HEADER = "X-USB-AoIP"
 EXIT_NO_ADDRESS = 75   # EX_TEMPFAIL: the unit restarts the service and it tries again
@@ -2602,6 +2614,11 @@ class Handler(BaseHTTPRequestHandler):
     auth_file: str = "/etc/usb-aoip/web-auth"
     auth: Authenticator | None = None
     tls: bool = False
+    # --open-monitor: an unsigned request may reach the Control Room's routes.
+    open_monitor: bool = False
+    # Who the request in hand is, set by authorize: "operator" (signed in, or
+    # no sign-in configured) or "monitor" (unsigned, on an open route).
+    role: str = "operator"
     # The monitor's state (MonitorStore); None until main() makes it.
     monitor: "MonitorStore | None" = None
 
@@ -2710,8 +2727,24 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def authorize(self) -> bool:
+    def open_route(self, route: str) -> bool:
+        """Whether a request without credentials may have this route: only
+        under --open-monitor, and only the static files, the three reads the
+        Control Room polls, and its knob route. /signin is never open."""
+        if not self.open_monitor:
+            return False
+        if self.command in ("GET", "HEAD"):
+            return route in OPEN_MONITOR_READS or not (route.startswith("/api/") or route == "/signin")
+        return self.command == "POST" and route == "/api/monitor"
+
+    def authorize(self, open_ok: bool = False) -> bool:
         """Gate every route. Returns False having already answered the client.
+
+        open_ok (open_route's answer) lets a request that sends no
+        Authorization header through as the "monitor" role. A request that
+        sends one is checked as on every other route, so a wrong password is
+        never taken for no password. Anything else unsigned gets the 401
+        challenge, not a 403: that is what makes a browser offer the sign-in.
 
         Order matters. A request with no Authorization header is the Basic auth
         handshake, not a failed sign-in: every browser makes one per session, so
@@ -2719,9 +2752,13 @@ class Handler(BaseHTTPRequestHandler):
         consulted before the limiter, so someone flooding wrong passwords from
         an address cannot lock out a user already signed in from it.
         """
+        self.role = "operator"
         if self.auth is None:
             return True
         header = self.headers.get("Authorization")
+        if header is None and open_ok:
+            self.role = "monitor"
+            return True
         if not header or not header.startswith("Basic "):
             self.send_auth_challenge()
             return False
@@ -2775,10 +2812,11 @@ class Handler(BaseHTTPRequestHandler):
                 return "the request's Origin does not match the address it was sent to"
         return None
 
-    def gate_change(self) -> bool:
+    def gate_change(self, open_ok: bool = False) -> bool:
         """Auth, then the cross-site checks, for every state-changing method.
+        The checks hold for an unsigned request on an open route as well.
         Returns False having already answered the client."""
-        if not self.authorize():
+        if not self.authorize(open_ok):
             return False
         refusal = self.cross_site_refusal()
         if refusal:
@@ -2802,13 +2840,23 @@ class Handler(BaseHTTPRequestHandler):
     # ---- routes
 
     def do_GET(self) -> None:
-        if not self.authorize():
-            return
         parsed = urlparse(self.path)
         route = unquote(parsed.path)
         query = parse_qs(parsed.query)
-        if route == "/api/health":
-            self.send_json(self.collector.snapshot())
+        if not self.authorize(self.open_route(route)):
+            return
+        if route == "/signin":
+            # The operator's way in under --open-monitor: always behind a
+            # login, so the browser asks for one and sends it from then on.
+            self.send_response(HTTPStatus.SEE_OTHER)
+            self.send_header("Location", "/")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+        elif route == "/api/health":
+            # The shared snapshot is not touched: the access block is this request's.
+            self.send_json({**self.collector.snapshot(),
+                            "access": {"role": self.role, "openMonitor": self.open_monitor}})
         elif route == "/api/meters":
             # Fresh on every request, parsed once per file version: the page
             # polls this at up to 10 Hz and the file is two kilobytes on tmpfs.
@@ -2892,9 +2940,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"ok": True, "name": name})
 
     def do_POST(self) -> None:
-        if not self.gate_change():
-            return
         route = unquote(urlparse(self.path).path)
+        if not self.gate_change(self.open_route(route)):
+            return
         if route == "/api/monitor":
             self.api_monitor_post()
         elif route == "/api/apply/profile":
@@ -3627,6 +3675,9 @@ def main() -> int:
                         help="where the monitor state file the Dante endpoint polls is written")
     parser.add_argument("--monitor-state-dir", default=str(MONITOR_STATE_DIR),
                         help="where the remembered copy of the monitor state is kept")
+    parser.add_argument("--open-monitor", action="store_true",
+                        help="let anyone on the network use the Control Room without signing in "
+                             "(the page, health, meters and the monitor routes); everything else still needs a login")
     arguments = parser.parse_args()
 
     password_file = PasswordFile(Path(arguments.auth_file))
@@ -3705,6 +3756,7 @@ def main() -> int:
     Handler.auth = authenticator
     Handler.tls = context is not None
     Handler.auth_file = str(arguments.auth_file)
+    Handler.open_monitor = arguments.open_monitor
     monitor = MonitorStore(Path(arguments.monitor_run_dir), Path(arguments.monitor_state_dir))
     Handler.monitor = monitor
     monitor_stop = threading.Event()
@@ -3722,6 +3774,8 @@ def main() -> int:
 
     server = make_server(bind, arguments.port, context)
     guard = f"{len(password_file.load())} user(s)" if authenticator else "NO AUTHENTICATION"
+    if authenticator and arguments.open_monitor:
+        guard += ", Control Room open without sign-in"
     print(f"TLS on, certificate {arguments.tls_cert}" if context else "TLS off: plain HTTP",
           file=sys.stderr, flush=True)
     scheme = "https" if context else "http"

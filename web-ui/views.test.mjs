@@ -18,7 +18,7 @@ import { chooserView } from './view-chooser.mjs';
 import { systemView, actionsPanel, safetyPanel } from './view-system.mjs';
 import { ACTION_KINDS } from './actions.mjs';
 import { reduceMonitor, monitorValues, controlRoom, setLabels, safetyNotes } from './monitor.mjs';
-import { controlRoomView } from './view-control.mjs';
+import { controlRoomView, controlUnavailableView } from './view-control.mjs';
 
 function state(config = createConfig(), extra = {}) {
   return {
@@ -238,6 +238,33 @@ test('Control Room, two speaker sets: Main volume with trims and the set switch;
   assert.match(html, /bass is not/i, 'the Subwoofers switch says bass is not redirected');
   const open = crHtml(monitorTwoSets(false));
   assert.match(open, /data-cr="set-ref;/);
+});
+
+test('Control Room for the monitor role: no Set, no Reference field, no pointer to another tab; the knobs and Ref stay', () => {
+  const everyCard = {main: true, speakers: true, phones: true, headphones: true};
+  for (const body of [monitor714(), monitorTwoSets(false), monitorTwoSets(true)]) {
+    const html = crHtml(body, {canStore: false, refOpen: everyCard});
+    noInline(html, 'monitor role');
+    assert.doesNotMatch(html, /data-cr="set-ref;/);
+    assert.doesNotMatch(html, /data-m="(ref|note)"/);
+    assert.doesNotMatch(html, /System|Processor/);
+    assert.match(html, /data-cr="to-ref;/);
+    assert.match(html, /role="slider"/);
+    assert.match(html.replace(/<[^>]+>/g, ''), /Reference −\d+\.\d dB/, 'the reference is read, not edited');
+  }
+  assert.match(crHtml(monitorTwoSets(false), {canStore: false, refOpen: everyCard}).replace(/<[^>]+>/g, ''), /Reference −18\.0 dB · 79 dB SPL C\./);
+  const empty = crHtml({...monitor714(), topology: {sets: []}}, {canStore: false});
+  assert.match(empty, /nothing to control\.<\/p>/);
+  assert.doesNotMatch(empty, /Processor/);
+});
+
+test('Control Room not available, for the monitor role: a sentence, the reason escaped, and Sign in', () => {
+  const html = controlUnavailableView('The Dante service is <stopped>');
+  noInline(html, 'unavailable');
+  assert.match(html, /The Control Room is not available right now\./);
+  assert.match(html, /&lt;stopped&gt;/);
+  assert.match(html, /<a href="\/signin">sign in<\/a>/);
+  assert.doesNotMatch(controlUnavailableView(), /muted">\s*</);
 });
 
 test('Level safety panel: drawn only with its limits, no inline styles, the start rule is after power-up', () => {

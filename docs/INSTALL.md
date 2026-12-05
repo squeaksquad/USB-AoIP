@@ -234,6 +234,19 @@ accepted one. If you turn it on, check the file appears and changes when you
 unplug the leader, then measure as for any change to the audio path.
 `PTP_STATE=0` and `install` builds the pinned Statime again.
 
+## The Control Room without a login
+
+By default every part of the page needs a login. `MONITOR_OPEN=1` in
+`install.conf`, then `install` again, lets anyone who can reach the page on
+the management network use the Control Room without one: the level of each
+set up to the maximum set under Level safety, dim, mute, solo, Listen as,
+the speaker set. They also see the device's status and meters. Everything
+else still needs a login, through the Sign in link the page then shows in
+its header. The installer adds `--open-monitor` to the web service's
+arguments in `/etc/usb-aoip/web.env`; `MONITOR_OPEN=0` and `install` takes it
+out. It changes nothing on the audio path. `docs/web/ACCESS.md`, "Open
+monitor access", says what it opens and to whom.
+
 ## Kernel upgrades
 
 The gadget needs two kernel modules (`u_audio`, `usb_f_uac2`) with this
@@ -274,7 +287,7 @@ is enabled. `docs/install/author-pi-mapping.md` has the mapping.
 | Path | What |
 |---|---|
 | `/etc/usb-aoip/install.conf` | The site config |
-| `/etc/usb-aoip/web-auth`, `web.env`, `tls/` | The page's logins; its TLS and bind arguments; its key and certificate |
+| `/etc/usb-aoip/web-auth`, `web.env`, `tls/` | The page's logins; its TLS, bind and open-monitor arguments; its key and certificate |
 | `/var/spool/usb-aoip/inbox` | Requests from the page to the root helper: the page can drop files here and cannot list them |
 | `/var/lib/usb16x16-apply` | The root helper's status and receipts; the monitor's limits (`monitor-limits`) |
 | `/run/usb-aoip-monitor`, `/var/lib/usb-aoip-monitor` | The monitor's state, which the page's service writes and the Dante owner reads, and its remembered copy (made by systemd for the page's unit) |

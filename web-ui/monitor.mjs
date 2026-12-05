@@ -366,10 +366,12 @@ export function keyList({several, first}) {
  * `preMeters` says whether the meters carry the monitor-in tap (before the
  * level knob): only then is the overview's Pre / Post switch drawn, and
  * `overview` ('pre' | 'post', the browser's choice) picks the overview
- * tiles' tap. The cards' banks are always post.
+ * tiles' tap. The cards' banks are always post. `canStore` is false for
+ * the monitor role (role.mjs): storing a reference goes through the applier,
+ * which that role may not reach, so Set and the Reference field are left out.
  */
 export function controlRoom({model, values, labels, meters = null, keysOpen = false, refOpen = {}, groups = {}, groupEdit = null, busy = false,
-  preMeters = false, overview = 'pre'}) {
+  preMeters = false, overview = 'pre', canStore = true}) {
   const limits = model.limits, maxDb = limits.maxDb, sets = model.sets;
   const speakers = sets.filter(s => s.kind === 'speakers'), phones = sets.filter(s => s.kind === 'headphones');
   const several = speakers.length > 1;
@@ -389,7 +391,7 @@ export function controlRoom({model, values, labels, meters = null, keysOpen = fa
     const outputs = set.outputs.map((o, i) => ({n: o.n, tag: bankTag(o, set.kind, i), sub: o.role === 'sub', label: o.label}));
     const peak = meters ? outputs.reduce((best, o) => Math.max(best, meters[o.n]?.peak ?? -Infinity), -Infinity) : null;
     return {key, title, kind: set.kind, isMain, refSet: set.id, ids, level, maxDb, dim, mute, dimDb: values.dimDb,
-      ref: ref.levelDb, note: ref.note, locked: limits.lock, refOpen: Boolean(refOpen[key]), playing, state: st.text, tone: st.tone,
+      ref: ref.levelDb, note: ref.note, locked: limits.lock, canStore, refOpen: Boolean(refOpen[key]), playing, state: st.text, tone: st.tone,
       leds: ledRing(level, {maxDb, ref: ref.levelDb, dim, mute}), angle: knobAngle(level),
       folds, showFolds: folds.length > 1, subs: hasSub ? {on: values.subs} : null, outputs, vertical: outputs.length > 2,
       peakText: peakText(peak), busy,
@@ -424,7 +426,7 @@ export function controlRoom({model, values, labels, meters = null, keysOpen = fa
   const taps = !preMeters ? null : OVERVIEW_TAPS.map(([id, label, title]) => ({id, label, title, on: (id === 'pre') === overviewPre}));
   const first = cards[0];
   return {
-    empty: sets.length === 0, cards, several, setSwitch, rooms, keysOpen, taps, overviewPre,
+    empty: sets.length === 0, canStore, cards, several, setSwitch, rooms, keysOpen, taps, overviewPre,
     overviewNote: overviewPre ? 'meters before the level knob' : 'meters after the level knob',
     keys: keyList({several, first: !first ? 'speakers' : first.isMain ? 'main' : first.kind}),
     anySolo: solo.some(Boolean), anyClip: Boolean(meters?.some(m => m?.clip)),

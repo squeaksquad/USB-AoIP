@@ -8,7 +8,9 @@ from-scratch installer's form of it has not been run on a Pi
 System actions (2026-11-17, web 1.8.0 and applier 1.10.0), installed on the
 author's Pi the same day. "The monitor path" was added with the monitor
 block (2026-11-18, web 1.9.0 and applier 1.11.0), which is not installed
-anywhere yet.
+anywhere yet. "Open monitor access" was added with web 1.10.0 (2026-12-05,
+installed on the author's Pi that day with the flag on): off unless
+`MONITOR_OPEN=1`.
 
 ```
 browser ──HTTPS, Basic auth──▶ usb16x16-web  (account usb-aoip-web, sandboxed)
@@ -199,6 +201,50 @@ reads. A knob works while an Apply is running: the route has the same sign-in
 and cross-site checks as every change, but not the applier's
 one-operation-at-a-time gate.
 
+## Open monitor access
+
+Off by default. `MONITOR_OPEN=1` in `install.conf` (the web service's
+`--open-monitor`, in `/etc/usb-aoip/web.env`) lets anyone who can reach the
+page on the management network use the Control Room without signing in.
+Operators still sign in for everything else.
+
+**What a request without a login may do.** It may load the page, read
+`/api/health`, `/api/meters` and `/api/monitor`, and send `POST
+/api/monitor`, the knob route. Nothing else: no preset, no Apply, no log, no
+support bundle, no limits or reference request, no System action. The
+service decides by the route alone, before it reads the body. A request that
+carries a login is checked as on every route, and a wrong password is a
+wrong password, never taken for no login. Health says which the browser is
+(`access.role`: `operator` or `monitor`), and the page then draws the
+Control Room alone and asks the device for nothing else.
+
+**Why 401 and not 403.** Every other route answers a request without a login
+with the Basic challenge, as it does with the flag off. That challenge is
+what makes a browser ask for a user name and password; a 403 would leave an
+operator with no way to sign in. For the same reason the page in the monitor
+role sends no request to those routes: one 401 on a fetch would put a
+password prompt in front of someone who is not meant to need one. The page's
+Sign in link goes to `/signin`, which always asks for a login and, given
+one, sends the browser back to the page; from then on the browser sends the
+login with every request and the page is the operator's.
+
+**What it opens to everyone on the network.**
+- The status: health is the whole snapshot the Status tab reads (services,
+  the running preset's name, the clock, rates, temperature, versions) and
+  the meters are the engine's levels.
+- The monitor, within root's limits: the level of every set up to the
+  maximum in `monitor-limits` (Level safety), dim, mute, solo, Listen as,
+  the subwoofers, the speaker set. That is the worst case: someone on the
+  network can turn the monitors up to that maximum, mute them or solo one
+  speaker. They cannot raise the maximum, store a reference level, change
+  the preset or reach the applier.
+
+**The cross-site check still guards the knob.** `POST /api/monitor` without
+a login still needs the `X-USB-AoIP: 1` header, a JSON content type and a
+matching `Origin`, so a page on another site cannot move the knobs from a
+visitor's browser. What it does not stop is a person on the network sending
+the request directly; that is what the flag opens.
+
 ## What it does not do
 
 - It does not make the page safe to expose to the internet. It is a control
@@ -206,7 +252,9 @@ one-operation-at-a-time gate.
 - It has no accounts with different rights: anyone with a login can do
   everything the page can, including shutting the unit down, rebooting it
   and changing their own password. Anyone who can sign in as a user can
-  change that user's password.
+  change that user's password. The one narrower right is not an account:
+  with `MONITOR_OPEN=1`, anyone on the network without a login has the
+  Control Room ("Open monitor access").
 - A self-signed certificate does not prove the unit is yours the first time;
   the fingerprint does, if you compare it.
 - The applier is still root, because restarting the audio service and

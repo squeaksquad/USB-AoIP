@@ -18846,3 +18846,98 @@ pinned at 14:46:01 UTC on 2026-11-24:
 Against it, on 2.4 GHz the same day: traffic cut 14 and 6 minutes after
 an association. Channel 100 is the channel of the 2026-11-19 failure, so
 the association now standing is the comparable case and has outlasted it.
+
+**IMPLEMENTED 2026-12-05 (session, on the Mac; nothing installed, the Pi
+not touched): open monitor access, web 1.10.0 (63b8a922).** The operator
+asked for a page that lets anyone use the monitor controller without a
+login and do nothing else; decided "open to everyone" on the network, no
+token and no named monitor logins. Branch
+`squeaksquad/monitor-only-user-profile-0b8c68`.
+- The web service's `--open-monitor` (off by default): a request with no
+  `Authorization` header may load the page, read `/api/health`,
+  `/api/meters` and `/api/monitor`, and send `POST /api/monitor` (the
+  cross-site checks unchanged). Every other route answers it with the 401
+  challenge as before; a request that carries a header is verified as
+  before on every route. `GET /signin` always needs a login and answers
+  303 to `/`: the operator's way in. Health carries `access.role`
+  (`operator` | `monitor`) and `access.openMonitor`, added per request.
+- The page: `role.mjs`. In the monitor role only the Control Room tab is
+  drawn, the page asks for nothing but health, meters and the monitor (a
+  401 on a fetch would raise the browser's password prompt), Set and the
+  Reference field are left out (`canStore`), a Sign in link is in the
+  header, and a device without the monitor gets a sentence instead of the
+  Status tab.
+- The installer: `MONITOR_OPEN=0|1` in `install.conf` (default 0) adds
+  the flag to `/etc/usb-aoip/web.env`; the web unit is unchanged. The
+  dev-unit bundle is re-pinned (`access.sha256` c4477fa4, 37 files; web
+  51877ce9 added to the earlier bundles); applier e8468870 and the three
+  units unchanged. On the author's Pi the flag is one line by hand,
+  `USB_AOIP_WEB_ARGS=--open-monitor` in `/etc/usb-aoip/web.env`, after
+  the bundle; `install-access.sh` never writes that file, and a web
+  service of 1.9.0 or older would not start with it there.
+- Checked on the Mac: `node --test web-ui/*.test.mjs` 227 of 227, the
+  web-control Python tests 348 OK (`test_open_monitor.py` is the route
+  table, flag off and on), `install/test-render.sh` and
+  `install/dev-unit/test-access.sh` passed. In a browser against a local
+  1.10.0 with no monitor: the unsigned page drew the Control Room tab
+  alone and sent no request to a gated route.
+- Not checked: an available Control Room in the monitor role, the
+  browser's prompt from `/signin` and the page turning into the
+  operator's after it, anything on the Pi. Known and left: until the
+  first health answer the page shows every tab for a moment; some
+  service-down notices in the monitor role point to "System".
+- The audio path is not touched: acceptance is the 2026-10-29 rule
+  (behavioural checks, a noise probe at 32, one two-minute soak).
+
+**INSTALLED 2026-12-05 06:43 UTC (the operator's sudo, on the word "Yes,
+install it"; the session read it back): web 1.10.0 (63b8a922) and the
+page with open monitor access on the author's Pi, the flag on. Not yet
+ACCEPTED: two checks are the operator's.** Bundle list c4477fa4, staged
+from the branch with the changes uncommitted (d2b1637 plus the working
+tree), so the hashes are its identity. `install-access.sh install` from
+`~/usb-aoip-access-open/usb-aoip-access`: before it web 51877ce9, applier
+e8468870; after it web 63b8a922, the applier and the three units
+unchanged, `usb16x16-dante` `NRestarts=0`. Then
+`/etc/usb-aoip/web.env` written by hand (`USB_AOIP_WEB_ARGS=--open-monitor`,
+root 644) and `usb16x16-web` restarted: its start line says "2 user(s),
+Control Room open without sign-in".
+- Flag off (between the two steps): `/`, `/api/health`, `/api/monitor`
+  and `/signin` all 401 without a login.
+- Flag on, without a login: `/`, `/api/health`, `/api/meters`,
+  `/api/monitor` 200; `/signin`, `/api/logs`, `/api/presets`,
+  `/api/apply/status`, `/api/support/x`, POST `/api/apply/{reboot,preset,
+  monitor-limits,password}` and PUT `/api/presets/x` 401; POST
+  `/api/monitor` without the `X-USB-AoIP` header 403; a wrong password on
+  `/api/health` 401. Health: `access` `{role: monitor, openMonitor:
+  true}`, version 1.10.0.
+- In a browser without a login: the Control Room tab alone and the Sign
+  in link; about 240 requests, all 200 and none to a gated route; no
+  console error.
+- Noise probe at 32 (`openmonitor-noise-ch2-32f-20261205T064639Z.json`):
+  zero runs of 4 or more 0, endpoint lines +0.
+- Soak, two minutes at 32 with `USB16X16_LOOP_CHANNELS=8`
+  (`openmonitor-loop8-soak-120s-32f-*.json`): PASS, longest zero run 1,
+  discontinuities 0 / 0, endpoint lines +0. A first launch without the
+  variable (`openmonitor-soak-120s-32f-20261205T064720Z.json`) failed on
+  channels 9 to 16 silent, which the loop does not carry; 1 to 8 were
+  clean in it.
+- Owed before ACCEPTED, both the operator's: a knob move from the
+  unsigned page (the Pi runs direct with no DSP preset, so the Control
+  Room has nothing to control; an unsigned POST got the expected 409
+  "no monitor set"), and the Sign in link (the browser's prompt, then the
+  four-tab page).
+- Back: remove `/etc/usb-aoip/web.env` and restart `usb16x16-web` (closed
+  again). An earlier bundle's web service (1.9.0 or older) does not know
+  the flag: install one only with that file gone.
+
+**ACCEPTED 2026-12-05 (the operator: "I'd accept it"): open monitor
+access, web 1.10.0 (63b8a922) with the flag on, is the author's Pi's
+page.** The two checks owed, done by the operator: the Sign in link
+worked (the browser's prompt, then the full page), and after he loaded a
+preset with a monitor controller he worked the Control Room from his
+phone, in another browser, not signed in. With the session's checks of
+the INSTALLED entry above (the route table without a login, the noise
+probe at 32, the two-minute soak on the eight looped channels) that is
+the 2026-10-29 rule for a change outside the audio path. The preset he
+loaded is now the running one; the entry above was written with the Pi
+running direct.

@@ -98,6 +98,23 @@ Three tabs.
   restart of audio keeps the level it had), and the reference lock. Root's,
   so each change is a `monitor-limits` request followed to its receipt.
   Drawn only when the device lists that kind in `control.monitor.kinds`.
+- **The Control Room alone** (2026-12-05; needs web 1.10.0 started with
+  `--open-monitor`, `docs/web/ACCESS.md`, "Open monitor access"). When
+  `/api/health` says `access.role` is `monitor` (the browser sent no login),
+  the page has one tab, the Control Room, and lands on it. The other tab
+  buttons are not drawn and nothing switches to them. The page then asks the
+  device only for health, meters and the monitor: no presets, no Apply
+  status, no logs, no change bar, since any other route answers 401 and the
+  browser would ask for a password. Set and the Reference field are left out
+  (they go through the applier); Ref, which goes to a stored reference, stays.
+  The header has a Sign in link (`/signin`): the browser asks for a login,
+  and the reloaded page is the operator's. When the device does not offer
+  the monitor the tab says the Control Room is not available right now,
+  with the link, instead of going to Status. Once seen, the role stands
+  while the device is lost. `role.mjs` holds the rules, with
+  `role.test.mjs`; `controlRoom`'s `canStore` and `controlUnavailableView`
+  in `view-control.mjs` the view's part. As `operator` (or with a 1.9.0
+  service, which says nothing) the page is as before.
 
 The **change bar** at the bottom says what is pending and offers what can be
 done about it. Whether an edit is heard at once or needs a restart is not

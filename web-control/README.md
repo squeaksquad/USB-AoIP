@@ -281,6 +281,27 @@ In passing (applier 1.11.0): the support bundle's `usb_f_uac2` hash calls
 when none answers, `hashes.usb_f_uac2_error` says what each attempt said
 rather than leaving a bare null.
 
+### Open monitor access (2026-12-05, web 1.10.0)
+
+Off by default. With `--open-monitor` (the installer adds it to
+`/etc/usb-aoip/web.env` when `install.conf` says `MONITOR_OPEN=1`), a
+request that sends no `Authorization` header is let through on the page's
+static files, `GET`/`HEAD /api/health`, `/api/meters` and `/api/monitor`, and
+`POST /api/monitor`, whose cross-site checks still apply. Every other route
+answers it with the Basic challenge (401), as without the flag, so a browser
+offers its sign-in. A request that does send credentials is verified as on
+every route; a wrong password is never treated as none. The applier is not
+involved and did not change.
+
+`/api/health` carries, per request, `access: {role, openMonitor}`: `role` is
+`monitor` for a request let in without a login, `operator` otherwise
+(including `--no-auth`). The page reads it and, as `monitor`, shows the
+Control Room alone. `GET /signin` always needs a login and answers `303` to
+`/` once it has one: it is the page's Sign in link, the way an operator gets
+the browser to send credentials. It exists with the flag off too.
+`docs/web/ACCESS.md`, "Open monitor access", has what this opens and to
+whom; `test_open_monitor.py` the route table.
+
 ### Live coefficient updates (2026-09-13, step 4 of LIVE_COEFFICIENTS_DESIGN.md)
 
 `live` is a same-shape update of the running user preset with **no restart**.
@@ -411,7 +432,9 @@ The unit runs at `Nice=15`, `IOSchedulingClass=idle` and `CPUWeight=20`.
 
 ## Authentication
 
-Every route is behind HTTP Basic auth, static files included. The service
+Every route is behind HTTP Basic auth, static files included (with
+`--open-monitor`, every route but the Control Room's few, for a request
+without credentials: "Open monitor access"). The service
 **refuses to start with no users**, so a missing or unreadable credentials file
 fails closed rather than quietly serving open; `--no-auth` is the only way to
 serve without it and it says so on stderr at every start.
@@ -466,10 +489,12 @@ use anywhere else. TLS is the next step if this ever leaves the management LAN.
 
 ## API
 
-All routes require credentials.
+All routes require credentials, except with `--open-monitor` (see "Open
+monitor access"): then the page, health, meters and the two monitor routes
+answer a request without them.
 
 ```
-GET    /api/health              cached snapshot; ok:false means the collector failed
+GET    /api/health              cached snapshot, plus this request's access {role, openMonitor}; ok:false means the collector failed
 GET    /api/meters              the bridge's latest level window (see "Meters"); available:false with a reason otherwise
 GET    /api/logs?service=&lines= journalctl for a fixed unit allowlist, 1..2000 lines
 GET    /api/apply/status        the applier's state (see above)
@@ -484,6 +509,7 @@ GET    /api/presets             names and mtimes
 GET    /api/presets/<name>      one preset document
 PUT    /api/presets/<name>      atomic write (tmp + fsync + rename), 1 MB / 200 presets
 DELETE /api/presets/<name>      remove one
+GET    /signin                  always needs a login; 303 to / once given one (the page's Sign in link)
 GET    /<path>                  the web UI, confined to the static directory
 ```
 
