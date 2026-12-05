@@ -12,6 +12,19 @@
 > fresh unit has still not run on hardware (`docs/install/TO-VERIFY.md`).
 > `outputs/` is a nested clone of the evidence repository: never check out a
 > commit that tracks `outputs/` in place (CLAUDE.md, working rules).
+>
+> **2026-12-05.** Open monitor access is ACCEPTED and merged to `main`
+> (squeaksquad/USB-AoIP#16, 4b3c03b): the Pi runs web 1.10.0 (63b8a922)
+> with `--open-monitor` in `/etc/usb-aoip/web.env`, so anyone on the network
+> gets the Control Room without a login and nothing else; operators use the
+> page's Sign in link. Applier 1.11.0 and the units are unchanged, the audio
+> path was not touched. `docs/web/ACCESS.md`, "Open monitor access"; the
+> handoff's three entries of that date. The operator loaded a preset with a
+> monitor controller that day, so the Pi is no longer running direct: read
+> it back. Left as they are, cosmetic: the unsigned page shows every tab for
+> a moment before the device answers, and some of its service-down notices
+> point to "System". The evidence repository is pushed to f95faa9. The loop
+> still carries channels 1 to 8 only: soaks need `USB16X16_LOOP_CHANNELS=8`.
 
 ## Current pickup — 2026-11-24: phase 3 and the idle-phase owner are ACCEPTED, folded into the tree and merged to `main`. Start here.
 
@@ -33,7 +46,7 @@ goes on a branch from `main`; do not push or merge without the operator's word.
 
 **What is on the Pi (read it back; the audio path was not changed on 2026-11-23/24).**
 - The accepted set (ACCEPTED 2026-11-24): owner bb3cd6ca (`--idle-phase 60`), start wrapper
-  203c6fa5, `transport.conf` 6818176f, DSP runner 46f36659, web 1.9.0, applier 1.11.0 with
+  203c6fa5, `transport.conf` 6818176f, DSP runner 46f36659, web 1.9.0 (1.10.0 since 2026-12-05, note at the top), applier 1.11.0 with
   the Control Room page, Inferno config 85a5256f. The replaced files are kept as
   `*.idlephase-previous`.
 - At **48 kHz, direct**: the arbiter moved it at 13:42:47 UTC on 2026-11-22, after the last
@@ -45,6 +58,13 @@ goes on a branch from `main`; do not push or merge without the operator's word.
   that dropped or passes no traffic. wlan0 had been down from 2026-11-22 21:20 UTC until that
   day; the page binds wlan0 only (`http://192.168.1.201:8088`). To take wlan0 down on purpose,
   stop the guard first.
+- wlan0 is pinned to the access point's 5 GHz radio since 2026-11-24 14:46 UTC, as an
+  experiment: `802-11-wireless.band a` on the NetworkManager profile
+  `netplan-wlan0-The Snack Goblins` (it was `bg`). On 2.4 GHz the guard had to act 14 and 6
+  minutes after associating, so `disable_btm` alone does not stop the cuts. On 5 GHz, 22 h to
+  2026-11-25 12:59 UTC: one outage of about a minute when the access point changed channel
+  (157 to 100), no silent traffic loss. To go back (operator's sudo; wlan0 re-associates):
+  `sudo nmcli connection modify "netplan-wlan0-The Snack Goblins" 802-11-wireless.band bg && sudo nmcli connection up "netplan-wlan0-The Snack Goblins"`.
 - Read it back with the command in the 2026-11-21 section.
 
 **What 2026-11-24 settled.**
@@ -76,10 +96,12 @@ goes on a branch from `main`; do not push or merge without the operator's word.
   - the open after a long idle;
   - the 44.1 opens one sample under the record;
   - the 12-frame return hole in the 48 kHz bitexact of 2026-11-22;
-  - wlan0 and band steering: the guard is installed but only time shows whether it holds.
-    Read `journalctl -u usb16x16-wlan-guard` and the supplicant's `CTRL-EVENT-DISCONNECTED`
-    lines since 2026-11-24 14:20 UTC; only the "watching wlan0" line means it never had to
-    act. Its driver-reload path has run only in the test. The cure at the source is the
+  - wlan0 and band steering: the guard and the 5 GHz pin are both in place, neither
+    ACCEPTED; only more time shows whether 5 GHz holds. Read
+    `journalctl -u usb16x16-wlan-guard` and the supplicant's `CTRL-EVENT-DISCONNECTED`
+    lines since 2026-11-25 12:59 UTC; a "no working link" line means the guard had to act.
+    `disable_btm=1` also hides the supplicant's WNM lines, so their absence proves nothing.
+    The guard's driver-reload path has run only in the test. The cure at the source is the
     access point's (steering off for the Pi, or separate names for the two bands);
   - the phase-3 items listed in the 2026-11-21 section.
 
