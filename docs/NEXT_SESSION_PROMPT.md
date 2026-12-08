@@ -25,6 +25,14 @@
 > a moment before the device answers, and some of its service-down notices
 > point to "System". The evidence repository is pushed to f95faa9. The loop
 > still carries channels 1 to 8 only: soaks need `USB16X16_LOOP_CHANNELS=8`.
+>
+> **2026-12-08.** Read back: the Pi is as left on 2026-12-05 (owner
+> bb3cd6ca, 48 kHz, preset `dante-immersive-one-sub.dsp` 6a2c8012 with the
+> monitor applied, start check `ok`, `NRestarts=0`). The wireless guard and
+> the 5 GHz pin are ACCEPTED: seven cuts in 12.5 days, each repaired in one
+> to three minutes, the driver reload run once and working. The wlan0 item
+> in the open lists below is closed except the access point's own cure.
+> Next: `docs/install/TO-VERIFY.md` items 1-7 and 23 on the development unit.
 
 ## Current pickup — 2026-11-24: phase 3 and the idle-phase owner are ACCEPTED, folded into the tree and merged to `main`. Start here.
 

@@ -18941,3 +18941,58 @@ probe at 32, the two-minute soak on the eight looped channels) that is
 the 2026-10-29 rule for a change outside the audio path. The preset he
 loaded is now the running one; the entry above was written with the Pi
 running direct.
+
+**MEASURED 2026-12-08 ~03:25 UTC (session, the Pi only read): the Pi as
+left on 2026-12-05, and 12.5 days of wlan0 on the 5 GHz radio: seven cuts,
+each repaired by the guard in one to three minutes, the driver reload run
+once for real and working.** The audio side, read back: owner bb3cd6ca,
+start wrapper 203c6fa5, `transport.conf` 6818176f (`install-owner-idlephase.sh
+status`, the `*.idlephase-previous` files kept); `owner.conf` `METERS=1`,
+`DSP_PRESET=/etc/usb16x16/dsp/dante-immersive-one-sub.dsp` (6a2c8012),
+`DSP_LIVE=1`, no `RATE=` (48 kHz); `usb16x16-dante` active since
+2026-12-05 06:56:48 UTC, `NRestarts=0`; start check `state=ok rate=6016
+restarts=0` (06:57:53 UTC); monitor status `state=applied`, set
+`speakers` at 0.0 dB, fold `full`, dim and mute off, no solo or mute;
+Statime, `usb16x16-web` (`--open-monitor`), `usb-16x16` and the guard
+active; up 17 days 15 h. The session's first SSH to eth0 said "No route
+to host" and a ping a minute later answered at 0.4 ms with the Pi's MAC in
+the Mac's ARP table: the Mac's port, not the Pi (eth0 UP, address held).
+wlan0 since MEASURED 2026-11-25 12:59 UTC (band `a`, guard 89ec5484 and
+unit d1cd33d6, active since 2026-11-24 14:20:06 UTC, `NRestarts=0`):
+
+| Supplicant disconnect (UTC) | Guard acted | Associated | Guard "back" |
+|---|---|---|---|
+| 11-27 02:43:14 | 02:44:04 | 02:44:13 | 02:44:24 |
+| 11-28 14:15:14 | 14:16:13 | 14:16:31 | 14:16:33 |
+| 12-01 21:50:14 | 21:51:02, 21:52:07, driver reload 21:52:27 | 21:52:33 (then 21:52:38) | 21:53:00 |
+| 12-02 18:03:15 | 18:04:15 | 18:04:21 | 18:04:43 |
+| 12-04 15:52:15 | 15:52:58 | 15:53:12 | 15:53:18 |
+| 12-06 18:40:15 | 18:41:07 | 18:41:14 | 18:41:27 |
+| 12-07 22:50:14 | 22:51:10 | 22:51:13 | 22:51:30 |
+
+Every cut begins with `CTRL-EVENT-DISCONNECTED bssid=fa:d0:0e:09:c2:96
+reason=0 locally_generated=1`, the same line as the channel change of
+2026-11-25 21:17, and the same BSSID each time; whether these are channel
+changes too is not read (the channel was not logged). Unlike the 2.4 GHz
+fault (association standing, traffic dead) the supplicant sees each one.
+Outage disconnect to "back": 70, 79, 166, 88, 63, 72 and 76 s. The guard's
+first `nmcli device connect` returned `reconnect failed` in five of seven
+and the association followed within 20 s anyway, so as on 2026-11-25 it
+is not known whether the guard or NetworkManager made it; on 2026-12-01
+two attempts failed, the guard reloaded `brcmfmac_cyw brcmfmac`, and the
+link was back 33 s later: the first run of that path outside the test.
+So on 5 GHz the cuts come every one to three days instead of minutes
+after each association (2.4 GHz, FOUND 2026-11-24 14:43), and none has
+outlasted the guard. The audio was not touched by any of them.
+
+**ACCEPTED 2026-12-08 (the operator: "record it and accept the guard"):
+the wireless guard, `usb16x16-wlan-guard` 89ec5484 with its unit
+d1cd33d6, installed by `gadget/install-wlan-guard.sh`, with wlan0 pinned
+to the 5 GHz radio (`802-11-wireless.band a`), is the author's Pi's
+management link.** It repairs the cuts and does not prevent them: the
+page and the backup SSH path lose one to three minutes every few days. The
+cure at the source is still the access point's (steering off for the Pi,
+or separate names for the two bands). Rollback: `install-wlan-guard.sh
+rollback` removes the guard; the band goes back with the `nmcli` command
+in `docs/NEXT_SESSION_PROMPT.md` (2026-11-24 section). Not in
+`install/install.sh`, unchanged.
