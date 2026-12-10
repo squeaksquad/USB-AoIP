@@ -482,7 +482,7 @@ test('Control Room, version 2, exclusive: one source per set, a pick sends the s
   noInline(html, 'control room with sources');
   assert.match(html, /<section class="cr-sources" id="cr-sources" aria-label="Sources">/);
   assert.match(html, /class="cr-src-grid cols-3" role="table"/);
-  assert.equal((html.match(/class="cr-src-row" role="row"/g) || []).length, 3, 'a row per source');
+  assert.equal((html.match(/class="cr-src-row" id="crs-row-[^"]+" role="row"/g) || []).length, 3, 'a row per source');
   assert.match(html, /<strong>Stage &lt;1&gt;<\/strong><span class="tag from-dante">Dante 9–10<\/span>/, 'label escaped, side and channels as a badge');
   assert.match(html, /<span class="tag from-usb">USB 1–16<\/span>/);
   assert.match(html, /data-cr="src;mains;usb" aria-pressed="true" +aria-label="Listen to Computer on Speakers"/);

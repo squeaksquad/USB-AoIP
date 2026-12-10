@@ -2765,7 +2765,7 @@ int main(int argc, char** argv) {
         {options.monitor_state, options.monitor_saved, options.monitor_limits, options.monitor_status}, options.rate);
     MonitorContext monitor_context{&monitor_control};
     pthread_t monitor_thread{};
-    const bool monitor_enabled = !options.no_monitor;
+    const bool monitor_enabled = !options.no_monitor && !options.no_usb;
     if (monitor_enabled) {
         usb.monitor_ctl = &monitor_control;
         monitor_control.poll(now_ns());
@@ -2796,6 +2796,11 @@ int main(int argc, char** argv) {
         if (dsp.stage().topology().inputs_net > net.capture.channels) {
             std::printf("NETRING warning: the preset reads %zu Dante inputs and the capture has %zu; the rest are silence\n",
                         dsp.stage().topology().inputs_net, net.capture.channels);
+        }
+        if (net.lead + net.ring_margin >= usb16x16::owner::NetSourceRing::kCapacityFrames / 2) {
+            std::printf("NETRING warning: lead (%lu) + margin (%lu) >= %zu; ring calibration will fail and Dante sources will stay silent\n",
+                        static_cast<unsigned long>(net.lead), static_cast<unsigned long>(net.ring_margin),
+                        usb16x16::owner::NetSourceRing::kCapacityFrames / 2);
         }
     }
     const std::int64_t opened = now_ns();
