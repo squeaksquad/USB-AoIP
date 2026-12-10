@@ -7,7 +7,7 @@ export const SCALE_MARKS = [0, -12, -24, -36, -48, -60];
 
 /** S.cards: statusCards(health). S.rows: meterRows(...) with their titles. S.meterNote: why there are no levels, or ''. */
 export function statusView(S) {
-  const cards = S.cards.map(c => `<div class="card state-${c.state || 'plain'}" data-card="${esc(c.id)}">
+  const cards = S.cards.map(c => `<div class="card state-${c.state || 'plain'}" data-card="${esc(c.id)}"${c.title ? ` title="${esc(c.title)}"` : ''}>
     <span class="overline">${esc(c.label)}</span><strong class="card-value">${esc(c.value)}</strong>
     <span class="muted">${esc(c.detail)}</span>${c.stateText ? `<span class="card-state">${esc(c.stateText)}</span>` : ''}</div>`).join('');
   const scale = `<div class="meter-scale" aria-hidden="true">${SCALE_MARKS.map(m => `<span data-mark="${m}">${m}</span>`).join('')}</div>`;

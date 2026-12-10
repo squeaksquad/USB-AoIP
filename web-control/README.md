@@ -302,6 +302,26 @@ the browser to send credentials. It exists with the flag off too.
 `docs/web/ACCESS.md`, "Open monitor access", has what this opens and to
 whom; `test_open_monitor.py` the route table.
 
+### The clock leader's name (2026-12-10, web 1.13.0)
+
+With a Statime that publishes its port state, `clock` said `following leader
+001dc11d27dc00000001`. The service now asks the network who that is: one mDNS
+`PTR` question for `_netaudio-cmc._udp.local` (pure standard library, unicast
+reply asked for), sent to the leader's own address when `/proc/net/arp` has an
+entry for the MAC in the clock identity, and to `224.0.0.251` otherwise. From
+the group only a reply whose `TXT` record carries the leader's Dante device ID
+(`id=`, the identity's first sixteen digits) is believed. `clock` then reads
+`{"state": "locked", "detail": "following FF-PULSE-16-DX", "leader": "<identity>",
+"leaderName": "FF-PULSE-16-DX"}`; with no answer it is what it was before.
+
+The question is asked in the 5 s tier, never in the 1 s one, since it can wait
+0.5 s per path; a name is kept 300 s, a silence 30 s, and a silence does not
+take away a name already learned. The reply is untrusted input: the parser
+bounds every read and every compression pointer, and the name is cut to 64
+printable characters. The unit's sandbox needed no change (`AF_INET` is
+allowed, `/proc/net/arp` is readable, nothing restricts addresses). Tests in
+`test_dante_web.py`, with one Ferrofish reply as captured.
+
 ### Live coefficient updates (2026-09-13, step 4 of LIVE_COEFFICIENTS_DESIGN.md)
 
 `live` is a same-shape update of the running user preset with **no restart**.

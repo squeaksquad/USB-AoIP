@@ -90,7 +90,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse, parse_qs
 
-VERSION = "1.12.0"
+VERSION = "1.13.0"
 
 RUN_DIR = Path(os.environ.get("USB16X16_RUN_DIR", "/run/usb16x16"))
 DAEMON_API = os.environ.get("USB16X16_DAEMON_API", "http://127.0.0.1:8080")
@@ -845,8 +845,269 @@ def read_port_state(path: Path) -> tuple[str, str, float] | None:
     return parsed[0], parsed[1], max(0.0, time.time() - info.st_mtime)
 
 
+# ---- the clock leader's name
+#
+# Statime names the leader by its PTP clock identity. A Dante device answers an
+# mDNS question for _netaudio-cmc._udp.local with its device name, and the TXT
+# record of that answer carries its Dante device ID ("id=001dc11d27dc0000"),
+# which is the first sixteen digits of the identity. One question, sent to the
+# leader alone when the neighbour table knows its address and to the mDNS group
+# otherwise; no daemon, no dependency, and nothing here ever raises.
+
+MDNS_GROUP = "224.0.0.251"
+MDNS_PORT = 5353
+MDNS_TIMEOUT_S = 0.5
+MDNS_SERVICES = ("_netaudio-cmc._udp.local", "_netaudio-arc._udp.local")
+MDNS_QUERY_SERVICE = MDNS_SERVICES[0]
+MDNS_MAX_POINTER_HOPS = 16
+MDNS_MAX_RECORDS = 64
+MDNS_MAX_REPLIES = 32
+LEADER_NAME_MAX = 64
+LEADER_NAME_TTL_S = 300.0
+LEADER_NAME_MISS_TTL_S = 30.0
+LEADER_NAME_CACHE_MAX = 16
+ARP_TABLE = Path("/proc/net/arp")
+_RE_LEADER_HEX = re.compile(r"[0-9a-f]{12,40}")
+_RE_DANTE_ID = re.compile(r"[0-9a-f]{16}")
+_RE_ARP_MAC = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}")
+
+
+def leader_mac_candidates(leader: str) -> set[str]:
+    """The MAC addresses a PTP clock identity may belong to, lowercase with
+    colons: its first six bytes (a Dante device's PTPv1 identity is its MAC
+    padded with zeros), and for an EUI-64 (ff:fe in the middle, PTPv2) the MAC
+    that was expanded."""
+    leader = (leader or "").lower()
+    if not _RE_LEADER_HEX.fullmatch(leader):
+        return set()
+    raw = {leader[:12]}
+    if len(leader) >= 16 and leader[6:10] == "fffe":
+        raw.add(leader[:6] + leader[10:16])
+    return {":".join(mac[i:i + 2] for i in range(0, 12, 2)) for mac in raw}
+
+
+def arp_ip_for_macs(macs: set[str], iface: str | None = None, arp_path: Path = ARP_TABLE) -> str | None:
+    """The IPv4 address the kernel's neighbour table has for one of `macs`,
+    on `iface` when it has one there and on any interface otherwise."""
+    if not macs:
+        return None
+    text = read_text(arp_path, 1 << 16)
+    if not text:
+        return None
+    anywhere = None
+    for line in text.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 6:
+            continue
+        ip, flags, mac, device = parts[0], parts[2], parts[3].lower(), parts[5]
+        if mac not in macs or mac == "00:00:00:00:00:00" or not _RE_ARP_MAC.fullmatch(mac):
+            continue
+        try:
+            if int(flags, 16) & 0x2 == 0:      # not complete
+                continue
+            socket.inet_aton(ip)
+        except (ValueError, OSError):
+            continue
+        if ip.count(".") != 3:
+            continue
+        if iface and device == iface:
+            return ip
+        if anywhere is None:
+            anywhere = ip
+    return anywhere
+
+
+def _dns_name(packet: bytes, offset: int) -> tuple[tuple[bytes, ...], int]:
+    """(labels, the offset after the name where it was written). Raises
+    ValueError on anything out of bounds, a pointer loop or an overlong name."""
+    labels: list[bytes] = []
+    after = None
+    hops = 0
+    total = 0
+    while True:
+        if offset >= len(packet):
+            raise ValueError("name runs past the packet")
+        length = packet[offset]
+        if length == 0:
+            offset += 1
+            break
+        if length & 0xC0 == 0xC0:
+            if offset + 1 >= len(packet):
+                raise ValueError("pointer runs past the packet")
+            hops += 1
+            if hops > MDNS_MAX_POINTER_HOPS:
+                raise ValueError("too many compression pointers")
+            if after is None:
+                after = offset + 2
+            offset = ((length & 0x3F) << 8) | packet[offset + 1]
+            continue
+        if length & 0xC0:
+            raise ValueError("unknown label type")
+        if offset + 1 + length > len(packet):
+            raise ValueError("label runs past the packet")
+        total += length + 1
+        if total > 255:
+            raise ValueError("name too long")
+        labels.append(packet[offset + 1:offset + 1 + length])
+        offset += 1 + length
+    return tuple(labels), (after if after is not None else offset)
+
+
+def _clean_instance_name(label: bytes) -> str | None:
+    text = "".join(ch for ch in label.decode("utf-8", "ignore") if ch.isprintable())
+    text = text.strip()[:LEADER_NAME_MAX].strip()
+    return text or None
+
+
+def parse_mdns_netaudio_names(packet: bytes) -> list[tuple[str, str | None]]:
+    """(device name, Dante device ID or None) for each Dante device named in
+    one mDNS reply: the PTR records of the two netaudio control services, each
+    with the id= of the TXT record for the same instance when the reply
+    carries it. Anything malformed anywhere in the packet gives []."""
+    services = {tuple(part.encode() for part in name.split(".")) for name in MDNS_SERVICES}
+    try:
+        if len(packet) < 12:
+            return []
+        _, flags, questions, answers, authority, additional = struct.unpack_from("!6H", packet, 0)
+        if not flags & 0x8000:
+            return []          # a question, ours or another host's
+        records = answers + authority + additional
+        if questions > MDNS_MAX_RECORDS or records > MDNS_MAX_RECORDS:
+            return []
+        offset = 12
+        for _ in range(questions):
+            _, offset = _dns_name(packet, offset)
+            offset += 4
+        instances: list[tuple[bytes, ...]] = []
+        ids: dict[tuple[bytes, ...], str] = {}
+        for _ in range(records):
+            owner, offset = _dns_name(packet, offset)
+            if offset + 10 > len(packet):
+                return []
+            kind, _, _, size = struct.unpack_from("!HHIH", packet, offset)
+            offset += 10
+            end = offset + size
+            if end > len(packet):
+                return []
+            owner = tuple(label.lower() for label in owner)
+            if kind == 12 and owner in services:
+                target, _ = _dns_name(packet, offset)
+                if len(target) == len(owner) + 1 and tuple(label.lower() for label in target[1:]) == owner:
+                    instances.append(target)
+            elif kind == 16:
+                at = offset
+                while at < end:
+                    length = packet[at]
+                    entry = packet[at + 1:at + 1 + length]
+                    if at + 1 + length > end:
+                        return []
+                    at += 1 + length
+                    if entry[:3].lower() == b"id=":
+                        value = entry[3:].decode("ascii", "ignore").lower()
+                        if _RE_DANTE_ID.fullmatch(value):
+                            ids.setdefault(owner, value)
+            offset = end
+    except (ValueError, struct.error, IndexError):
+        return []
+    found: dict[str, str | None] = {}
+    for target in instances:
+        name = _clean_instance_name(target[0])
+        if name is None:
+            continue
+        device_id = ids.get(tuple(label.lower() for label in target))
+        if found.get(name) is None:
+            found[name] = device_id
+    return list(found.items())
+
+
+def _mdns_query(service: str = MDNS_QUERY_SERVICE) -> bytes:
+    """One PTR question with the unicast-response (QU) bit."""
+    name = b"".join(bytes([len(part)]) + part.encode() for part in service.split(".")) + b"\0"
+    return struct.pack("!6H", secrets.randbits(16), 0, 1, 0, 0, 0) + name + struct.pack("!2H", 12, 0x8001)
+
+
+def _is_ipv4(text: str | None) -> bool:
+    if not text or text.count(".") != 3:
+        return False
+    try:
+        socket.inet_aton(text)
+    except OSError:
+        return False
+    return True
+
+
+def _mdns_ask(target: str, local_ip: str | None, multicast: bool):
+    """Send one question to `target` and yield (sender address, names) for each
+    reply until MDNS_TIMEOUT_S has passed. The socket closes with the generator."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        if multicast:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+            if _is_ipv4(local_ip):
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(local_ip))
+        if _is_ipv4(local_ip):
+            sock.bind((local_ip, 0))
+        deadline = time.monotonic() + MDNS_TIMEOUT_S
+        sock.sendto(_mdns_query(), (target, MDNS_PORT))
+        for _ in range(MDNS_MAX_REPLIES):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            sock.settimeout(left)
+            try:
+                packet, sender = sock.recvfrom(9000)
+            except socket.timeout:
+                return
+            yield sender[0], parse_mdns_netaudio_names(packet)
+
+
+def resolve_dante_leader_name(leader: str, audio_iface: str, local_ip: str | None = None,
+                              arp_path: Path = ARP_TABLE) -> str | None:
+    """The Dante device name of the clock leader `leader` (Statime's clock
+    identity in hex), or None. At most two packets leave and at most twice
+    MDNS_TIMEOUT_S passes: one question to the leader's own address when the
+    neighbour table has it, then one to the mDNS group, where only a reply
+    carrying the leader's device ID is believed."""
+    try:
+        leader = (leader or "").lower()
+        if not _RE_LEADER_HEX.fullmatch(leader):
+            return None
+        macs = leader_mac_candidates(leader)
+        # The Dante device ID: the identity's first eight bytes, or the MAC
+        # with two zero bytes when the identity is an EUI-64.
+        wanted = {mac.replace(":", "") + "0000" for mac in macs}
+        if len(leader) >= 16:
+            wanted.add(leader[:16])
+        ip = arp_ip_for_macs(macs, audio_iface, arp_path)
+        if ip:
+            try:
+                for sender, names in _mdns_ask(ip, local_ip, multicast=False):
+                    if sender != ip or not names:
+                        continue
+                    for name, device_id in names:
+                        if device_id in wanted:
+                            return name
+                    # The device at the leader's address named itself once and
+                    # gave no ID that says otherwise.
+                    if len(names) == 1 and names[0][1] is None:
+                        return names[0][0]
+                    break
+            except OSError:
+                pass
+        try:
+            for _, names in _mdns_ask(MDNS_GROUP, local_ip, multicast=True):
+                for name, device_id in names:
+                    if device_id in wanted:
+                        return name
+        except OSError:
+            pass
+    except Exception:  # noqa: BLE001 - a name is a nicety; the collector must not die for it
+        pass
+    return None
+
+
 def clock_state(statime: str | None, loglevel: str | None,
-                port: tuple[str, str, float] | None = None) -> dict:
+                port: tuple[str, str, float] | None = None,
+                leader_name: str | None = None) -> dict:
     """Whether the PTP follower has a clock leader, as far as can be known.
 
     With a Statime that publishes its port state (`port`, from
@@ -874,6 +1135,11 @@ def clock_state(statime: str | None, loglevel: str | None,
     if port is not None:
         state, leader, age = port
         if state == "Slave":
+            if leader_name:
+                named = {"state": "locked", "detail": f"following {leader_name}", "leaderName": leader_name}
+                if leader:
+                    named["leader"] = leader
+                return named
             return {"state": "locked", "detail": f"following leader {leader}" if leader else "following a leader"}
         if state == "Master":
             return {"state": "no-leader", "detail": "no other device on the network is leading the clock"}
@@ -922,6 +1188,30 @@ class Collector:
         self._owner_text: str = ""
         self._health_cache_snap = None
         self._health_cache_bytes: dict[tuple[str, bool], bytes] = {}
+        # leader identity -> (monotonic time to ask again, name or None)
+        self._leader_name_cache: dict[str, tuple[float, str | None]] = {}
+
+    def refresh_leader_name(self, local_ip: str | None) -> None:
+        """Ask the network for the clock leader's name when it is not known or
+        the answer is old. Called from the slow tier only: it can take a second."""
+        port = read_port_state(CLOCK_STATE_FILE)
+        if port is None or port[0] != "Slave" or not port[1]:
+            return
+        leader = port[1]
+        now = time.monotonic()
+        hit = self._leader_name_cache.get(leader)
+        if hit is not None and now < hit[0]:
+            return
+        name = resolve_dante_leader_name(leader, AOIP_INTERFACE, local_ip)
+        if name is not None:
+            entry = (now + LEADER_NAME_TTL_S, name)
+        else:
+            # One unanswered question does not unname a leader already named.
+            entry = (now + LEADER_NAME_MISS_TTL_S, hit[1] if hit is not None else None)
+        self._leader_name_cache.pop(leader, None)
+        while len(self._leader_name_cache) >= LEADER_NAME_CACHE_MAX:
+            self._leader_name_cache.pop(next(iter(self._leader_name_cache)))
+        self._leader_name_cache[leader] = entry
 
     # ---- tiers
 
@@ -1049,6 +1339,7 @@ class Collector:
                 "hardwareAvailable": interface_has_phc(ts_iface),
                 "interface": ts_iface,
             }
+            self.refresh_leader_name(state["network"]["address"])
         else:
             conf_text = read_text(AES67_CONF, 1 << 20)
             if conf_text is not None:
@@ -1256,7 +1547,10 @@ class Collector:
             detail = f"Dante service {dante or 'unknown'}, clock {statime or 'unknown'}, USB gadget {gadget or 'unknown'}"
         # owner.conf's RATE= (absent is 48 kHz; profile.rate is None only when it is garbled).
         rate = (self._slow.get("profile") or {}).get("rate")
-        clock = clock_state(statime, getattr(self, "_statime_loglevel", None), read_port_state(CLOCK_STATE_FILE))
+        port = read_port_state(CLOCK_STATE_FILE)
+        named = self._leader_name_cache.get(port[1]) if port is not None and port[1] else None
+        clock = clock_state(statime, getattr(self, "_statime_loglevel", None), port,
+                            leader_name=named[1] if named is not None else None)
         ts = getattr(self, "_ptp_timestamps", None)
         if ts is not None:
             apply_avail = bool(((self._slow.get("control") or {}).get("apply") or {}).get("available"))

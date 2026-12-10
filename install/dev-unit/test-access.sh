@@ -226,7 +226,7 @@ run install > "$tmp/open.out" 2>&1 || bad "open: install over web 1.9.0 failed: 
 grep -q 'already installed' "$tmp/open.out" && bad "open: a newer web service and page were called already installed"
 [ "$(sha "$root/usr/local/bin/usb16x16-web")" = "$(new_of bin/usb16x16-web)" ] || bad "open: the web service is not the new one"
 [ "$(sha "$root/usr/local/bin/usb16x16-apply")" = "$(new_of bin/usb16x16-apply)" ] || bad "open: the applier is not the new one"
-grep -q '^VERSION = "1.12.0"' "$root/usr/local/bin/usb16x16-web" || bad "open: the installed web service is not 1.12.0"
+grep -q '^VERSION = "1.13.0"' "$root/usr/local/bin/usb16x16-web" || bad "open: the installed web service is not 1.13.0"
 grep -q '^VERSION = "1.13.0"' "$root/usr/local/bin/usb16x16-apply" || bad "open: the installed applier is not 1.13.0"
 grep -q -- '--open-monitor' "$root/usr/local/bin/usb16x16-web" || bad "open: the installed web service has no --open-monitor"
 [ "$(sha "$root/etc/systemd/system/usb16x16-web.service")" = "$(new_of units/usb16x16-web.service)" ] || bad "open: the web unit is not the new one"
@@ -274,7 +274,7 @@ for pair in "bin/usb16x16-web|/usr/local/bin/usb16x16-web" "bin/usb16x16-apply|/
             "units/usb16x16-apply.service|/etc/systemd/system/usb16x16-apply.service"; do
   [ "$(sha "$root${pair#*|}")" = "$(new_of "${pair%|*}")" ] || bad "units: ${pair#*|} is not the new file"
 done
-grep -q '^VERSION = "1.12.0"' "$root/usr/local/bin/usb16x16-web" || bad "units: the installed web service is not 1.12.0"
+grep -q '^VERSION = "1.13.0"' "$root/usr/local/bin/usb16x16-web" || bad "units: the installed web service is not 1.13.0"
 grep -q '^VERSION = "1.13.0"' "$root/usr/local/bin/usb16x16-apply" || bad "units: the installed applier is not 1.13.0"
 grep -q '^PathExistsGlob=/var/spool/usb-aoip/inbox/\*\.request$' "$root/etc/systemd/system/usb16x16-apply.path" || bad "units: the path unit does not watch for requests by glob"
 grep -q '^PathChanged=' "$root/etc/systemd/system/usb16x16-apply.path" && bad "units: the path unit still has PathChanged"
@@ -290,7 +290,49 @@ run install > "$tmp/units2.out" 2>&1; grep -q 'already installed' "$tmp/units2.o
 run rollback >/dev/null 2>&1 || bad "units: rollback failed"
 ( cd "$root" && find . -type f | LC_ALL=C sort | grep -Ev '^\./(etc/usb-aoip|var/)' | while read -r f; do printf '%s  %s\n' "$(sha "$f")" "$f"; done ) > "$tmp/after.t"
 diff "$tmp/before.t" "$tmp/after.t" >/dev/null || bad "units: rollback did not return to the old chain's files"
-[ $fail = $before ] && ok "a unit on web 1.11.0, applier 1.12.0 and their three units takes the bundle's web 1.12.0, applier 1.13.0, all three units and the page; kept copies stay the old chain's; rollback goes all the way back"
+[ $fail = $before ] && ok "a unit on web 1.11.0, applier 1.12.0 and their three units takes the bundle's web 1.13.0, applier 1.13.0, all three units and the page; kept copies stay the old chain's; rollback goes all the way back"
+
+# --- the development unit as the optimization bundle left it (installed 2026-12-10): web 1.12.0
+#     (ab05d6ca), applier 1.13.0 and the three units, which are the bundle's own, and its page,
+#     all from b814da0. The bundle's web service (1.13.0, the clock leader's name) and page are
+#     newer: they are replaced in place, the applier and the units are left as they are.
+before=$fail
+fresh_root n
+run install >/dev/null 2>&1 || bad "name: the first install failed"
+prev=b814da0
+git -C "$repo" show $prev:web-control/usb16x16-web > "$root/usr/local/bin/usb16x16-web"
+[ "$(sha "$root/usr/local/bin/usb16x16-web")" = ab05d6ca805edec6cf2c5fa6d156fdc735dd9744edda111bf54a3ff2d6ef906e ] || bad "name: $prev's web service is not ab05d6ca"
+for pair in "bin/usb16x16-apply|usb16x16-apply" "units/usb16x16-web.service|usb16x16-web.service" "units/usb16x16-apply.path|usb16x16-apply.path" "units/usb16x16-apply.service|usb16x16-apply.service"; do
+  [ "$(git -C "$repo" show "$prev:web-control/${pair#*|}" | { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; } | cut -c1-64)" = "$(new_of "${pair%|*}")" ] || bad "name: $prev's ${pair#*|} is not the bundle's; the case tests something else"
+done
+rm -rf "$root$work/web-ui"; mkdir -p "$root$work/web-ui/compiler"
+git -C "$repo" archive $prev web-ui | tar -x -C "$root$work" --exclude='*.test.mjs' --exclude=README.md --exclude=stage-page.sh
+for f in compile bridge-artifact coefficients; do rm -f "$root$work/web-ui/compiler/$f.mjs"; git -C "$repo" show "$prev:dsp-compiler/$f.mjs" > "$root$work/web-ui/compiler/$f.mjs"; done
+grep -q leaderName "$root$work/web-ui/backend.mjs" && bad "name: the earlier page already names the leader; the case tests nothing"
+apply_before=$(sha "$root/usr/local/bin/usb16x16-apply")
+run status > "$tmp/status.n" 2>&1
+grep -q 'usb16x16-web  *earlier bundle (ab05d6ca)' "$tmp/status.n" || bad "name: status does not call web 1.12.0 an earlier bundle: $(grep 'bin/usb16x16-web' "$tmp/status.n" | head -1)"
+: > "$tmp/systemctl.log"
+run install > "$tmp/name.out" 2>&1 || bad "name: install over web 1.12.0 failed: $(tail -2 "$tmp/name.out")"
+grep -q 'already installed' "$tmp/name.out" && bad "name: a newer web service and page were called already installed"
+[ "$(sha "$root/usr/local/bin/usb16x16-web")" = "$(new_of bin/usb16x16-web)" ] || bad "name: the web service is not the new one"
+grep -q '^VERSION = "1.13.0"' "$root/usr/local/bin/usb16x16-web" || bad "name: the installed web service is not 1.13.0"
+grep -q 'def resolve_dante_leader_name' "$root/usr/local/bin/usb16x16-web" || bad "name: the installed web service does not look up the leader's name"
+[ "$(sha "$root/usr/local/bin/usb16x16-apply")" = "$apply_before" ] || bad "name: the applier changed"
+( cd "$tmp/bundle/web-ui" && find . -type f ) | while read -r f; do cmp -s "$tmp/bundle/web-ui/$f" "$root$work/web-ui/$f" || exit 1; done || bad "name: not every page file is the bundle's"
+grep -q leaderName "$root$work/web-ui/backend.mjs" || bad "name: the installed page does not name the leader"
+for pair in "usr/local/bin/usb16x16-web|6b98e7cf" "usr/local/bin/usb16x16-apply|347a7062" "etc/systemd/system/usb16x16-web.service|f7c7d48c" \
+            "etc/systemd/system/usb16x16-apply.path|6d53b053" "etc/systemd/system/usb16x16-apply.service|23cb5b2e"; do
+  [ "$(sha "$root/${pair%|*}.pre-access" | cut -c1-8)" = "${pair#*|}" ] || bad "name: the kept ${pair%|*} is not the old chain's ${pair#*|}"
+done
+find "$root" -name '*.access-undo' | grep -q . && bad "name: undo copies were left behind"
+grep -q '^restart usb16x16-web.service' "$tmp/systemctl.log" || bad "name: the web service was not restarted"
+grep -Eq 'usb16x16-dante\.service|usb16x16-statime|usb-16x16\.service' <(grep -Ev '^is-active' "$tmp/systemctl.log") && bad "name: it acted on an audio unit"
+run install > "$tmp/name2.out" 2>&1; grep -q 'already installed' "$tmp/name2.out" || bad "name: a second install did not say it was already installed"
+run rollback >/dev/null 2>&1 || bad "name: rollback failed"
+( cd "$root" && find . -type f | LC_ALL=C sort | grep -Ev '^\./(etc/usb-aoip|var/)' | while read -r f; do printf '%s  %s\n' "$(sha "$f")" "$f"; done ) > "$tmp/after.n"
+diff "$tmp/before.n" "$tmp/after.n" >/dev/null || bad "name: rollback did not return to the old chain's files"
+[ $fail = $before ] && ok "a unit on web 1.12.0 (ab05d6ca) with the bundle's applier and units takes web 1.13.0 and the page alone; kept copies stay the old chain's; rollback goes all the way back"
 
 # --- refusals
 before=$fail

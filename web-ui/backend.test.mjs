@@ -835,6 +835,13 @@ test('clockFact and startCheckFact read each state plainly', () => {
   assert.equal(clockFact({state: 'no-leader', detail: 'x'}, 'failed').value, 'No clock: the clock service is not running, so audio will not flow');
   assert.equal(clockFact({state: 'no-leader'}, 'activating').value, 'The clock service is starting');
   assert.equal(clockFact({state: 'locked'}, 'active').value, 'Locked to a leader');
+  // A leader the device could name: the name is the line, the ID the tooltip.
+  const named = {state: 'locked', detail: 'following FF-PULSE-16-DX', leader: '001dc11d27dc00000001', leaderName: 'FF-PULSE-16-DX'};
+  assert.deepEqual(clockFact(named, 'active'), {value: 'Following FF-PULSE-16-DX', short: 'Locked', state: 'ok', title: 'Leader ID 001dc11d27dc00000001'});
+  assert.deepEqual(clockFact({...named, leader: undefined}), {value: 'Following FF-PULSE-16-DX', short: 'Locked', state: 'ok', title: 'following FF-PULSE-16-DX'});
+  for (const leaderName of ['', '   ', null, 7, {}]) assert.equal(clockFact({...named, leaderName}).value, 'Locked to a leader', JSON.stringify(leaderName));
+  assert.equal(clockFact(named, 'failed').short, 'Stopped', 'a name does not outrank a stopped clock service');
+  assert.equal(factFor({...healthy, clock: named}, 'Clock').value, 'Following FF-PULSE-16-DX');
   const starting = {...healthy, services: {...healthy.services, statime: {unit: 'u', state: 'activating'}}, clock: {state: 'no-leader'}};
   assert.deepEqual(pageNotices(starting).map(n => n.id), ['clock-service-starting']);
   assert.equal(pillState(starting).text, 'CLOCK STARTING');
@@ -956,6 +963,12 @@ test('statusCards: the clock card says Running, not Unknown, when Statime runs w
   }
   const locked = clockOf({...healthy, clock: {state: 'locked', detail: 'following leader 00-1d-c1'}});
   assert.deepEqual([locked.value, locked.detail, locked.state], ['Locked', 'following leader 00-1d-c1', 'ok']);
+  assert.equal('title' in locked, false);
+  const named = clockOf({...healthy, clock: {state: 'locked', detail: 'following FF-PULSE-16-DX', leader: '001dc11d27dc00000001', leaderName: 'FF-PULSE-16-DX'}});
+  assert.deepEqual(named, {id: 'clock', label: 'Clock', value: 'Locked', detail: 'Following FF-PULSE-16-DX', state: 'ok', stateText: 'OK', title: 'Leader ID 001dc11d27dc00000001'});
+  assert.equal(JSON.stringify(named).match(/FF-PULSE-16-DX/g).length, 1, 'the name is said once');
+  const noId = clockOf({...healthy, clock: {state: 'locked', detail: 'following FF-PULSE-16-DX', leaderName: 'FF-PULSE-16-DX'}});
+  assert.deepEqual([noId.detail, 'title' in noId], ['Following FF-PULSE-16-DX', false], 'no tooltip that only repeats the line');
   const none = clockOf({...healthy, clock: {state: 'no-leader', detail: 'no clock leader has been heard on the network'}});
   assert.deepEqual([none.value, none.state, none.stateText], ['No leader', 'bad', 'Problem']);
   const looking = clockOf({...healthy, clock: {state: 'unknown', detail: 'looking for a clock leader', timestamps: {mode: 'hardware'}}});

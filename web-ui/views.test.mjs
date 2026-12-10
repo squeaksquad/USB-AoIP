@@ -81,6 +81,13 @@ test('Status: the clock card of a running clock service that does not publish it
   assert.match(draw({state: 'unknown', detail: 'x'}), /Statime active · lock state not published/);
   const locked = draw({state: 'locked', detail: 'following leader 00-1d-c1'});
   assert.match(locked, />Locked</); assert.match(locked, /following leader 00-1d-c1/);
+  assert.doesNotMatch(locked, /title=/);
+  const named = draw({state: 'locked', detail: 'following FF-PULSE-16-DX', leader: '001dc11d27dc00000001', leaderName: 'FF-PULSE-16-DX'});
+  assert.match(named, />Locked</); assert.match(named, />Following FF-PULSE-16-DX</);
+  assert.match(named, /data-card="clock" title="Leader ID 001dc11d27dc00000001"/);
+  assert.equal(named.match(/FF-PULSE-16-DX/g).length, 1, 'the name is said once');
+  assert.doesNotMatch(named, /following FF-PULSE/);
+  assert.match(draw({state: 'locked', leader: '"><b>', leaderName: '<img src=x>'}), /title="Leader ID &quot;&gt;&lt;b&gt;">[\s\S]*Following &lt;img src=x&gt;/);
   assert.match(draw({state: 'no-leader', detail: 'no clock leader has been heard on the network'}), />No leader</);
   const looking = draw({state: 'unknown', detail: 'looking for a clock leader'});
   assert.match(looking, />Searching</); assert.match(looking, /Looking for a clock leader/);

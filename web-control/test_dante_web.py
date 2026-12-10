@@ -26,6 +26,30 @@ JOURNAL = """1791757664.000100 audio-dev usb16x16-dante[76423]: DSP t=1260.1 dsp
 """
 
 
+# One Ferrofish Pulse 16 DX's reply to a unicast PTR question for
+# _netaudio-cmc._udp.local, as received on the development unit's eth0 on
+# 2026-12-10: the question, the PTR, and SRV, TXT and A records.
+FERROFISH_REPLY = bytes.fromhex(
+    "1234840000010001000000030d5f6e6574617564696f2d636d63045f756470056c6f63616c00000c8001c00c000c00010000000a0011"
+    "0e46462d50554c53452d31362d4458c00cc036002100010000000a00170000000022600e50756c736531362d316432376463c01fc036"
+    "001000010000000a00891369643d303031646331316432376463303030300970726f636573733d300f636d63705f766572733d312e32"
+    "2e300e636d63705f6d696e3d312e302e30117365727665725f766572733d342e302e34136368616e6e656c733d307836303030303137"
+    "660b6d663d466572726f666973176d6f64656c3d5f303030303030303030303030303030330000c059000100010000000a0004a9fef8bd")
+# The same reply as another device would give it, and as a device that sends no TXT would.
+OTHER_REPLY = FERROFISH_REPLY.replace(b"FF-PULSE-16-DX", b"SOMEONE-ELSE-0").replace(b"id=001dc11d27dc0000", b"id=00aabbccddee0000")
+NAME_ONLY_REPLY = (bytes.fromhex("123484000000000100000000") + b"\x0d_netaudio-cmc\x04_udp\x05local\x00"
+                   + bytes.fromhex("000c00010000000a000a") + b"\x07Old Box\xc0\x0c")
+ARP_TABLE = """IP address       HW type     Flags       HW address            Mask     Device
+192.168.1.1      0x1         0x2         f8:d0:0e:01:c2:93     *        wlan0
+192.168.1.9      0x1         0x2         aa:bb:cc:00:00:01     *        wlan0
+169.254.130.58   0x1         0x2         68:5b:35:a3:9e:c1     *        eth0
+169.254.97.136   0x1         0x2         68:5b:35:a3:9e:c1     *        eth0
+169.254.1.9      0x1         0x2         AA:BB:CC:00:00:01     *        eth0
+169.254.1.10     0x1         0x0         aa:bb:cc:00:00:02     *        eth0
+169.254.1.11     0x1         0x0         00:00:00:00:00:00     *        eth0
+169.254.248.189  0x1         0x2         00:1d:c1:1d:27:dc     *        eth0
+"""
+
 ENV_KEYS = ("USB16X16_APPLY_INBOX", "USB16X16_APPLY_STATE", "USB16X16_DANTE_CONF", "USB16X16_DANTE_RUN_DIR",
             "USB16X16_DSP_DIR", "USB16X16_STACK", "USB16X16_INFERNO_CONF", "USB16X16_STARTCHECK_STATUS",
             "USB16X16_STATIME_CONF", "USB16X16_CLOCK_STATE_FILE")
@@ -332,12 +356,308 @@ class DanteWebTests(unittest.TestCase):
         slow = {"services": {"statime": {"state": "failed"}}, "profile": {}}
         self.assertEqual(self.snapshot(slow)["clock"]["state"], "no-leader")
 
+    # ---- the clock leader's name (mDNS)
+
+    def test_mdns_reply_of_a_real_device_gives_its_name_and_id(self):
+        parse = self.web.parse_mdns_netaudio_names
+        self.assertEqual(parse(FERROFISH_REPLY), [("FF-PULSE-16-DX", "001dc11d27dc0000")])
+        # Our own question (and any other host's) is not an answer.
+        self.assertEqual(parse(self.web._mdns_query()), [])
+        query = self.web._mdns_query()
+        self.assertEqual(query[2:12], bytes.fromhex("00000001000000000000"))
+        self.assertTrue(query.endswith(b"\x0d_netaudio-cmc\x04_udp\x05local\x00\x00\x0c\x80\x01"), "PTR, QU bit")
+
+    def test_mdns_parser_survives_truncated_and_corrupt_packets(self):
+        parse = self.web.parse_mdns_netaudio_names
+        for cut in range(len(FERROFISH_REPLY)):
+            self.assertIsInstance(parse(FERROFISH_REPLY[:cut]), list, cut)
+        # Cut anywhere before the last record ends, the record counts no longer hold: nothing is believed.
+        for cut in (0, 5, 12, 40, 60, 100, 200, len(FERROFISH_REPLY) - 1):
+            self.assertEqual(parse(FERROFISH_REPLY[:cut]), [], cut)
+        for index in range(len(FERROFISH_REPLY)):
+            for value in (0x00, 0xC0, 0xFF):
+                packet = bytearray(FERROFISH_REPLY)
+                packet[index] = value
+                for name, device_id in parse(bytes(packet)):
+                    self.assertLessEqual(len(name), 64)
+                    self.assertTrue(name.isprintable() and name == name.strip() and name)
+                    self.assertTrue(device_id is None or self.web._RE_DANTE_ID.fullmatch(device_id))
+        self.assertEqual(parse(b""), [])
+        self.assertEqual(parse(b"\xff" * 600), [])
+
+    def test_mdns_parser_stops_at_a_compression_loop(self):
+        parse = self.web.parse_mdns_netaudio_names
+        header = bytes.fromhex("000084000000000100000000")
+        # A name that points at itself, and two that point at each other.
+        self.assertEqual(parse(header + b"\xc0\x0c" + bytes.fromhex("000c000100000078") + b"\x00\x02\xc0\x0c"), [])
+        self.assertEqual(parse(header + b"\xc0\x0e\xc0\x0c" + bytes.fromhex("000c000100000078") + b"\x00\x02\xc0\x0c"), [])
+        with self.assertRaises(ValueError):
+            self.web._dns_name(header + b"\xc0\x0c", 12)
+        # A legal chain of pointers longer than the limit is refused too; a short one is read.
+        chain = bytearray(12) + b"\x01a\x00"
+        for _ in range(20):
+            chain += bytes([0xC0 | ((len(chain) - 2) >> 8), (len(chain) - 2) & 0xFF]) if len(chain) > 15 else b"\xc0\x0c"
+        self.assertEqual(self.web._dns_name(bytes(chain), 15), ((b"a",), 17))
+        with self.assertRaises(ValueError):
+            self.web._dns_name(bytes(chain), len(chain) - 2)
+        # A pointer past the end, a label past the end, a name over 255 bytes.
+        for bad in (b"\xc0\xff", b"\x3fabc", b"\x40a\x00", (b"\x3f" + b"a" * 63) * 5 + b"\x00"):
+            with self.assertRaises(ValueError, msg=repr(bad[:8])):
+                self.web._dns_name(bytes(12) + bad, 12)
+
+    def test_mdns_names_are_cleaned_and_ids_checked(self):
+        parse = self.web.parse_mdns_netaudio_names
+
+        def reply(instance: bytes, txt: bytes | None, service: bytes = b"_netaudio-cmc"):
+            name = bytes([len(service)]) + service + b"\x04_udp\x05local\x00"
+            target = bytes([len(instance)]) + instance + b"\xc0\x0c"
+            packet = bytes.fromhex("000084000000") + (2 if txt is not None else 1).to_bytes(2, "big") + bytes(4)
+            packet += name + bytes.fromhex("000c000100000078") + len(target).to_bytes(2, "big")
+            at = len(packet)
+            packet += target
+            if txt is not None:
+                rdata = bytes([len(txt)]) + txt
+                packet += bytes([0xC0, at]) + bytes.fromhex("0010000100000078") + len(rdata).to_bytes(2, "big") + rdata
+            return packet
+
+        self.assertEqual(parse(reply(b"Stage Box", b"id=001DC11D27DC0000")), [("Stage Box", "001dc11d27dc0000")])
+        self.assertEqual(parse(reply(b"Stage Box", None)), [("Stage Box", None)])
+        self.assertEqual(parse(reply(b"Stage Box", None, b"_netaudio-arc")), [("Stage Box", None)])
+        self.assertEqual(parse(reply(b"Stage Box", None, b"_other-service")), [], "another service's instances are not devices")
+        self.assertEqual(parse(reply(b"Stage Box", b"id=$(reboot)")), [("Stage Box", None)], "an ID that is not sixteen hex digits is dropped")
+        self.assertEqual(parse(reply(b"Stage Box", b"id=001dc11d27dc")), [("Stage Box", None)])
+        self.assertEqual(parse(reply(b"  A\x00\x1b[31m\nB\x7f ", None)), [("A[31mB", None)], "no control characters")
+        self.assertEqual(parse(reply(b"\x00\x01 ", None)), [], "a name with nothing printable is no name")
+        self.assertEqual(parse(reply(b"x" * 63, None))[0][0], "x" * 63)
+        self.assertEqual(parse(reply("Caf\u00e9 \u00dcbung".encode(), None)), [("Caf\u00e9 \u00dcbung", None)])
+        self.assertEqual(parse(reply(b"caf\xe9", None)), [("caf", None)], "bytes that are not UTF-8 are dropped")
+        self.assertEqual(self.web._clean_instance_name(b"y" * 200), "y" * 64)
+
+    def test_leader_mac_candidates(self):
+        macs = self.web.leader_mac_candidates
+        self.assertEqual(macs("001dc11d27dc00000001"), {"00:1d:c1:1d:27:dc"}, "PTPv1: the MAC and zeros")
+        self.assertEqual(macs("001dc1fffe1d27dc0001"), {"00:1d:c1:ff:fe:1d", "00:1d:c1:1d:27:dc"}, "PTPv2: an EUI-64")
+        self.assertEqual(macs("001DC1FFFE1D27DC0001"), {"00:1d:c1:ff:fe:1d", "00:1d:c1:1d:27:dc"})
+        self.assertEqual(macs("001dc11d27dc"), {"00:1d:c1:1d:27:dc"})
+        for bad in ("", "001dc1", "$(reboot)$(reboot)", "zz1dc11d27dc0000", None):
+            self.assertEqual(macs(bad), set(), repr(bad))
+
+    def test_arp_ip_for_macs(self):
+        arp = self.web.arp_ip_for_macs
+        table = self.root / "arp"
+        table.write_text(ARP_TABLE)
+        leader = {"00:1d:c1:1d:27:dc"}
+        self.assertEqual(arp(leader, "eth0", table), "169.254.248.189")
+        self.assertEqual(arp(leader, None, table), "169.254.248.189")
+        self.assertEqual(arp(leader, "wlan0", table), "169.254.248.189", "not on that interface: any row with the MAC")
+        self.assertEqual(arp({"68:5b:35:a3:9e:c1"}, "eth0", table), "169.254.130.58", "the first of two")
+        self.assertEqual(arp({"aa:bb:cc:00:00:01"}, "eth0", table), "169.254.1.9", "the interface's row before another's")
+        self.assertEqual(arp({"aa:bb:cc:00:00:01"}, None, table), "192.168.1.9")
+        self.assertIsNone(arp({"aa:bb:cc:00:00:02"}, "eth0", table), "an incomplete entry")
+        self.assertIsNone(arp({"00:00:00:00:00:00"}, "eth0", table))
+        self.assertIsNone(arp({"de:ad:be:ef:00:00"}, "eth0", table))
+        self.assertIsNone(arp(set(), "eth0", table))
+        self.assertIsNone(arp(leader, "eth0", self.root / "no-such-file"))
+        table.write_text("nonsense\n\x00\x01 00:1d:c1:1d:27:dc\nnot.an.ip.x 0x1 0x2 00:1d:c1:1d:27:dc * eth0\n999 0x1 zz 00:1d:c1:1d:27:dc * eth0\n")
+        self.assertIsNone(arp(leader, "eth0", table))
+
+    def fake_network(self, replies):
+        """Stand-in for _mdns_ask: replies is {target: [(sender, packet), ...]}; returns the list of questions asked."""
+        asked = []
+
+        def ask(target, local_ip, multicast):
+            asked.append((target, local_ip, multicast))
+            for sender, packet in replies.get(target, []):
+                yield sender, self.web.parse_mdns_netaudio_names(packet)
+
+        self.web._mdns_ask = ask
+        return asked
+
+    def test_leader_name_is_asked_of_the_leader_first_and_of_the_group_second(self):
+        resolve = self.web.resolve_dante_leader_name
+        table = self.root / "arp"
+        table.write_text(ARP_TABLE)
+        leader, ip, group = "001dc11d27dc00000001", "169.254.248.189", "224.0.0.251"
+        asked = self.fake_network({ip: [(ip, FERROFISH_REPLY)]})
+        self.assertEqual(resolve(leader, "eth0", "169.254.92.97", table), "FF-PULSE-16-DX")
+        self.assertEqual(asked, [(ip, "169.254.92.97", False)], "one question, to the leader alone")
+        # The EUI-64 form of the same device's identity finds the same device.
+        self.assertEqual(resolve("001dc1fffe1d27dc0001", "eth0", None, table), "FF-PULSE-16-DX")
+        # No neighbour entry: the group is asked, and only the leader's ID is believed.
+        asked = self.fake_network({group: [("169.254.7.7", OTHER_REPLY), (ip, FERROFISH_REPLY)]})
+        self.assertEqual(resolve(leader, "eth0", None, self.root / "no-arp"), "FF-PULSE-16-DX")
+        self.assertEqual(asked, [(group, None, True)])
+        asked = self.fake_network({group: [("169.254.7.7", OTHER_REPLY)]})
+        self.assertIsNone(resolve(leader, "eth0", None, self.root / "no-arp"), "another device's name is not the leader's")
+        # The leader's address is silent: the group is asked next.
+        asked = self.fake_network({group: [(ip, FERROFISH_REPLY)]})
+        self.assertEqual(resolve(leader, "eth0", None, table), "FF-PULSE-16-DX")
+        self.assertEqual([a[0] for a in asked], [ip, group])
+        # A reply from the leader's address carrying another ID is not believed; nor a reply from elsewhere.
+        asked = self.fake_network({ip: [("169.254.7.7", FERROFISH_REPLY), (ip, OTHER_REPLY)]})
+        self.assertIsNone(resolve(leader, "eth0", None, table))
+        self.assertEqual([a[0] for a in asked], [ip, group])
+        # One name and no ID from the leader's own address is its name; from the group it is not.
+        asked = self.fake_network({ip: [(ip, NAME_ONLY_REPLY)], group: [(ip, NAME_ONLY_REPLY)]})
+        self.assertEqual(resolve(leader, "eth0", None, table), "Old Box")
+        self.assertIsNone(resolve(leader, "eth0", None, self.root / "no-arp"))
+        # Nothing is asked for an identity that is not hex.
+        asked = self.fake_network({})
+        for bad in ("", "xyz", "$(reboot)$(reboot)", None):
+            self.assertIsNone(resolve(bad, "eth0", None, table))
+        self.assertEqual(asked, [])
+
+    def test_leader_name_never_raises(self):
+        resolve = self.web.resolve_dante_leader_name
+        table = self.root / "arp"
+        table.write_text(ARP_TABLE)
+
+        def broken(target, local_ip, multicast):
+            raise OSError("network is unreachable")
+            yield  # pragma: no cover
+
+        self.web._mdns_ask = broken
+        self.assertIsNone(resolve("001dc11d27dc00000001", "eth0", None, table))
+        self.web._mdns_ask = mock.Mock(side_effect=RuntimeError("anything"))
+        self.assertIsNone(resolve("001dc11d27dc00000001", "eth0", None, table))
+
+    def test_mdns_ask_sends_one_question_and_reads_replies(self):
+        # The real socket code against a responder on the loopback interface.
+        import socket as so
+        import threading
+        with so.socket(so.AF_INET, so.SOCK_DGRAM) as responder:
+            responder.bind(("127.0.0.1", 0))
+            responder.settimeout(2.0)
+            got = []
+
+            def serve():
+                try:
+                    packet, sender = responder.recvfrom(2048)
+                except OSError:
+                    return
+                got.append(packet)
+                responder.sendto(b"junk", sender)
+                responder.sendto(FERROFISH_REPLY, sender)
+
+            thread = threading.Thread(target=serve)
+            thread.start()
+            self.web.MDNS_PORT = responder.getsockname()[1]
+            self.web.MDNS_TIMEOUT_S = 0.3
+            started = time.monotonic()
+            replies = list(self.web._mdns_ask("127.0.0.1", "127.0.0.1", multicast=False))
+            thread.join()
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(self.web.parse_mdns_netaudio_names(got[0]), [])
+        self.assertEqual(got[0][12:], b"\x0d_netaudio-cmc\x04_udp\x05local\x00\x00\x0c\x80\x01")
+        self.assertEqual(replies, [("127.0.0.1", []), ("127.0.0.1", [("FF-PULSE-16-DX", "001dc11d27dc0000")])])
+        # Nobody answering costs the timeout and nothing else.
+        self.assertEqual(list(self.web._mdns_ask("127.0.0.1", None, multicast=False)), [])
+
+    def test_clock_state_names_the_leader(self):
+        clock = self.web.clock_state
+        port = ("Slave", "001dc11d27dc00000001", 30.0)
+        self.assertEqual(clock("active", "warn", port, leader_name="FF-PULSE-16-DX"),
+                         {"state": "locked", "detail": "following FF-PULSE-16-DX",
+                          "leader": "001dc11d27dc00000001", "leaderName": "FF-PULSE-16-DX"})
+        self.assertEqual(clock("active", "warn", port, leader_name=None),
+                         {"state": "locked", "detail": "following leader 001dc11d27dc00000001"})
+        self.assertEqual(clock("active", "warn", port), clock("active", "warn", port, leader_name=""))
+        self.assertEqual(clock("active", "warn", ("Slave", "", 1.0), leader_name="FF-PULSE-16-DX"),
+                         {"state": "locked", "detail": "following FF-PULSE-16-DX", "leaderName": "FF-PULSE-16-DX"})
+        # A name changes nothing about a port that follows nobody, or a stopped follower.
+        self.assertNotIn("leaderName", clock("active", "warn", ("Master", "", 5.0), leader_name="X"))
+        self.assertNotIn("leaderName", clock("active", "warn", ("Listening", "", 60.0), leader_name="X"))
+        self.assertEqual(clock("inactive", "warn", port, leader_name="X")["state"], "no-leader")
+
+    def test_collector_asks_for_the_leaders_name_once_and_keeps_it(self):
+        leader = "001dc11d27dc00000001"
+        path = self.root / "port-state"
+        path.write_text(f"state=Slave port=1 leader={leader}\n")
+        answers = ["FF-PULSE-16-DX"]
+        calls = []
+
+        def resolve(asked, iface, local_ip=None, arp_path=None):
+            calls.append((asked, iface, local_ip))
+            return answers[0]
+
+        self.web.resolve_dante_leader_name = resolve
+        clock = [1000.0]
+        collector = self.web.Collector(self.root, self.root)
+        with mock.patch.object(self.web.time, "monotonic", lambda: clock[0]):
+            collector.refresh_leader_name("169.254.92.97")
+            collector.refresh_leader_name("169.254.92.97")
+            self.assertEqual(calls, [(leader, self.web.AOIP_INTERFACE, "169.254.92.97")], "asked once while the answer is fresh")
+            clock[0] += self.web.LEADER_NAME_TTL_S - 1
+            collector.refresh_leader_name(None)
+            self.assertEqual(len(calls), 1)
+            clock[0] += 2
+            answers[0] = None
+            collector.refresh_leader_name(None)
+            self.assertEqual(len(calls), 2, "asked again after the hit's five minutes")
+            self.assertEqual(collector._leader_name_cache[leader][1], "FF-PULSE-16-DX", "one silence does not unname the leader")
+            clock[0] += self.web.LEADER_NAME_MISS_TTL_S - 1
+            collector.refresh_leader_name(None)
+            self.assertEqual(len(calls), 2)
+            clock[0] += 2
+            collector.refresh_leader_name(None)
+            self.assertEqual(len(calls), 3, "a miss is asked again after thirty seconds")
+            # A leader never named: the miss is remembered too.
+            other = "00aabbccddee00000001"
+            path.write_text(f"state=Slave port=1 leader={other}\n")
+            collector.refresh_leader_name(None)
+            collector.refresh_leader_name(None)
+            self.assertEqual([c[0] for c in calls[3:]], [other])
+            self.assertEqual(collector._leader_name_cache[other][1], None)
+            # Not following, or no leader in the file: nothing is asked.
+            for text in ("state=Master port=1 leader=\n", "state=Listening port=1 leader=\n", "state=Slave port=1 leader=\n"):
+                path.write_text(text)
+                clock[0] += 1000
+                collector.refresh_leader_name(None)
+            path.unlink()
+            collector.refresh_leader_name(None)
+            self.assertEqual(len(calls), 4)
+            # The cache is bounded.
+            answers[0] = "N"
+            for index in range(40):
+                path.write_text(f"state=Slave port=1 leader={index:012x}00000001\n")
+                collector.refresh_leader_name(None)
+            self.assertEqual(len(collector._leader_name_cache), self.web.LEADER_NAME_CACHE_MAX)
+
+    def test_snapshot_carries_the_cached_name_and_the_fast_tier_never_asks(self):
+        leader = "001dc11d27dc00000001"
+        (self.root / "port-state").write_text(f"state=Slave port=1 leader={leader}\n")
+        calls = []
+        self.web.resolve_dante_leader_name = lambda *a, **k: calls.append(a) or "FF-PULSE-16-DX"
+        collector = self.web.Collector(self.root, self.root)
+        collector._slow = {"services": {"gadget": {"state": "active"}, "dante": {"state": "active"}, "statime": {"state": "active"}},
+                           "profile": {"selected": "direct", "profiles": []}}
+        collector._daemon = {"owner": {"present": False}}
+        collector._fast = collector.collect_fast()
+        self.assertEqual(collector.build()["clock"], {"state": "locked", "detail": f"following leader {leader}"})
+        self.assertEqual(calls, [], "neither the fast tier nor a snapshot asks the network")
+        self.web.run = lambda argv, timeout=4.0: None
+        self.web.interface_address = lambda name: "169.254.92.97"
+        collector.collect_slow()
+        self.assertEqual(calls, [(leader, self.web.AOIP_INTERFACE, "169.254.92.97")], "the slow tier asks")
+        for _ in range(3):
+            collector._fast = collector.collect_fast()
+            clock = collector.build()["clock"]
+        clock.pop("timestamps")
+        self.assertEqual(clock, {"state": "locked", "detail": "following FF-PULSE-16-DX", "leader": leader, "leaderName": "FF-PULSE-16-DX"})
+        collector.collect_slow()
+        self.assertEqual(len(calls), 1)
+        # Another leader takes over: the old name is not shown for it.
+        (self.root / "port-state").write_text("state=Slave port=1 leader=00aabbccddee00000001\n")
+        self.assertEqual(collector.build()["clock"]["detail"], "following leader 00aabbccddee00000001")
+        self.assertNotIn("leaderName", collector.build()["clock"])
+
     def test_existing_fields_are_still_there(self):
         snapshot = self.snapshot()
         for key in ("ok", "generated", "service", "host", "audio", "stack", "mode", "meters", "dsp", "owner",
                     "apply", "dspLive"):
             self.assertIn(key, snapshot)
-        self.assertEqual(snapshot["service"]["version"], "1.12.0")
+        self.assertEqual(snapshot["service"]["version"], "1.13.0")
 
     def test_the_dante_dsp_answer_runs_no_engine_probe(self):
         collector = self.web.Collector(self.root, self.root)

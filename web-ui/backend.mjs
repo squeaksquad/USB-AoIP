@@ -494,6 +494,8 @@ export function systemFacts(health) {
   return rows;
 }
 
+const LOCKED_UNNAMED = 'Locked to a leader';
+
 /** The network clock in words: {value, short, state, title}; `short` is the
  *  Status card's headline. Absent means unknown.
  *  `statime` is the clock service's unit state: while it is not running, the
@@ -503,7 +505,12 @@ export function clockFact(clock, statime) {
   if (statime === 'activating') return {value: 'The clock service is starting', short: 'Starting', state: 'warn', title: detail};
   if (statime && statime !== 'active' && statime !== 'unknown') return {value: 'No clock: the clock service is not running, so audio will not flow', short: 'Stopped', state: 'bad', title: detail};
   switch (clock?.state) {
-    case 'locked': return {value: 'Locked to a leader', short: 'Locked', state: 'ok', title: detail};
+    case 'locked': {
+      // The device names the leader when the leader answers to its name.
+      const name = typeof clock.leaderName === 'string' ? clock.leaderName.trim() : '';
+      if (name) return {value: `Following ${name}`, short: 'Locked', state: 'ok', title: typeof clock.leader === 'string' && clock.leader ? `Leader ID ${clock.leader}` : detail};
+      return {value: LOCKED_UNNAMED, short: 'Locked', state: 'ok', title: detail};
+    }
     case 'no-leader': return {value: 'No clock leader on the network: audio will not flow until another Dante device leads the clock', short: 'No leader', state: 'bad', title: detail};
   }
   if (clock?.state === 'unknown' && statime === 'active') {
@@ -1071,7 +1078,10 @@ export function statusCards(health) {
 
   if (dante) {
     const clock = clockFact(health.clock, unitState(health, 'statime'));
-    card('clock', 'Clock', clock.short, clock.state === 'ok' ? (clock.title || 'Following the network clock leader') : clock.value, clock.state, words[clock.state] || '');
+    // A named leader is the card's line and its ID the tooltip; unnamed, the device's own detail is the line.
+    const named = clock.state === 'ok' && clock.value !== LOCKED_UNNAMED;
+    card('clock', 'Clock', clock.short, named ? clock.value : clock.state === 'ok' ? (clock.title || 'Following the network clock leader') : clock.value, clock.state, words[clock.state] || '');
+    if (named && clock.title && clock.title.toLowerCase() !== clock.value.toLowerCase()) cards[cards.length - 1].title = clock.title;
   } else {
     const ptp = health.ptp?.status;
     card('clock', 'Clock', ptp === 'locked' ? 'Locked' : ptp ? (ptp === 'unavailable' ? 'Unknown' : ptp) : 'Unknown',
