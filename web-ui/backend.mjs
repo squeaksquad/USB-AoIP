@@ -16,6 +16,7 @@ export const METERS_PATH = '/api/meters';
 export const METER_POLL_MS = 100;
 
 import { actionNote, isActionReceipt } from './actions.mjs';
+import { isDefaultUsbOnlySources } from './sources.mjs';
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -800,16 +801,34 @@ function loadCompiler(importImpl = path => import(path)) {
  *  artifact is byte for byte what it was before the section existed.
  *  `plainShapeKey` is the key of the same artifact without the section (the
  *  same as `shapeKey` when it has none), so liveState can tell an edit that
- *  changes the pipeline from a running preset installed before the section. */
-function compileArtifact(compiler, config, {shape = 'fixed', rate = 48000, monitor = false} = {}) {
-  const result = compiler.compile(config, compiler.fileDevices('in.raw', 'out.raw', 'S32_LE', 1024, rate), {shape, monitor});
+ *  changes the pipeline from a running preset installed before the section.
+ *  `sources` writes the section as version 2 (the Control Room's sources)
+ *  even for a preset with only the computer as its source; the page turns it
+ *  on only for an engine that takes it (sourcesEngine(health)). A preset
+ *  with other sources is version 2 whatever the flag says: sourcesProblem
+ *  says so before it is sent to an engine that would refuse it.
+ *  `preferShape` (the running preset's shape key) keeps live edits going on
+ *  a preset installed before sources: when the version 2 artifact does not
+ *  have that shape and the same preset without the flag does, the one
+ *  without is returned. `sourcesSection` says which version came out. */
+function compileArtifact(compiler, config, {shape = 'fixed', rate = 48000, monitor = false, sources = false} = {}) {
+  const result = compiler.compile(config, compiler.fileDevices('in.raw', 'out.raw', 'S32_LE', 1024, rate), {shape, monitor, sources: Boolean(monitor && sources)});
   const artifact = compiler.bridgeArtifact(result, {presetName: config.name});
   return {result, artifact};
 }
 
-export async function compileDraft(config, importImpl, {shape = 'fixed', rate = 48000, monitor = false} = {}) {
+/** Whether a compiled artifact carries version 2 of the monitor section. */
+export const hasSourcesSection = artifact => /\nmonitor 2\n/.test(artifact);
+
+export async function compileDraft(config, importImpl, {shape = 'fixed', rate = 48000, monitor = false, sources = false, preferShape = null} = {}) {
   const compiler = await loadCompiler(importImpl);
-  const {result, artifact} = compileArtifact(compiler, config, {shape, rate, monitor});
+  if (monitor && sources && preferShape) {
+    const first = await compileDraft(config, importImpl, {shape, rate, monitor, sources});
+    if (first.shapeKey === preferShape || !first.sourcesSection) return first;
+    const plain = await compileDraft(config, importImpl, {shape, rate, monitor, sources: false});
+    return plain.shapeKey === preferShape && !plain.sourcesSection ? plain : first;
+  }
+  const {result, artifact} = compileArtifact(compiler, config, {shape, rate, monitor, sources});
   const delay = compiler.delayLatency(config, rate);
   // Coefficient rows only: five numbers, of which the first is not an index.
   const sections = (artifact.match(/^-?\d*\.?\d+(e[-+]?\d+)? -?\S+ -?\S+ -?\S+ -?\S+$/gm) || [])
@@ -818,7 +837,7 @@ export async function compileDraft(config, importImpl, {shape = 'fixed', rate = 
   const at = artifact.indexOf('\nmonitor ');
   const plainShapeKey = at < 0 ? shapeKey : await compiler.artifactShapeKey(`${artifact.slice(0, at + 1)}end\n`);
   const sha256 = await compiler.sha256Hex(artifact);
-  return {artifact, report: result.report, delay, sections, shapeKey, plainShapeKey, sha256};
+  return {artifact, report: result.report, delay, sections, shapeKey, plainShapeKey, sha256, sourcesSection: hasSourcesSection(artifact)};
 }
 
 /** Whether the device's engine knows the artifact's monitor section: the
@@ -827,6 +846,31 @@ export async function compileDraft(config, importImpl, {shape = 'fixed', rate = 
  *  False when unknown, on an older service and standalone. */
 export const monitorEngine = health => health?.control?.monitor?.engine === true;
 
+/** Whether the device's engine takes Control Room sources (version 2 of the
+ *  monitor section): the service's control.monitor.sources. False when
+ *  unknown, on an older service or owner, and standalone. */
+export const sourcesEngine = health => monitorEngine(health) && health?.control?.monitor?.sources === true;
+
+/** Whether a preset needs an engine that takes sources: anything but the
+ *  computer's sixteen channels as its one source, or 32 Dante channels. */
+export function presetNeedsSources(config) {
+  const io = config?.io;
+  const plainIo = !io || (io.usb === 16 && io.danteRx === 16 && io.danteTx === 16);
+  return !plainIo || (Array.isArray(config?.sources) && !isDefaultUsbOnlySources(config.sources));
+}
+
+/**
+ * Why this preset cannot go to this device, or '' when it can: it has
+ * sources of its own and the device's engine takes none. The compiler would
+ * still write them (a preset is never silently cut down to the computer),
+ * and the device would refuse the file; this says why first, in words.
+ * Not connected is not a problem: there is nothing to refuse it.
+ */
+export function sourcesProblem(config, health) {
+  if (!health || !presetNeedsSources(config) || sourcesEngine(health)) return '';
+  return `${config.name || 'This preset'} has Control Room sources of its own (${(config.sources || []).map(s => s.label).join(', ')}), and this device's engine takes only the computer's sixteen channels. Update the device's audio engine to one that takes sources, or go back to the one Computer source.`;
+}
+
 /** One compiled draft per rate (SAMPLE_RATE_DESIGN.md, step 3): the Pi has
  *  no compiler, so a preset is compiled here at every rate the endpoint
  *  offers and the store keeps one artifact per rate, so a rate change finds
@@ -834,12 +878,12 @@ export const monitorEngine = health => health?.control?.monitor?.engine === true
  *  OFFERED_RATES (44.1 and 48 kHz since 2026-10-28, 96 since 2026-10-31). A rate the preset cannot
  *  compile at fails the whole call: a preset is never stored with a rate
  *  missing. The page itself sends every Dante rate (compileOtherRates). */
-export async function compileDraftRates(config, importImpl, {shape = 'fixed', rates, monitor = false} = {}) {
+export async function compileDraftRates(config, importImpl, {shape = 'fixed', rates, monitor = false, sources = false} = {}) {
   const compiler = await loadCompiler(importImpl);
   const wanted = rates ?? compiler.OFFERED_RATES;
   if (!Array.isArray(wanted) || !wanted.length) throw new Error('No rate to compile at');
   const byRate = {};
-  for (const rate of wanted) byRate[rate] = await compileDraft(config, importImpl, {shape, rate, monitor});
+  for (const rate of wanted) byRate[rate] = await compileDraft(config, importImpl, {shape, rate, monitor, sources});
   return byRate;
 }
 
@@ -855,12 +899,12 @@ export function runningRate(health) {
  *  the Dante applier stores one artifact per rate and the endpoint runs the one
  *  for its rate (SAMPLE_RATE_DESIGN.md, step 4d). All six, not only the
  *  offered ones, so a rate offered later finds every saved preset ready. */
-export async function compileOtherRates(config, importImpl, {shape = 'fixed', except = 48000, monitor = false} = {}) {
+export async function compileOtherRates(config, importImpl, {shape = 'fixed', except = 48000, monitor = false, sources = false} = {}) {
   const compiler = await loadCompiler(importImpl);
   const rates = compiler.DANTE_RATES.filter(rate => rate !== except);
   if (!rates.length) throw new Error('No rate to compile at');
   const out = {};
-  for (const rate of rates) out[rate] = compileArtifact(compiler, config, {shape, rate, monitor}).artifact;
+  for (const rate of rates) out[rate] = compileArtifact(compiler, config, {shape, rate, monitor, sources}).artifact;
   return out;
 }
 
@@ -939,7 +983,7 @@ export function liveState(health, draftShapeKey, draftPlainShapeKey = null) {
   if (draftShapeKey !== live.dspShape && draftPlainShapeKey && draftPlainShapeKey !== draftShapeKey && draftPlainShapeKey === live.dspShape) {
     return {...base, state: 'needs-apply', reason: `${live.name} was installed without the monitor block. Compile & apply it to add the monitor; edits then go live again.`};
   }
-  if (draftShapeKey !== live.dspShape) return {...base, state: 'needs-apply', reason: 'This edit changes the pipeline\'s shape (routing, a speaker layout, a speaker set or headphones added or removed, a subwoofer choice, a 48 dB/oct slope, or an input\'s first send). Compile & apply to run it.'};
+  if (draftShapeKey !== live.dspShape) return {...base, state: 'needs-apply', reason: 'This edit changes the pipeline\'s shape (routing, a speaker layout, a speaker set or headphones added or removed, a source added, removed or moved, a subwoofer choice, a 48 dB/oct slope, or an input\'s first send). Compile & apply to run it.'};
   return {...base, state: 'live', reason: `Edits go to the running ${terms.engine} as you make them; not kept across a restart until committed.`};
 }
 
@@ -1126,18 +1170,37 @@ export function statusCards(health) {
  * missing: what the computer sends, what goes to the network (after the
  * processing), what comes from the network (on its way to the computer).
  */
-const tapBank = tap => Array.isArray(tap?.peakDb) && tap.peakDb.length === 16
+// A tap is as wide as what it meters: 16 for the computer and the outputs,
+// up to 32 for the Dante side of an owner with 32 channels (1 to 32 in all).
+export const TAP_MAX_CHANNELS = 32;
+const tapBank = tap => Array.isArray(tap?.peakDb) && tap.peakDb.length >= 1 && tap.peakDb.length <= TAP_MAX_CHANNELS
   ? tap.peakDb.map((peak, i) => ({peak, rms: tap.rmsDb?.[i] ?? null, clipped: tap.clipped?.[i] ?? 0}))
   : null;
+// A Status row draws sixteen meters: a wider tap shows its first sixteen, a
+// narrower one reads as no signal on the channels it lacks.
+const statusBank = tap => {
+  const bank = tapBank(tap);
+  return bank && Array.from({length: 16}, (_, i) => bank[i] ?? {peak: null, rms: null, clipped: 0});
+};
+
+/**
+ * The two sides a Control Room source can come from, each a bank as wide as
+ * its tap or null: {usb, dante}. `usb` is what the computer sends, `dante`
+ * what arrives from the network, both before any processing.
+ */
+export function sourceBanks(meters) {
+  const taps = meters?.taps || {};
+  return {usb: tapBank(taps['usb-capture']), dante: tapBank(taps['dante-capture'] ?? taps['ravenna-capture'])};
+}
 
 /** The Dante owner's monitor-in tap (after the DSP stage, before the
  *  monitor's level, dim, mute and solo) as a bank, or null: it is written
  *  only while a preset with a monitor section runs. Not a Status row. */
-export const preFaderBank = meters => tapBank(meters?.taps?.['monitor-in']);
+export const preFaderBank = meters => statusBank(meters?.taps?.['monitor-in']);
 
 export function meterRows(meters) {
   const taps = meters?.taps || {};
-  const bank = tapBank;
+  const bank = statusBank;
   return [
     {id: 'computer', title: 'From the computer', note: 'USB, before the processing', bank: bank(taps['usb-capture'])},
     {id: 'to-network', title: 'To the network', note: 'After the processing: what the outputs carry', bank: bank(taps['dante-playback'] ?? taps['ravenna-playback'])},

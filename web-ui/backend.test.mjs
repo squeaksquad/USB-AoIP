@@ -1072,3 +1072,121 @@ test('a running preset installed without the section is the needs-apply path, sa
     {name: 'user-room', user: true, dspLive: true, dspShape: on.shapeKey, dspSha256: 'file-1'}]}});
   assert.equal(liveState(applied, on.shapeKey, on.plainShapeKey).state, 'live');
 });
+
+// ---- Sources (milestone A6): the engine's capability, the compile flag, and taps of any width
+
+import { sourcesEngine, presetNeedsSources, sourcesProblem, sourceBanks, hasSourcesSection, TAP_MAX_CHANNELS } from './backend.mjs';
+import { addSource } from './sources.mjs';
+
+const engineHealth = monitor => liveHealth({control: {apply: {available: true}, monitor}});
+
+test('sourcesEngine: only an engine that knows the monitor section and says it takes sources', () => {
+  assert.equal(sourcesEngine(engineHealth({available: true, engine: true, sources: true})), true);
+  assert.equal(sourcesEngine(engineHealth({available: true, engine: true, sources: false})), false);
+  assert.equal(sourcesEngine(engineHealth({available: true, engine: true})), false, 'an older service does not say');
+  assert.equal(sourcesEngine(engineHealth({available: true, engine: false, sources: true})), false);
+  assert.equal(sourcesEngine(null), false);
+});
+
+test('compileDraft: version 2 of the section only with the sources flag, or for a preset with sources of its own', async () => {
+  const preset = createConfig();
+  const v1 = await compileDraft(preset, undefined, {monitor: true});
+  assert.match(v1.artifact, /\nmonitor 1\n/);
+  assert.equal(v1.sourcesSection, false);
+  // The flag: the same preset as version 2, for an engine that takes sources.
+  const v2 = await compileDraft(preset, undefined, {monitor: true, sources: true});
+  assert.match(v2.artifact, /\nmonitor 2\n/);
+  assert.equal(v2.sourcesSection, true);
+  assert.equal(hasSourcesSection(v2.artifact), true);
+  assert.notEqual(v2.shapeKey, v1.shapeKey, 'the sources are shape');
+  assert.equal(v2.plainShapeKey, v1.plainShapeKey, 'the pipeline under the section is the same');
+  // The default is off, and without the monitor section the flag writes nothing.
+  assert.equal((await compileDraft(preset, undefined, {monitor: true, sources: false})).artifact, v1.artifact);
+  const bare = await compileDraft(preset, undefined, {sources: true});
+  assert.doesNotMatch(bare.artifact, /\nmonitor /);
+  assert.equal(bare.artifact, (await compileDraft(preset)).artifact);
+  // A preset with a source of its own is version 2 whatever the flag says: never cut down silently.
+  const multi = createConfig();
+  addSource(multi, {id: 'stage', label: 'Stage', from: 'dante', layout: '2.0', first: 8});
+  const forced = await compileDraft(multi, undefined, {monitor: true, sources: false});
+  assert.match(forced.artifact, /\nmonitor 2\n/);
+  assert.match(forced.artifact, /\nsource stage /);
+  // Every rate carries the same version.
+  const rates = await compileDraftRates(preset, undefined, {rates: [48000, 96000], monitor: true, sources: true});
+  assert.ok(Object.values(rates).every(compiled => compiled.sourcesSection));
+  assert.ok(Object.values(await compileOtherRates(preset, undefined, {monitor: true, sources: true})).every(hasSourcesSection));
+  assert.ok(Object.values(await compileOtherRates(preset, undefined, {monitor: true})).every(text => /\nmonitor 1\n/.test(text)));
+});
+
+test('compileDraft, preferShape: a preset installed before sources keeps its shape, so its edits stay live', async () => {
+  const preset = createConfig();
+  const v1 = await compileDraft(preset, undefined, {monitor: true});
+  const v2 = await compileDraft(preset, undefined, {monitor: true, sources: true});
+  // The running preset is version 1: the draft comes out as version 1 and matches it.
+  const kept = await compileDraft(preset, undefined, {monitor: true, sources: true, preferShape: v1.shapeKey});
+  assert.equal(kept.artifact, v1.artifact);
+  assert.equal(kept.sourcesSection, false);
+  // The running preset is version 2: version 2.
+  assert.equal((await compileDraft(preset, undefined, {monitor: true, sources: true, preferShape: v2.shapeKey})).artifact, v2.artifact);
+  // Neither shape (a real change of shape): the version the flag asks for, so Apply installs version 2.
+  assert.equal((await compileDraft(preset, undefined, {monitor: true, sources: true, preferShape: 'f'.repeat(64)})).artifact, v2.artifact);
+  // A level edit keeps either shape: live on both kinds of running preset... on version 2 only for a source's level.
+  const louder = createConfig(); louder.outputs[0].gainDb = -3;
+  assert.equal((await compileDraft(louder, undefined, {monitor: true, sources: true, preferShape: v1.shapeKey})).shapeKey, v1.shapeKey);
+  const trimmed = createConfig(); trimmed.sources[0].levelDb = -6;
+  const live = await compileDraft(trimmed, undefined, {monitor: true, sources: true, preferShape: v2.shapeKey});
+  assert.equal(live.shapeKey, v2.shapeKey, 'a source\'s level is a number, not shape');
+  assert.notEqual(live.sha256, v2.sha256);
+  const relabelled = createConfig(); relabelled.sources[0].label = 'Mac';
+  assert.equal((await compileDraft(relabelled, undefined, {monitor: true, sources: true})).shapeKey, v2.shapeKey, 'a source\'s name is not shape');
+  // A source moved or added changes the shape: a restart.
+  const moved = createConfig(); addSource(moved, {from: 'usb', layout: '2.0', first: 2});
+  assert.notEqual((await compileDraft(moved, undefined, {monitor: true, sources: true})).shapeKey, v2.shapeKey);
+  // Without the flag preferShape changes nothing.
+  assert.equal((await compileDraft(preset, undefined, {monitor: true, preferShape: v2.shapeKey})).artifact, v1.artifact);
+});
+
+test('a preset with sources of its own on an engine without them: said in words before the device refuses it', () => {
+  const plain = createConfig();
+  const multi = createConfig();
+  addSource(multi, {id: 'stage', label: 'Stage', from: 'dante', layout: '2.0', first: 8});
+  multi.name = 'Room A';
+  assert.equal(presetNeedsSources(plain), false);
+  assert.equal(presetNeedsSources(multi), true);
+  const trimmed = createConfig(); trimmed.sources[0].levelDb = -6;
+  assert.equal(presetNeedsSources(trimmed), true, 'a level on the computer is already more than the old engine plays');
+  const wide = createConfig(); wide.io.danteRx = 32;
+  assert.equal(presetNeedsSources(wide), true);
+  const relabelled = createConfig(); relabelled.sources[0].label = 'Mac';
+  assert.equal(presetNeedsSources(relabelled), false, 'the name alone compiles as before');
+  const old = engineHealth({available: true, engine: true}), current = engineHealth({available: true, engine: true, sources: true});
+  assert.equal(sourcesProblem(plain, old), '');
+  assert.equal(sourcesProblem(multi, current), '');
+  assert.equal(sourcesProblem(multi, null), '', 'not connected: nothing to refuse it');
+  const problem = sourcesProblem(multi, old);
+  assert.match(problem, /^Room A has Control Room sources of its own \(Computer, Stage\)/);
+  assert.match(problem, /takes only the computer's sixteen channels/);
+});
+
+test('meter taps of any width from 1 to 32: Status draws sixteen, the sources read the whole tap', () => {
+  const tap = (n, v = -20) => ({peakDb: Array.from({length: n}, (_, i) => v - i), rmsDb: new Array(n).fill(v - 10), clipped: new Array(n).fill(0)});
+  assert.equal(TAP_MAX_CHANNELS, 32);
+  // A 32-wide Dante side: Status shows its first sixteen, and nothing throws.
+  const wide = {taps: {'usb-capture': tap(16), 'dante-playback': tap(16), 'dante-capture': tap(32)}};
+  const rows = meterRows(wide);
+  assert.deepEqual(rows.map(r => r.bank.length), [16, 16, 16]);
+  assert.equal(rows[2].bank[15].peak, -35);
+  const sides = sourceBanks(wide);
+  assert.deepEqual([sides.usb.length, sides.dante.length], [16, 32]);
+  assert.equal(sides.dante[31].peak, -51);
+  // A narrower tap: the channels it lacks read as no signal.
+  const narrow = meterRows({taps: {'usb-capture': tap(2)}})[0].bank;
+  assert.equal(narrow.length, 16);
+  assert.deepEqual([narrow[1].peak, narrow[2].peak, narrow[2].clipped], [-21, null, 0]);
+  assert.equal(sourceBanks({taps: {'usb-capture': tap(2)}}).usb.length, 2);
+  assert.equal(preFaderBank({taps: {'monitor-in': tap(8)}}).length, 16);
+  // Not a tap at all: null, as before.
+  for (const bad of [tap(0), tap(33), {peakDb: 'x'}, null]) assert.equal(meterRows({taps: {'usb-capture': bad}})[0].bank, null);
+  assert.deepEqual(sourceBanks(null), {usb: null, dante: null});
+  assert.equal(sourceBanks({taps: {'ravenna-capture': tap(16)}}).dante.length, 16);
+});

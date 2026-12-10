@@ -384,3 +384,261 @@ test('custom groups: kept in browser storage, unreadable storage reads as none',
 test('the keyboard list follows what the first card is', () => {
   assert.equal(keyList({several: false, first: 'headphones'})[1][1], 'Mute the headphones');
 });
+
+// ---- Sources (version 2 of GET /api/monitor)
+
+import { sourcesPlaying, sourcesPanel, selectionKeys, sourcePress, setSumPatch, setFollowPatch, selectSourcePatch, toggleSourcePatch, setCueDbPatch, setSourceTrimPatch,
+  clampSrcTrim, clampCue, clampSrcMax, monitorSources, sourceBadge, hearingText, LEGACY_HEARING } from './monitor.mjs';
+
+/**
+ * A version 2 answer: mains and nearfield speakers, phones. Three sources:
+ * the computer (everyone), a Dante stage pair (everyone), a talkback mono
+ * (the phones only). Mains play the computer; phones follow.
+ */
+function bodyV2(change = {}) {
+  const set = (levelDb, extra) => ({levelDb, trimDb: 0, dim: false, mute: false, fold: 'full', gainDb: levelDb, sum: false, follow: false, sumDb: 0, ...extra});
+  const body = {ok: true, available: true, version: 2, seq: 9,
+    limits: {maxDb: 0, start: 'last', startDb: -30, lock: false, refs: {}, srcMaxDb: 12},
+    topology: {sets: [{id: 'mains', kind: 'speakers', folds: ['full', 'stereo'], outputs: [out(0, 'L'), out(1, 'R')]},
+      {id: 'nearfield', kind: 'speakers', folds: ['full'], outputs: [out(4, 'L 2'), out(5, 'R 2')]},
+      {id: 'phones', kind: 'headphones', folds: ['full'], outputs: [out(14, 'Phones L'), out(15, 'Phones R')]}],
+      sources: [{id: 'usb', from: 'usb', first: 0, width: 16, label: 'Computer', offer: ['mains', 'nearfield', 'phones']},
+        {id: 'stage', from: 'dante', first: 8, width: 2, label: 'Stage', offer: ['mains', 'nearfield', 'phones']},
+        {id: 'talkback', from: 'dante', first: 15, width: 1, label: 'Talkback', offer: ['phones']}]},
+    state: {},
+    effective: {seq: 9, state: 'applied', reason: '', active: 'mains', dimDb: -20, subs: true, netActive: false,
+      sets: {mains: set(-18), nearfield: set(-24), phones: set(-30, {follow: true})},
+      sources: {usb: 0, stage: 0, talkback: 0},
+      sel: {mains: {usb: 0}, nearfield: {usb: 0}, phones: {usb: 0}},
+      solo: ZEROS, outMute: ZEROS}};
+  const eff = body.effective;
+  for (const [id, fields] of Object.entries(change.sets || {})) Object.assign(eff.sets[id], fields);
+  Object.assign(eff.sel, change.sel || {});
+  Object.assign(eff.sources, change.trims || {});
+  for (const key of ['active', 'netActive']) if (key in change) eff[key] = change[key];
+  if (change.limits) Object.assign(body.limits, change.limits);
+  return body;
+}
+const v2 = change => { const model = reduceMonitor(bodyV2(change)); return {model, values: monitorValues(model), labels: setLabels(model.sets)}; };
+const room = (change, extra = {}) => controlRoom({...v2(change), ...extra});
+
+test('version 1: no sources anywhere, the legacy words, and the values as they were', () => {
+  const model = reduceMonitor(body714());
+  assert.equal(model.version, 1);
+  assert.deepEqual(model.sources, []);
+  assert.equal('sel' in model.effective, false);
+  assert.equal('sum' in model.effective.sets.speakers, false);
+  const values = monitorValues(model);
+  assert.equal('sel' in values, false);
+  assert.equal('srcTrim' in values, false);
+  const C = controlRoom({model, values, labels: setLabels(model.sets)});
+  assert.equal(C.hasSources, false);
+  assert.equal(C.sources, null);
+  assert.ok(C.cards.every(c => c.hearing === LEGACY_HEARING));
+  assert.equal(model.limits.srcMaxDb, 12, 'a limits file without it reads as no limit');
+  // A body that says 2 but lists no sources is drawn as version 1, not half of each.
+  assert.equal(reduceMonitor({...body714(), version: 2}).version, 1);
+});
+
+test('reduceMonitor, version 2: sources in order, offers limited to real sets, per-set sum, follow and sumDb, trims, selections', () => {
+  const body = bodyV2({sets: {nearfield: {sum: true, sumDb: 6}, mains: {follow: true}}, sel: {nearfield: {usb: 0, stage: 0, ghost: 0}, phones: {talkback: 3, usb: -6}},
+    trims: {stage: -4.5}, netActive: true, limits: {srcMaxDb: 6}});
+  body.topology.sources[1].offer.push('no-such-set');
+  body.effective.sets.phones.sumDb = null;
+  const m = reduceMonitor(body);
+  assert.equal(m.version, 2);
+  assert.deepEqual(m.sources.map(s => [s.id, s.label, s.from, s.first, s.width]), [['usb', 'Computer', 'usb', 0, 16], ['stage', 'Stage', 'dante', 8, 2], ['talkback', 'Talkback', 'dante', 15, 1]]);
+  assert.deepEqual(m.sources[1].offer, ['mains', 'nearfield', 'phones']);
+  assert.deepEqual(m.sources[2].offer, ['phones']);
+  assert.deepEqual([m.effective.sets.nearfield.sum, m.effective.sets.nearfield.sumDb], [true, 6]);
+  assert.equal(m.effective.sets.mains.follow, false, 'follow is for headphones');
+  assert.equal(m.effective.sets.phones.follow, true);
+  assert.equal(m.effective.sets.phones.sumDb, null, 'the service sends -inf as null');
+  assert.deepEqual(m.effective.srcTrim, {usb: 0, stage: -4.5, talkback: 0});
+  assert.deepEqual(m.effective.sel.nearfield, {usb: 0, stage: 0}, 'a selection of an unknown source is dropped');
+  assert.deepEqual(m.effective.sel.phones, {usb: -6, talkback: 3});
+  assert.equal(m.effective.netActive, true);
+  assert.equal(m.limits.srcMaxDb, 6);
+  assert.equal(sourceBadge(m.sources[0]), 'USB 1–16');
+  assert.equal(sourceBadge(m.sources[2]), 'Dante 16');
+});
+
+test('what plays: one source unless Sum, the first in the sources\' order; Silent with none', () => {
+  const one = v2({sel: {mains: {stage: 0, usb: 0}}});
+  assert.deepEqual(sourcesPlaying(one.model, one.values).mains.sources.map(s => s.id), ['usb'], 'exclusive: the first in source order, not in selection order');
+  const sum = v2({sets: {mains: {sum: true}}, sel: {mains: {stage: 0, usb: 0}}});
+  const p = sourcesPlaying(sum.model, sum.values).mains;
+  assert.deepEqual(p.sources.map(s => s.id), ['usb', 'stage']);
+  assert.equal(p.sumDb, 6, 'two sources at 0 dB');
+  const none = v2({sel: {mains: {}}});
+  assert.deepEqual(sourcesPlaying(none.model, none.values).mains, {following: null, sources: [], cued: false, sumDb: null});
+  assert.equal(hearingText([]), 'Silent');
+  assert.equal(hearingText([{label: 'Computer'}, {label: 'Stage'}]), 'Hearing Computer + Stage');
+  // A source the set is not offered never plays there, whatever the state file says.
+  const unoffered = v2({sel: {mains: {talkback: 0}}});
+  assert.deepEqual(sourcesPlaying(unoffered.model, unoffered.values).mains.sources, []);
+});
+
+test('headphones: Follow plays what the active speakers play; off, their own; Sum with Follow off is the cue mix', () => {
+  const follow = v2({sets: {mains: {sum: true}}, sel: {mains: {usb: 0, stage: 0}, phones: {talkback: 3}}});
+  let p = sourcesPlaying(follow.model, follow.values).phones;
+  assert.equal(p.following, 'mains');
+  assert.deepEqual(p.sources.map(s => s.id), ['usb', 'stage'], 'the same sources, combined the same way');
+  assert.equal(p.cued, false);
+  assert.equal(p.sumDb, 6);
+  // Under All sets the phones follow the first speakers set; under another active set, that one.
+  const all = v2({active: 'all', sel: {nearfield: {stage: 0}}});
+  assert.equal(sourcesPlaying(all.model, all.values).phones.following, 'mains');
+  const near = v2({active: 'nearfield', sel: {nearfield: {stage: 0}}});
+  p = sourcesPlaying(near.model, near.values).phones;
+  assert.deepEqual([p.following, p.sources.map(s => s.id)], ['nearfield', ['stage']]);
+  // Follow off: its own selection, one source, and the cue does not apply.
+  const own = v2({sets: {phones: {follow: false}}, sel: {phones: {usb: -6, talkback: 3}}});
+  p = sourcesPlaying(own.model, own.values).phones;
+  assert.deepEqual([p.following, p.cued, p.sources.map(s => [s.id, s.gainDb])], [null, false, [['usb', 0]]]);
+  // Follow off and Sum on: every source at its trim plus its cue.
+  const cue = v2({sets: {phones: {follow: false, sum: true}}, sel: {phones: {usb: -6, talkback: 3}}, trims: {talkback: 2}});
+  p = sourcesPlaying(cue.model, cue.values).phones;
+  assert.equal(p.cued, true);
+  assert.deepEqual(p.sources.map(s => [s.id, s.gainDb]), [['usb', -6], ['talkback', 5]]);
+  assert.ok(Math.abs(p.sumDb - 20 * Math.log10(10 ** (-6 / 20) + 10 ** (5 / 20))) < 0.06);
+  // The limit holds the trim and the cue each.
+  const held = v2({sets: {phones: {follow: false, sum: true}}, sel: {phones: {talkback: 9}}, trims: {talkback: 9}, limits: {srcMaxDb: 3}});
+  assert.deepEqual(sourcesPlaying(held.model, held.values).phones.sources.map(s => s.gainDb), [6]);
+});
+
+test('the Sources panel: a row per source, a column per set, the device\'s sumDb, and the cue mix', () => {
+  const C = room({sets: {nearfield: {sum: true, sumDb: 4.6}, phones: {follow: false, sum: true, sumDb: 5.6}},
+    sel: {nearfield: {usb: 0, stage: 0}, phones: {usb: -6, talkback: 3}}, trims: {stage: -1.5}, netActive: true});
+  assert.equal(C.hasSources, true);
+  const S = C.sources;
+  assert.deepEqual(S.rows.map(r => [r.id, r.badge, r.trim]), [['usb', 'USB 1–16', 0], ['stage', 'Dante 9–10', -1.5], ['talkback', 'Dante 16', 0]]);
+  assert.deepEqual(S.columns.map(c => [c.id, c.kind, c.sum, c.follow]), [['mains', 'speakers', false, null], ['nearfield', 'speakers', true, null], ['phones', 'headphones', true, false]]);
+  // Which cell is on, and which a set is not offered.
+  const cell = (src, set) => S.rows.find(r => r.id === src).cells.find(c => c.set === set);
+  assert.deepEqual([cell('usb', 'mains').on, cell('stage', 'mains').on, cell('stage', 'nearfield').on], [true, false, true]);
+  assert.equal(cell('talkback', 'mains').offered, false);
+  assert.deepEqual([cell('talkback', 'phones').offered, cell('talkback', 'phones').on, cell('talkback', 'phones').locked], [true, true, false]);
+  // The headroom readout is the device's figure; above 0 dB it is marked.
+  const near = S.columns[1];
+  assert.deepEqual([near.sumDb, near.sumText, near.hot, near.several, near.hearing], [4.6, '+4.6 dB', true, true, 'Hearing Computer + Stage']);
+  assert.deepEqual([S.columns[0].sumDb, S.columns[0].hot, S.columns[0].several], [0, false, false]);
+  // Cue levels only for headphones that do not follow and sum.
+  assert.deepEqual(S.cues, [{set: 'phones', label: 'Headphones', rows: [{src: 'usb', label: 'Computer', cueDb: -6}, {src: 'talkback', label: 'Talkback', cueDb: 3}]}]);
+  assert.equal(S.netActive, true);
+  // The cards name what they hear; Main volume names the active set's.
+  assert.equal(C.cards.find(c => c.isMain).hearing, 'Hearing Computer');
+  assert.equal(C.cards.find(c => c.key === 'phones').hearing, 'Hearing Computer + Talkback');
+});
+
+test('the Sources panel: a following set shows the speakers\' sources locked, no cue mix, and Silent when nothing is picked', () => {
+  const C = room({sel: {mains: {}}});
+  const S = C.sources, phones = S.columns[2];
+  assert.deepEqual([phones.follow, phones.following, phones.silent, phones.sumText], [true, 'Speakers', true, 'Silent']);
+  assert.ok(S.rows.every(r => r.cells[2].locked));
+  assert.deepEqual(S.cues, []);
+  assert.equal(C.cards.find(c => c.isMain).hearing, 'Silent');
+  assert.equal(C.cards.find(c => c.key === 'phones').hearing, 'Silent');
+  // What the phones follow may be a source they are not offered: it is shown, playing and locked.
+  const body = bodyV2({sel: {mains: {stage: 0}}});
+  body.topology.sources[1].offer = ['mains'];
+  const model = reduceMonitor(body);
+  const stage = controlRoom({model, values: monitorValues(model), labels: setLabels(model.sets)}).sources.rows[1].cells[2];
+  assert.deepEqual(stage, {set: 'phones', offered: true, on: true, locked: true});
+});
+
+test('the patches match what POST /api/monitor takes', () => {
+  assert.deepEqual(setSumPatch('mains', true), {set: 'mains', sum: true});
+  assert.deepEqual(setFollowPatch('phones', false), {set: 'phones', follow: false});
+  assert.deepEqual(selectSourcePatch('mains', 'stage'), {set: 'mains', source: 'stage'});
+  assert.deepEqual(toggleSourcePatch('mains', 'stage', true), {set: 'mains', select: {stage: true}});
+  assert.deepEqual(toggleSourcePatch('mains', 'stage', false), {set: 'mains', select: {stage: false}});
+  assert.deepEqual(setCueDbPatch('phones', 'usb', -6.24), {set: 'phones', cueDb: {usb: -6}});
+  assert.deepEqual(setCueDbPatch('phones', 'usb', 20), {set: 'phones', cueDb: {usb: 12}});
+  assert.deepEqual(setCueDbPatch('phones', 'usb', -99), {set: 'phones', cueDb: {usb: -60}});
+  assert.deepEqual(setCueDbPatch('phones', 'usb', 9, 6), {set: 'phones', cueDb: {usb: 6}}, 'held at the limit');
+  assert.deepEqual(setSourceTrimPatch('stage', -30), {srcTrimDb: {stage: -24}}, 'global: no set');
+  assert.deepEqual(setSourceTrimPatch('stage', 13), {srcTrimDb: {stage: 12}});
+  assert.deepEqual(setSourceTrimPatch('stage', 4.3, 3), {srcTrimDb: {stage: 3}});
+  assert.deepEqual([clampSrcTrim(-0.2), clampCue(0.26), clampSrcMax(13), clampSrcMax(-1), clampSrcMax(5.3)], [0, 0.5, 12, 0, 5.5]);
+  for (const body of [setSumPatch('a', true), setFollowPatch('a', true), selectSourcePatch('a', 'b'), toggleSourcePatch('a', 'b', true)]) assert.equal(sourcePress(body), true);
+  for (const body of [setCueDbPatch('a', 'b', 0), setSourceTrimPatch('b', 0), {set: 'a', levelDb: -20}]) assert.equal(sourcePress(body), false);
+});
+
+test('sender keys: a change to one source never replaces a waiting change to another', () => {
+  assert.equal(patchKey(toggleSourcePatch('mains', 'usb', true)), 'mains:select.usb');
+  assert.notEqual(patchKey(toggleSourcePatch('mains', 'usb', true)), patchKey(toggleSourcePatch('mains', 'stage', true)));
+  assert.equal(patchKey(toggleSourcePatch('mains', 'usb', true)), patchKey(toggleSourcePatch('mains', 'usb', false)), 'on then off of one source: latest wins');
+  assert.equal(patchKey(setCueDbPatch('phones', 'usb', -6)), 'phones:cueDb.usb');
+  assert.equal(patchKey(setSourceTrimPatch('stage', 1)), ':srcTrimDb.stage');
+  assert.equal(patchKey(selectSourcePatch('mains', 'usb')), 'mains:source');
+  assert.equal(patchKey({set: 'mains', levelDb: -20}), 'mains:levelDb', 'the old keys are unchanged');
+  assert.equal(patchKey({clearSolo: true}), ':solo');
+});
+
+test('MonitorSender: a press on a source is sent again though the same words went last; a value is not', async () => {
+  const sent = [];
+  const sender = new MonitorSender({post: async body => { sent.push(body); return {seq: sent.length, state: {}}; }, now: () => 0, setTimer: () => 0, clearTimer: () => {}});
+  const pick = selectSourcePatch('mains', 'usb');
+  assert.equal(sender.submit(patchKey(pick), pick, {immediate: true, repeat: true}), true);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  // Sum went on and off meanwhile; the same pick must go again to collapse the selection.
+  assert.equal(sender.submit(patchKey(pick), pick, {immediate: true, repeat: true}), true);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(sent.length, 2);
+  const trim = setSourceTrimPatch('stage', 1);
+  sender.submit(patchKey(trim), trim, {immediate: true});
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(sender.submit(patchKey(trim), trim, {immediate: true}), false, 'the final value of a drag that already went');
+  assert.equal(sent.length, 3);
+});
+
+test('the page\'s own values: Sum, Follow and a trim from the body; a selection worked out and tied to its body', () => {
+  const {model} = v2({sets: {phones: {follow: false, sum: true}}, sel: {phones: {usb: -6, talkback: 3}}});
+  const overlay = new Overlay();
+  assert.deepEqual(patchKeys(setSumPatch('mains', true)), {'set.mains.sum': true});
+  assert.deepEqual(patchKeys(setFollowPatch('phones', true)), {'set.phones.follow': true});
+  assert.deepEqual(patchKeys(setSourceTrimPatch('stage', -3)), {'src.stage.trimDb': -3});
+  assert.deepEqual(patchKeys(selectSourcePatch('mains', 'stage')), {}, 'a selection is not spelled out by its body');
+  const shown = () => monitorValues(model, overlay);
+  // Exclusive: the one selection, keeping its cue (0 when it had none).
+  assert.deepEqual(selectionKeys(selectSourcePatch('mains', 'stage'), shown()), {'sel.mains': {stage: 0}});
+  assert.deepEqual(selectionKeys(selectSourcePatch('phones', 'talkback'), shown()), {'sel.phones': {talkback: 3}});
+  // Additive: add at cue 0, take out, and a cue only for what is selected.
+  assert.deepEqual(selectionKeys(toggleSourcePatch('phones', 'stage', true), shown()), {'sel.phones': {usb: -6, talkback: 3, stage: 0}});
+  assert.deepEqual(selectionKeys(toggleSourcePatch('phones', 'usb', false), shown()), {'sel.phones': {talkback: 3}});
+  assert.deepEqual(selectionKeys(setCueDbPatch('phones', 'usb', -12), shown()), {'sel.phones': {usb: -12, talkback: 3}});
+  assert.deepEqual(selectionKeys(setCueDbPatch('phones', 'stage', -12), shown()), {'sel.phones': {usb: -6, talkback: 3}}, 'not selected: nothing to cue');
+  assert.deepEqual(selectionKeys({set: 'mains', levelDb: -20}, shown()), {});
+  // Shown at once, kept until the owner reports the seq its POST was written under.
+  const body = toggleSourcePatch('phones', 'usb', false);
+  overlay.setVia('sel.phones', selectionKeys(body, shown())['sel.phones'], body);
+  overlay.set('set.mains.sum', true);
+  let values = shown();
+  assert.deepEqual(values.sel.phones, {talkback: 3});
+  assert.equal(values.sets.mains.sum, true);
+  assert.equal(values.sourcesAhead, true);
+  const C = controlRoom({model, values, labels: setLabels(model.sets)});
+  assert.equal(C.sources.columns[2].hearing, 'Hearing Talkback');
+  assert.equal(C.sources.columns[2].sumDb, 3, 'ahead of the device: the page\'s own sum, not the stale sumDb');
+  overlay.sent(body, 12, 100);
+  overlay.sent(setSumPatch('mains', true), 13, 100);
+  overlay.settle(11, 200);
+  assert.deepEqual(shown().sel.phones, {talkback: 3}, 'the owner has not caught up');
+  overlay.settle(13, 300);
+  values = shown();
+  assert.deepEqual(values.sel.phones, {usb: -6, talkback: 3}, 'the owner\'s again');
+  assert.equal(values.sourcesAhead, false);
+  // A refused POST takes its selection back out.
+  overlay.setVia('sel.mains', {stage: 0}, selectSourcePatch('mains', 'stage'));
+  overlay.failed(selectSourcePatch('mains', 'stage'));
+  assert.deepEqual(shown().sel.mains, {usb: 0});
+});
+
+test('Level safety and health: the source limit\'s words, and whether the engine takes sources', () => {
+  assert.match(safetyNotes({srcMaxDb: 12}).srcMaxNote, /No limit/);
+  assert.match(safetyNotes({srcMaxDb: 3}).srcMaxNote, /each stop at \+3\.0 dB/);
+  assert.equal(monitorSources({control: {monitor: {available: true, engine: true, sources: true}}}), true);
+  assert.equal(monitorSources({control: {monitor: {available: true, engine: true}}}), false);
+  assert.equal(monitorSources(null), false);
+});

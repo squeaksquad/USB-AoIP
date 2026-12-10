@@ -8,7 +8,8 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 /**
  * How many things differ between two drafts, counted the way a person would:
  * one per output field, one per EQ band, one per send, one per speaker set or
- * headphones touched. Zero means the drafts are the same preset.
+ * headphones touched, one per source field, one per source added or removed.
+ * Zero means the drafts are the same preset.
  */
 export function countChanges(base, draft) {
   if (!base || !draft) return base === draft ? 0 : 1;
@@ -32,8 +33,50 @@ export function countChanges(base, draft) {
   for (const id of ids) {
     if (!same((base.buses || []).find(bus => bus.id === id), (draft.buses || []).find(bus => bus.id === id))) n += 1;
   }
-  return n;
+  fields(base.io, draft.io);
+  const sources = sourceChanges(base, draft);
+  return n + sources.live + sources.restart;
 }
+
+// A source's fields that are numbers or words in the compiled artifact, not
+// its shape: the engine takes them while it plays.
+const SOURCE_LIVE_FIELDS = ['levelDb', 'label'];
+
+/**
+ * What differs between two drafts' sources, split by what it costs:
+ * {live, restart, kinds}. `live` counts level and name edits, which the
+ * engine takes while it plays; `restart` counts everything else: a source
+ * added or removed (one each), and a change of where it comes from, its
+ * channels, width, layout, map, who it is offered to, or its input strip
+ * (one per field). `kinds` lists what was found, for words: 'added',
+ * 'removed', or a field name. The order of the sources is their identity's:
+ * the same sources in another order is one restart change.
+ *
+ * `engine` false (a device whose engine takes no sources) makes every change
+ * a restart one. This is the split of the sources' own fields only: whether
+ * the draft as a whole can go live is still liveState's answer (the compiled
+ * shape against the running preset's), which also says no when the running
+ * preset was installed before sources existed.
+ */
+export function sourceChanges(base, draft, {engine = true} = {}) {
+  const a = Array.isArray(base?.sources) ? base.sources : [], b = Array.isArray(draft?.sources) ? draft.sources : [];
+  const out = {live: 0, restart: 0, kinds: []};
+  const note = (kind, live) => { out[live && engine ? 'live' : 'restart'] += 1; if (!out.kinds.includes(kind)) out.kinds.push(kind); };
+  const before = new Map(a.map(source => [source.id, source]));
+  for (const source of b) {
+    const old = before.get(source.id);
+    if (!old) { note('added', false); continue; }
+    const keys = new Set([...Object.keys(old), ...Object.keys(source)]);
+    for (const key of keys) if (key !== 'id' && !same(old[key] ?? null, source[key] ?? null)) note(key, SOURCE_LIVE_FIELDS.includes(key));
+  }
+  for (const source of a) if (!b.some(s => s.id === source.id)) note('removed', false);
+  const kept = list => list.filter(source => before.has(source.id) && b.some(s => s.id === source.id)).map(source => source.id);
+  if (!same(kept(a), kept(b))) note('order', false);
+  return out;
+}
+
+/** Whether the sources differ in a way the engine cannot take while it plays. */
+export const sourcesNeedRestart = (base, draft, options) => sourceChanges(base, draft, options).restart > 0;
 
 const plural = n => `${n} change${n === 1 ? '' : 's'}`;
 

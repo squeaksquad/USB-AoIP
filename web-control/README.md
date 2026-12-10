@@ -302,6 +302,23 @@ the browser to send credentials. It exists with the flag off too.
 `docs/web/ACCESS.md`, "Open monitor access", has what this opens and to
 whom; `test_open_monitor.py` the route table.
 
+### The Control Room's sources (2026-12-10, web 1.14.0, applier 1.14.0; not installed)
+
+Version 2 of the monitor (`docs/web/MONITOR-FILES.md`), built in milestones
+A2 and A4 and given its own version numbers with the page that uses it
+(milestone A6): the unit already runs other bytes as 1.13.0 of both.
+`GET /api/monitor` says `version` (2 while the owner's status is version 2)
+and then adds the sources to `topology`, per set `sum`, `follow` and `sumDb`
+and the selections (`sel`), trims (`sources`) and `netActive` to `effective`,
+and `srcMaxDb` to `limits`. `POST /api/monitor` takes `sum`, `follow`,
+`source`, `select` and `cueDb` with a set and `srcTrimDb` without one;
+`POST /api/apply/monitor-limits` takes `srcMaxDb`. Health's
+`control.monitor.sources` says whether the engine loads version 2 of the
+artifact's monitor section; the page compiles version 2 only then. The
+applier reads and checks that section and refuses it for an owner that
+would not load it. Tests in `test_monitor.py`, `test_monitor_section.py`
+and `test_web.py`.
+
 ### The clock leader's name (2026-12-10, web 1.13.0)
 
 With a Statime that publishes its port state, `clock` said `following leader

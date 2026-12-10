@@ -1,5 +1,6 @@
 // Control Room (phase 3): a card per speaker set and per headphones (or one
 // Main volume card and the set switch when there are several speaker sets),
+// the Sources grid when the device's monitor has sources (version 2),
 // and the overview of each playing speaker set. Pure: C is controlRoom(...)
 // from monitor.mjs, out comes HTML text. Nothing here is part of a preset.
 //
@@ -63,10 +64,46 @@ function card(c) {
       </div>
     </div>
     <div class="cr-side">
-      <span class="cr-peak"><span>Hearing the computer</span><span id="crp-${esc(k)}">${esc(c.peakText)}</span></span>
+      <span class="cr-peak"><span class="cr-hearing${c.hearing === 'Silent' ? ' silent' : ''}" title="${esc(c.hearing)}">${esc(c.hearing)}</span><span id="crp-${esc(k)}">${esc(c.peakText)}</span></span>
       ${bank(c)}
     </div>
     ${trims}${folds}${refRow}
+  </section>`;
+}
+
+// Sources (a version 2 monitor): a row per source, a column per speaker set
+// and headphones. One source plays in a set unless its Sum is on; headphones
+// follow the speakers until Follow is switched off, and then, with Sum, each
+// source has a level of its own in them (the cue mix).
+function sourcesGrid(C) {
+  const S = C.sources;
+  if (!S) return '';
+  const head = S.columns.map(col => `<div class="cr-src-col kind-${esc(col.kind)}" role="columnheader">
+      <strong>${esc(col.label)}</strong>
+      <span class="cr-src-toggles">${col.follow === null ? '' : `<button type="button" class="cr-follow" ${cr('follow', col.id)} ${pressed(col.follow)} aria-label="${esc(col.label)} follow the speakers" title="${col.follow ? `Playing what ${esc(col.following || 'the speakers')} plays. Click to choose sources for ${esc(col.label)} alone.` : `Click to play what the speakers play.`}">Follow</button>`}
+        <button type="button" class="cr-sum" ${cr('sum', col.id)} ${pressed(col.sum)} ${disabledAttr(Boolean(col.following))} aria-label="Sum sources in ${esc(col.label)}" title="${col.sum ? 'Every picked source plays, added together. Click to play one at a time.' : 'One source plays at a time. Click to add sources together.'}">Sum</button></span>
+      <span class="cr-src-sum${col.hot ? ' hot' : ''}${col.silent ? ' silent' : ''}" id="crh-${esc(col.id)}" title="${col.silent ? 'Nothing is picked: this set is silent.' : 'The most the picked sources can add up to, before the level knob'}">${col.silent ? 'Silent' : col.several || col.hot ? `Sum ${esc(col.sumText)}` : esc(col.sumText)}</span></div>`).join('');
+  const rows = S.rows.map(row => `<div class="cr-src-row" role="row">
+      <div class="cr-src-name" role="rowheader"><strong>${esc(row.label)}</strong><span class="tag from-${esc(row.from)}">${esc(row.badge)}</span>
+        <span class="mini-meter" id="crsm-${esc(row.id)}" aria-hidden="true"><i></i><b></b></span><span class="cr-src-peak muted" id="crsp-${esc(row.id)}">No signal</span></div>
+      <div class="cr-src-trim" role="cell"><button type="button" class="step" ${cr('src-trim-step', row.id, -1)} aria-label="Lower the ${esc(row.label)} trim by 0.5 dB">−</button>
+        <input type="text" inputmode="text" class="cr-num" data-m="src-trim" data-v="${esc(row.id)}" value="${esc(dbWords(row.trim))}" aria-label="${esc(row.label)} trim in dB, from −24 to ${esc(dbWords(S.srcMaxDb))}">
+        <button type="button" class="step" ${cr('src-trim-step', row.id, 1)} aria-label="Raise the ${esc(row.label)} trim by 0.5 dB">+</button></div>
+      ${row.cells.map((cell, n) => { const col = S.columns[n]; return `<div class="cr-src-cell" role="cell">${cell.offered
+        ? `<button type="button" class="cr-src-pick${cell.locked ? ' locked' : ''}" ${cr('src', cell.set, row.id)} ${pressed(cell.on)} ${disabledAttr(cell.locked)} aria-label="${cell.locked ? `${esc(col.label)} follow the speakers: ${esc(row.label)} ${cell.on ? 'is playing' : 'is not playing'}` : col.sum ? `${cell.on ? 'Take' : 'Add'} ${esc(row.label)} ${cell.on ? 'out of' : 'to'} ${esc(col.label)}` : `Listen to ${esc(row.label)} on ${esc(col.label)}`}"><i class="dot${cell.on ? ' on' : ''}" aria-hidden="true"></i><span>${cell.on ? 'On' : col.sum && !cell.locked ? 'Add' : 'Off'}</span></button>`
+        : '<span class="muted" title="This source is not offered to this set (Processor, Sources)">—</span>'}</div>`; }).join('')}</div>`).join('');
+  const cues = S.cues.map(mix => `<div class="cr-cues" role="group" aria-label="${esc(mix.label)} cue mix"><span class="cr-cues-title"><strong>${esc(mix.label)} cue mix</strong><span class="muted">each source's level in ${esc(mix.label)} alone</span></span>
+      ${mix.rows.map(r => `<div class="cr-cue"><span class="cr-cue-name">${esc(r.label)}</span>
+        <button type="button" class="step" ${cr('cue-step', mix.set, `${r.src},-1`)} aria-label="Lower ${esc(r.label)} in ${esc(mix.label)} by 0.5 dB">−</button>
+        <input type="text" inputmode="text" class="cr-num" data-m="cue" data-v="${esc(mix.set)},${esc(r.src)}" value="${esc(dbWords(r.cueDb))}" aria-label="${esc(r.label)} cue level in ${esc(mix.label)}, in dB, from −60 to ${esc(dbWords(S.srcMaxDb))}">
+        <button type="button" class="step" ${cr('cue-step', mix.set, `${r.src},1`)} aria-label="Raise ${esc(r.label)} in ${esc(mix.label)} by 0.5 dB">+</button></div>`).join('')}</div>`).join('');
+  return `<section class="cr-sources" id="cr-sources" aria-label="Sources">
+    <div class="row-head"><div class="cr-room-title"><strong>Sources</strong><span class="muted">what each set of speakers and headphones listens to</span></div>
+      ${S.netActive ? '<span class="cr-net" role="status" title="A Dante source is playing. It keeps playing when the computer stops sending audio."><i class="dot on" aria-hidden="true"></i>Dante source live, with or without the computer</span>' : ''}</div>
+    <div class="cr-src-scroll"><div class="cr-src-grid cols-${S.columns.length}" role="table" aria-label="Sources and where they play">
+      <div class="cr-src-row cr-src-head" role="row"><div role="columnheader" class="muted">Source</div><div role="columnheader" class="muted">Trim</div>${head}</div>
+      ${rows}</div></div>
+    ${cues}
   </section>`;
 }
 
@@ -125,6 +162,7 @@ export function controlRoomView(C) {
   if (C.empty) return `${head}<p class="muted">This preset has no speaker sets or headphones, so there is nothing to control.${C.canStore ? ' Add one on Processor.' : ''}</p>`;
   return `${head}
     <div class="cr-cards${C.several || C.cards.length > 2 ? ' grid' : ''}">${C.cards.map(card).join('')}</div>
+    ${sourcesGrid(C)}
     ${setSwitch(C)}
     ${C.rooms.map(r => room(C, r)).join('')}`;
 }

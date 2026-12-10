@@ -293,3 +293,107 @@ test('headroom: the coherent sum of what plays', () => {
   assert.throws(() => sourceHeadroomDb([NaN]), /gain in dB/);
   assert.throws(() => sourceHeadroomDb(['0']), /gain in dB/);
 });
+
+// ---- Editing helpers and readouts (milestone A6: the Sources tab)
+
+import { firstChoices, channelSpan, setSourceLayout, setSourceFrom, setSourceOffered, sourceOffered, loopbackRisks, sourcePeakDb, sourceReadout, offeredBounds } from './sources.mjs';
+import { createHeadphoneBus, removeBus } from './buses.mjs';
+
+test('first channels: every start that keeps the source on its side, shown from 1', () => {
+  assert.deepEqual(firstChoices('usb', 16, defaultIo()), [0]);
+  assert.equal(firstChoices('usb', 2, defaultIo()).length, 15);
+  assert.equal(firstChoices('dante', 2, {usb: 16, danteRx: 32, danteTx: 16}).at(-1), 30);
+  assert.deepEqual(firstChoices('usb', 17, defaultIo()), []);
+  assert.equal(channelSpan(0, 2), '1–2');
+  assert.equal(channelSpan(8, 1), '9');
+});
+
+test('a layout sets the width, drops a custom map and keeps the source on its side', () => {
+  const c = createConfig();
+  addSource(c, {id: 'pair', from: 'usb', layout: '2.0', first: 14});
+  setSourceLayout(c, 'pair', '5.1');
+  const s = c.sources[1];
+  assert.deepEqual([s.layout, s.width, s.first, s.map], ['5.1', 6, 10, null]);
+  validateConfig(c);
+  s.map = Array.from({length: 6}, (_, i) => [[i, 0]]); s.layout = CUSTOM_LAYOUT;
+  setSourceLayout(c, 'pair', '1.0-c');
+  assert.deepEqual([s.layout, s.width, s.first, s.map], ['1.0-c', 1, 10, null]);
+  validateConfig(c);
+  assert.throws(() => setSourceLayout(c, 'pair', '22.2'), /Unknown source layout/);
+  assert.throws(() => setSourceLayout(c, 'nope', '2.0'), /Unknown source/);
+});
+
+test('a source moves between the computer and Dante, and a printed strip stops printing off Dante', () => {
+  const c = createConfig();
+  addSource(c, {id: 'pair', from: 'usb', layout: '2.0', first: 14});
+  setSourceFrom(c, 'pair', 'dante');
+  assert.deepEqual([c.sources[1].from, c.sources[1].first], ['dante', 14]);
+  validateConfig(c);
+  c.sources[1].strip = {tap: 'print', bypass: false, link: 'all', gate: {}, eq: {}, comp: {}};
+  setSourceFrom(c, 'pair', 'usb');
+  assert.equal(c.sources[1].strip.tap, 'monitor');
+  validateConfig(c);
+  assert.throws(() => setSourceFrom(c, 'pair', 'aes'), /usb or dante/);
+});
+
+test('offered: every bus is stored as null; removing a bus takes it out of every list', () => {
+  let c = createHeadphoneBus(createConfig());
+  addSource(c, {id: 'stage', from: 'dante', layout: '2.0'});
+  const stage = () => c.sources.find(s => s.id === 'stage');
+  assert.equal(sourceOffered(stage(), 'headphones'), true);
+  setSourceOffered(c, 'stage', 'speakers', false);
+  assert.deepEqual(stage().offered, ['headphones']);
+  assert.equal(sourceOffered(stage(), 'speakers'), false);
+  setSourceOffered(c, 'stage', 'headphones', false);
+  assert.deepEqual(stage().offered, [], 'offered to no one is allowed: it cannot be picked');
+  setSourceOffered(c, 'stage', 'headphones', true);
+  setSourceOffered(c, 'stage', 'speakers', true);
+  assert.equal(stage().offered, null, 'all of them again is every bus, also ones added later');
+  assert.throws(() => setSourceOffered(c, 'stage', 'nope', true), /Unknown bus/);
+  // A removed bus is pruned, and the preset still validates.
+  setSourceOffered(c, 'stage', 'speakers', false);
+  c = removeBus(c, 'headphones');
+  assert.deepEqual(stage().offered, []);
+  validateConfig(c);
+});
+
+test('the limit of twelve sources, and the last one stays', () => {
+  const c = createConfig();
+  for (let n = 1; n < SOURCE_LIMITS.sources; n += 1) addSource(c, {from: 'usb', layout: '1.0'});
+  assert.equal(c.sources.length, 12);
+  assert.equal(new Set(c.sources.map(s => s.id)).size, 12, 'distinct ids');
+  assert.throws(() => addSource(c, {from: 'usb', layout: '1.0'}), /at most 12 sources/);
+  validateConfig(c);
+});
+
+test('the loop reminder: Dante sources on inputs 1-16, never a USB one', () => {
+  const sources = [source({id: 'a', label: 'A', from: 'dante', first: 0, width: 2}), source({id: 'b', label: 'B', from: 'usb', first: 0}),
+    source({id: 'c', label: 'C', from: 'dante', first: 14, width: 6, layout: '5.1'}), source({id: 'd', label: 'D', from: 'dante', first: 16})];
+  assert.deepEqual(loopbackRisks(sources), [{id: 'a', label: 'A', span: '1–2'}, {id: 'c', label: 'C', span: '15–16'}]);
+  assert.deepEqual(loopbackRisks(defaultSources()), []);
+  assert.deepEqual(loopbackRisks(sources, 8), [{id: 'a', label: 'A', span: '1–2'}]);
+});
+
+test('a source\'s meter: the loudest of its channels in a tap of any width, and its headroom', () => {
+  const bank = Array.from({length: 32}, (_, i) => ({peak: -40 + i}));
+  assert.equal(sourcePeakDb(bank, 0, 2), -39);
+  assert.equal(sourcePeakDb(bank, 30, 2), -9);
+  assert.equal(sourcePeakDb(bank.slice(0, 16), 15, 2), null, 'the tap does not reach the source');
+  assert.equal(sourcePeakDb(null, 0, 2), null);
+  assert.equal(sourcePeakDb([{peak: null}, {peak: -12}], 0, 2), -12);
+  assert.deepEqual(sourceReadout(-12, 0), {peakDb: -12, text: 'Peak −12.0 dB · 12.0 dB of headroom', over: false});
+  assert.deepEqual(sourceReadout(-12, 6), {peakDb: -6, text: 'Peak −6.0 dB · 6.0 dB of headroom', over: false});
+  assert.deepEqual(sourceReadout(-3, 6), {peakDb: 3, text: 'Peak +3.0 dB · over by 3.0 dB', over: true});
+  assert.equal(sourceReadout(-60, 0).text, 'No signal');
+  assert.equal(sourceReadout(null, 0).text, 'No signal');
+  assert.equal(sourceReadout(-Infinity, 12).text, 'No signal');
+});
+
+test('the worst case per bus: the coherent sum of every source offered to it', () => {
+  const c = createHeadphoneBus(createConfig());
+  addSource(c, {id: 'stage', from: 'dante', layout: '2.0', levelDb: 0, offered: ['speakers']});
+  const bounds = offeredBounds(c);
+  assert.deepEqual(bounds.map(b => [b.id, b.count]), [['speakers', 2], ['headphones', 1]]);
+  assert.ok(Math.abs(bounds[0].sumDb - 6.0206) < 1e-3);
+  assert.equal(bounds[1].sumDb, 0);
+});

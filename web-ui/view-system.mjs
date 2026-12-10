@@ -72,6 +72,9 @@ export function safetyPanel(S) {
       <label class="stack">Loudest the knobs can go
         <input type="text" inputmode="text" class="safety-num" data-m="sf-max" value="${esc(dbWords(l.maxDb))}" aria-label="Loudest the knobs can go, in dB, from −30 to 0" ${disabledAttr(off)}>
         <span class="muted">${esc(sf.notes.maxNote)}</span></label>
+      ${sf.sources ? `<label class="stack">Loudest a source trim or cue can go
+        <input type="text" inputmode="text" class="safety-num" data-m="sf-src-max" value="${esc(dbWords(l.srcMaxDb))}" aria-label="Loudest a source trim or a headphone cue can go, in dB, from 0 to +12" ${disabledAttr(off)}>
+        <span class="muted">${esc(sf.notes.srcMaxNote)}</span></label>` : ''}
       <div class="stack" role="group" aria-label="Level after power-up">Level when the device powers up
         <div class="toolbar">${START_RULES.map(([v, label]) => `<button type="button" data-act="sf-start" data-v="${v}" ${pressed(l.start === v)} ${disabledAttr(off)}>${esc(label)}</button>`).join('')}
           ${l.start === 'fixed' ? `<input type="text" inputmode="text" class="safety-num" data-m="sf-start-db" value="${esc(dbWords(l.startDb))}" aria-label="Fixed level after power-up, in dB" ${disabledAttr(off)}>` : ''}</div>

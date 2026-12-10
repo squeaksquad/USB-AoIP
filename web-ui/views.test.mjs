@@ -373,3 +373,186 @@ test('Phase 2 accessibility & inputmode: no role=status on .cr-peak, role=cell i
   assert.match(eq, /<input[^>]*inputmode="text"[^>]*data-f="band\.gainDb"/);
   assert.match(eq, /<input[^>]*inputmode="decimal"[^>]*data-f="band\.q"/);
 });
+
+// ---- Sources: Processor > Sources, and the Control Room's grid (milestone A6)
+
+import { sourcesView } from './view-sources.mjs';
+import { addSource, SOURCE_LAYOUTS, SOURCE_LAYOUT_IDS } from './sources.mjs';
+import { sourceChanges } from './changes.mjs';
+
+const withSources = () => { const c = phones(); addSource(c, {id: 'stage', label: 'Stage <L&R>', from: 'dante', layout: '2.0', first: 8, levelDb: -6, offered: ['headphones']}); return c; };
+
+test('Sources tab: a row per source with name, side, layout, channels, level, who it is offered to, a meter and Remove', () => {
+  const html = sourcesView(state(withSources(), {connected: true, sourcesEngine: true}));
+  noInline(html, 'sources');
+  assert.equal((html.match(/class="src-row"/g) || []).length, 2);
+  assert.match(html, /data-f="src\.label" data-i="stage"[^>]*value="Stage &lt;L&amp;R&gt;"/, 'the label is escaped');
+  assert.match(html, /<select data-f="src\.from" data-i="stage"[^>]*>.*<option value="dante" selected>Dante<\/option>/);
+  // Every standard layout is offered, by its label, and the source's own is selected.
+  const layouts = html.match(/<select data-f="src\.layout" data-i="stage"[^>]*>(.*?)<\/select>/)[1];
+  for (const id of SOURCE_LAYOUT_IDS) assert.ok(layouts.includes(`<option value="${id}"${id === '2.0' ? ' selected' : ''}>${SOURCE_LAYOUTS[id].label}</option>`), id);
+  for (const label of ['Mono (L+R)', 'Mono (C)', '5.1.4', '9.1.6']) assert.ok(layouts.includes(`>${label}<`), label);
+  // Channels are shown from 1 and stored from 0, and stop at the side's width.
+  const firsts = html.match(/<select data-f="src\.first" data-i="stage"[^>]*>(.*?)<\/select>/)[1];
+  assert.match(firsts, /<option value="8" selected>9–10<\/option>/);
+  assert.match(firsts, /<option value="14">15–16<\/option>/);
+  assert.doesNotMatch(firsts, /value="15"/);
+  assert.match(html, /<input type="text" inputmode="text" data-f="src\.levelDb" data-i="stage"[^>]*value="-6\.0"/);
+  assert.match(html, /data-act="src-level-step" data-v="stage,1"/);
+  // Offered to: All, or each bus.
+  assert.match(html, /data-act="src-offer-all" data-v="stage" aria-pressed="false"/);
+  assert.match(html, /data-act="src-offer" data-v="stage,speakers" aria-pressed="false"/);
+  assert.match(html, /data-act="src-offer" data-v="stage,headphones" aria-pressed="true"/);
+  assert.match(html, /data-act="src-offer-all" data-v="usb" aria-pressed="true"/);
+  assert.match(html, /id="srcm-stage"/);
+  assert.match(html, /id="srcp-stage">No signal</);
+  assert.match(html, /data-act="src-remove" data-v="stage" +aria-label/);
+  assert.match(html, /data-act="src-add" data-v="usb"/);
+  assert.match(html, /data-act="src-add" data-v="dante"/);
+  // The input strip is a later phase: nothing of it is drawn.
+  for (const re of [/gate/i, /compressor/i, /threshold/i, /\bstrip\b/i, /budget/i]) assert.doesNotMatch(html, re, `left out: ${re}`);
+});
+
+test('Sources tab: one source cannot be removed, twelve cannot be added to, a custom map is named', () => {
+  const one = sourcesView(state());
+  assert.match(one, /data-act="src-remove" data-v="usb" disabled/);
+  assert.match(one, /1 of 12/);
+  assert.doesNotMatch(one, /src-loop|src-engine|src-pending|src-bounds/);
+  const full = createConfig();
+  for (let n = 1; n < 12; n += 1) addSource(full, {from: 'usb', layout: '1.0'});
+  const html = sourcesView(state(full));
+  assert.equal((html.match(/data-act="src-add" data-v="(usb|dante)" disabled/g) || []).length, 2);
+  const mapped = createConfig();
+  addSource(mapped, {id: 'odd', from: 'usb', map: [[[0, 0]], [[1, -3]], [[2, 0]]], width: 3});
+  assert.match(sourcesView(state(mapped)), /<option value="custom" selected>Custom map · 3 ch<\/option>/);
+});
+
+test('Sources tab: the loop reminder, the engine warning, what the changes cost, and the worst-case sum', () => {
+  const config = withSources();
+  const html = sourcesView(state(config, {connected: true, sourcesEngine: false, sourceChanges: sourceChanges(phones(), config)}));
+  noInline(html, 'sources with notes');
+  assert.match(html, /class="banner note src-loop"[^>]*>Stage &lt;L&amp;R&gt; \(Dante 9–10\) listens to Dante inputs 1–16\./);
+  assert.match(html, /comb filtering/);
+  assert.match(html, /can feed back/);
+  assert.match(html, /class="banner warn src-engine"/);
+  assert.match(html, /1 change to the sources needs a restart of audio/);
+  // A level alone plays at once.
+  const louder = phones(); louder.sources[0].levelDb = -3;
+  assert.match(sourcesView(state(louder, {connected: true, sourcesEngine: true, sourceChanges: sourceChanges(phones(), louder)})), /1 level or name change plays at once/);
+  // The engine warning is only for a preset that needs sources, and never while not connected.
+  assert.doesNotMatch(sourcesView(state(phones(), {connected: true, sourcesEngine: false})), /src-engine/);
+  assert.doesNotMatch(sourcesView(state(config, {sourcesEngine: null})), /src-engine/);
+  // Two sources offered to the headphones: their bound is said, the speakers' (one source) is not.
+  assert.match(html, /If every source offered played at once: Headphones \+[0-9.]+ dB\./);
+  // A Dante source above input 16 is no reminder.
+  const far = phones(); far.io.danteRx = 32; addSource(far, {from: 'dante', layout: '2.0', first: 16});
+  assert.doesNotMatch(sourcesView(state(far)), /src-loop/);
+});
+
+/** A version 2 monitor: mains, nearfield, phones; the computer, a Dante pair, a talkback for the phones only. */
+function monitorV2(change = {}) {
+  const set = (levelDb, extra) => ({levelDb, trimDb: 0, dim: false, mute: false, fold: 'full', sum: false, follow: false, sumDb: 0, ...extra});
+  const body = {ok: true, available: true, version: 2, seq: 9, limits: {maxDb: 0, start: 'last', startDb: -30, lock: false, refs: {}, srcMaxDb: 12},
+    topology: {sets: [{id: 'mains', kind: 'speakers', folds: ['full'], outputs: [mout(0, 'L'), mout(1, 'R')]},
+      {id: 'nearfield', kind: 'speakers', folds: ['full'], outputs: [mout(4, 'L 2'), mout(5, 'R 2')]},
+      {id: 'phones', kind: 'headphones', folds: ['full'], outputs: [mout(14, 'Phones L'), mout(15, 'Phones R')]}],
+      sources: [{id: 'usb', from: 'usb', first: 0, width: 16, label: 'Computer', offer: ['mains', 'nearfield', 'phones']},
+        {id: 'stage', from: 'dante', first: 8, width: 2, label: 'Stage <1>', offer: ['mains', 'nearfield', 'phones']},
+        {id: 'talkback', from: 'dante', first: 15, width: 1, label: 'Talkback', offer: ['phones']}]},
+    effective: {seq: 9, state: 'applied', reason: '', active: 'mains', dimDb: -20, subs: true, netActive: false,
+      sets: {mains: set(-18), nearfield: set(-24), phones: set(-30, {follow: true})}, sources: {usb: 0, stage: -1.5, talkback: 0},
+      sel: {mains: {usb: 0}, nearfield: {usb: 0}, phones: {usb: 0}}, solo: ZEROS16, outMute: ZEROS16}};
+  for (const [id, fields] of Object.entries(change.sets || {})) Object.assign(body.effective.sets[id], fields);
+  Object.assign(body.effective.sel, change.sel || {});
+  if ('netActive' in change) body.effective.netActive = change.netActive;
+  return body;
+}
+
+test('Control Room, version 1: drawn as before, with the legacy words and no Sources grid', () => {
+  for (const body of [monitor714(), monitorTwoSets()]) {
+    const html = crHtml(body);
+    assert.doesNotMatch(html, /cr-sources|data-cr="(src|sum|follow|src-trim-step|cue-step);/);
+    assert.match(html, /<span class="cr-hearing" title="Hearing the computer">Hearing the computer<\/span>/);
+    for (const re of LEFT_OUT) assert.doesNotMatch(html, re, `left out: ${re}`);
+  }
+});
+
+test('Control Room, version 2, exclusive: one source per set, a pick sends the set and the source', () => {
+  const html = crHtml(monitorV2());
+  noInline(html, 'control room with sources');
+  assert.match(html, /<section class="cr-sources" id="cr-sources" aria-label="Sources">/);
+  assert.match(html, /class="cr-src-grid cols-3" role="table"/);
+  assert.equal((html.match(/class="cr-src-row" role="row"/g) || []).length, 3, 'a row per source');
+  assert.match(html, /<strong>Stage &lt;1&gt;<\/strong><span class="tag from-dante">Dante 9–10<\/span>/, 'label escaped, side and channels as a badge');
+  assert.match(html, /<span class="tag from-usb">USB 1–16<\/span>/);
+  assert.match(html, /data-cr="src;mains;usb" aria-pressed="true" +aria-label="Listen to Computer on Speakers"/);
+  assert.match(html, /data-cr="src;mains;stage" aria-pressed="false" +aria-label="Listen to Stage &lt;1&gt; on Speakers"/);
+  assert.doesNotMatch(html, /data-cr="src;mains;talkback"/, 'not offered to the speakers: no button');
+  assert.match(html, /not offered to this set/);
+  // Sum per set, off; one source playing needs no "Sum" figure.
+  assert.match(html, /data-cr="sum;mains" aria-pressed="false" +aria-label="Sum sources in Speakers"/);
+  assert.match(html, /<span class="cr-src-sum" id="crh-mains"[^>]*>0\.0 dB<\/span>/);
+  // A trim per source, with its steps and its meter.
+  assert.match(html, /data-m="src-trim" data-v="stage" value="−1\.5 dB" aria-label="Stage &lt;1&gt; trim in dB, from −24 to \+12\.0 dB"/);
+  assert.match(html, /data-cr="src-trim-step;stage;-1"/);
+  assert.match(html, /id="crsm-stage"/);
+  assert.match(html, /id="crsp-stage">No signal</);
+  // The cards say what they hear.
+  assert.match(html, /<span class="cr-hearing" title="Hearing Computer">Hearing Computer<\/span>/);
+  assert.doesNotMatch(html, /Hearing the computer/);
+  assert.doesNotMatch(html, /cr-net|cr-cues/);
+});
+
+test('Control Room, version 2, Sum: sources add, the headroom readout warns above 0 dB', () => {
+  const html = crHtml(monitorV2({sets: {mains: {sum: true, sumDb: 4.6}}, sel: {mains: {usb: 0, stage: 0}}, netActive: true}));
+  noInline(html, 'sum');
+  assert.match(html, /data-cr="sum;mains" aria-pressed="true"/);
+  assert.match(html, /data-cr="src;mains;stage" aria-pressed="true" +aria-label="Take Stage &lt;1&gt; out of Speakers"/);
+  assert.match(html, /<span class="cr-src-sum hot" id="crh-mains"[^>]*>Sum \+4\.6 dB<\/span>/);
+  assert.match(html, /title="Hearing Computer \+ Stage &lt;1&gt;"/);
+  // The nearfield set sums nothing: its other sources say Off, not Add.
+  assert.match(html, /data-cr="src;nearfield;stage" aria-pressed="false"[^>]*>.*?<span>Off<\/span>/);
+  // A Dante source keeps playing without the computer, and the page says so.
+  assert.match(html, /class="cr-net" role="status"[^>]*>.*Dante source live, with or without the computer/);
+  // With Sum on, a source not yet in is offered as Add.
+  const add = crHtml(monitorV2({sets: {mains: {sum: true}}}));
+  assert.match(add, /data-cr="src;mains;stage" aria-pressed="false" +aria-label="Add Stage &lt;1&gt; to Speakers"[^>]*>.*?<span>Add<\/span>/);
+});
+
+test('Control Room, version 2, headphones: Follow locks the column; off, their own picks; with Sum, a cue level each', () => {
+  const follow = crHtml(monitorV2());
+  assert.match(follow, /data-cr="follow;phones" aria-pressed="true" aria-label="Headphones follow the speakers"/);
+  assert.doesNotMatch(follow, /data-cr="follow;(mains|nearfield)"/, 'Follow is for headphones');
+  assert.match(follow, /class="cr-src-pick locked" data-cr="src;phones;usb" aria-pressed="true" disabled/);
+  assert.match(follow, /data-cr="sum;phones" aria-pressed="false" disabled/);
+  assert.doesNotMatch(follow, /cr-cues/);
+  // Follow off, Sum off: its own pick, still no cue.
+  const own = crHtml(monitorV2({sets: {phones: {follow: false}}, sel: {phones: {talkback: 0}}}));
+  assert.match(own, /data-cr="follow;phones" aria-pressed="false"/);
+  assert.match(own, /class="cr-src-pick" data-cr="src;phones;talkback" aria-pressed="true" +aria-label="Listen to Talkback on Headphones"/);
+  assert.doesNotMatch(own, /cr-cues/);
+  // Follow off, Sum on: the cue mix.
+  const cue = crHtml(monitorV2({sets: {phones: {follow: false, sum: true, sumDb: 5.6}}, sel: {phones: {usb: -6, talkback: 3}}}));
+  noInline(cue, 'cue mix');
+  assert.match(cue, /role="group" aria-label="Headphones cue mix"/);
+  assert.match(cue, /data-m="cue" data-v="phones,usb" value="−6\.0 dB"/);
+  assert.match(cue, /data-m="cue" data-v="phones,talkback" value="\+3\.0 dB"/);
+  assert.match(cue, /data-cr="cue-step;phones;talkback,1"/);
+  assert.doesNotMatch(cue, /data-m="cue" data-v="phones,stage"/, 'only what is picked has a cue');
+  assert.match(cue, /<span class="cr-src-sum hot" id="crh-phones"[^>]*>Sum \+5\.6 dB<\/span>/);
+});
+
+test('Control Room, version 2: nothing picked is Silent, on the grid and on the card', () => {
+  const html = crHtml(monitorV2({sel: {mains: {}}}));
+  assert.match(html, /<span class="cr-src-sum silent" id="crh-mains"[^>]*>Silent<\/span>/);
+  assert.match(html, /<span class="cr-hearing silent" title="Silent">Silent<\/span>/);
+});
+
+test('Level safety: the source limit is drawn only for a monitor with sources', () => {
+  const limits = {maxDb: 0, start: 'last', startDb: -30, lock: false, refs: {}, srcMaxDb: 6};
+  const sf = sources => systemView(state(createConfig(), {connected: true, safety: {limits, notes: safetyNotes(limits), note: null, busy: false, sources}}));
+  assert.match(sf(true), /data-m="sf-src-max" value="\+6\.0 dB"/);
+  assert.match(sf(true), /each stop at \+6\.0 dB/);
+  assert.doesNotMatch(sf(false), /sf-src-max/);
+  noInline(sf(true), 'safety with sources');
+});

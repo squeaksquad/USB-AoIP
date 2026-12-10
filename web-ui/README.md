@@ -91,8 +91,26 @@ Three tabs.
     wins, the final value on release. The page shows what it sent at once
     and settles on what the endpoint reports (`effective`, polled every
     500 ms while the tab is open, matched by `seq`).
-  - Left out, the engine has none of them: sources, sum, follow, cue,
-    talkback, calibration.
+  - Left out, the engine has none of them: talkback, calibration. Sources,
+    Sum, Follow and the cue mix are left out too unless the device's monitor
+    is version 2 (below).
+  - *Sources* (2026-12-10, milestone A6; on the Mac, drawn only for a
+    version 2 `GET /api/monitor`, which needs an owner that takes sources):
+    a grid with a row per source (name, a USB or Dante badge with its
+    channels, a meter, a trim from −24 dB to the limit) and a column per
+    speaker set and headphones. One source plays in a set (a click sends
+    `{set, source}`) until the set's **Sum** is on (`{set, sum}`), and then
+    each click adds or takes out (`{set, select: {id: bool}}`). Under each
+    column: what the picked sources can add up to (`sumDb`, in the warning
+    colour above 0 dB), or Silent. Headphones have **Follow** (`{set,
+    follow}`): on, they play what the active speakers play and their column
+    is locked; off with Sum on, each picked source has a cue level of its
+    own in them (`{set, cueDb: {id: dB}}`). A source's trim is `{srcTrimDb:
+    {id: dB}}`. Each card says what it is hearing in place of "Hearing the
+    computer", or Silent; a Dante source that is playing is said to play
+    with or without the computer (`netActive`). The page works out what
+    plays by the rules of `docs/web/MONITOR-FILES.md` (`sourcesPlaying`),
+    so a click shows at once. A version 1 answer draws the tab as before.
 - **System, Level safety** (phase 3): the loudest the knobs can go, the
   level after power-up (where it was, the reference, or a fixed level; a
   restart of audio keeps the level it had), and the reference lock. Root's,
@@ -145,8 +163,31 @@ Things that work differently from the page before:
 - **Gone:** the A/B slots, the Direct/DSP and USB/AoIP switches, the
   copyable service commands, the pasted log snapshot, demonstration meters,
   copy and paste of a whole channel (EQ copy and paste remains).
-- **Preset model v4** (2026-12-10, the Control Room's sources, milestone A1;
-  on the Mac, nothing compiles or draws them yet): a preset carries `io`
+- **Processor, Sources** (2026-12-10, milestone A6, `view-sources.mjs`): a
+  row per source of the preset with its name, where it comes from (USB or
+  Dante), its layout (Mono (L+R), Mono (C), Stereo, 5.1 to 9.1.6, 16
+  channels), its channels (shown from 1, bounded by the preset's `io`), its
+  level (−60 to +12 dB) and who it is offered to (All, or each speaker set
+  and headphones), with Add USB source, Add Dante source (twelve at most)
+  and Remove (the last one stays). A name or a level is taken while the
+  engine plays; anything else needs a restart, and the tab says which the
+  pending changes are (`sourceChanges` in `changes.mjs`; the change bar's
+  own answer is still the compiled shape's). A Dante source on inputs 1–16
+  draws a reminder about a loop return (comb filtering, feedback); it
+  blocks nothing. Connected, each row has a meter of its channels from the
+  `usb-capture` or `dante-capture` tap and its headroom after the level.
+  The input strip of a source (`strip`) is kept and not drawn: a later
+  phase.
+  The compile flag: `compileDraft(..., {sources})` writes version 2 of the
+  monitor section, and the page sets it from `control.monitor.sources` in
+  `/api/health` (`sourcesEngine`). A preset with sources of its own on an
+  engine without them is refused in words before it is sent
+  (`sourcesProblem`). A preset installed before sources keeps live edits:
+  the draft is compiled in the running preset's version (`preferShape`)
+  until it is applied again.
+  Meter taps may be 1 to 32 channels wide (`TAP_MAX_CHANNELS`): Status
+  draws the first sixteen, the sources read the whole tap (`sourceBanks`).
+- **Preset model v4** (2026-12-10, the Control Room's sources, milestone A1): a preset carries `io`
   (`{usb: 16, danteRx: 16|32, danteTx: 16|32}`) and `sources`, 1 to 12 runs of
   USB or Dante receive channels laid onto the sixteen-channel programme by a
   standard layout or a map of their own (`sources.mjs`, with
@@ -193,8 +234,8 @@ preset that shares the draft's name.
 
 `app.mjs` owns the state, the events and everything that talks to the
 device. The tabs are drawn by `view-status.mjs`, `view-outputs.mjs`,
-`view-routing.mjs`, `view-sets.mjs`, `view-bass.mjs`, `view-chooser.mjs` and
-`view-system.mjs`, which are pure (state in, HTML text out, no document) and
+`view-routing.mjs`, `view-sets.mjs`, `view-sources.mjs`, `view-bass.mjs`,
+`view-chooser.mjs` and `view-system.mjs`, which are pure (state in, HTML text out, no document) and
 are tested in `views.test.mjs`. `ui.mjs` holds what they share. Every style
 is a class in `style.css`; the views write no inline styles.
 

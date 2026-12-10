@@ -10,18 +10,21 @@ import { resetBand } from './reset-band.mjs';
 import { getBus, applyBusLayout, setHeadphoneMode, setHeadphonePair, setHeadphoneMatrix, createHeadphoneBus, removeBus, setBusEqLink, setBusOutputs, speakerGroupSourceIds, addSpeakerSet, speakerSetSize, subShareChoices } from './buses.mjs';
 import { resetEq, setEqBypass, mirrorLinkedEq, exportEq, importEq } from './eq-tools.mjs';
 import { polarityNote } from './crossover-notes.mjs';
-import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, deviceModeLabel, formatRate, deviceName, fetchLogs, systemFacts, browserStore, piStore, POLL_MS, requestProfile, fetchApplyStatus, applyFinished, applyLine, applyStepLabel, profileChoices, APPLY_POLL_MS, compileDraft, compileOtherRates, runningRate, monitorEngine, presetSummary, requestPreset, removePreset, userPresets, fetchMeters, METER_POLL_MS, liveState, requestLive, requestCommit, awaitReceipt, requestShutdown, requestReboot, requestRestartAudio, requestRestartClock, requestPtpTimestamps, requestBundle, requestPassword, fetchSupportBundle, stackTerms, statusCards, meterRows, preFaderBank, fetchMonitor, postMonitor, requestMonitorLimits, requestMonitorReference } from './backend.mjs';
+import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, deviceModeLabel, formatRate, deviceName, fetchLogs, systemFacts, browserStore, piStore, POLL_MS, requestProfile, fetchApplyStatus, applyFinished, applyLine, applyStepLabel, profileChoices, APPLY_POLL_MS, compileDraft, compileOtherRates, runningRate, monitorEngine, presetSummary, requestPreset, removePreset, userPresets, fetchMeters, METER_POLL_MS, liveState, requestLive, requestCommit, awaitReceipt, requestShutdown, requestReboot, requestRestartAudio, requestRestartClock, requestPtpTimestamps, requestBundle, requestPassword, fetchSupportBundle, stackTerms, statusCards, meterRows, preFaderBank, fetchMonitor, postMonitor, requestMonitorLimits, requestMonitorReference, sourcesEngine, sourcesProblem, sourceBanks } from './backend.mjs';
 import { confirmDialog, passwordProblem, actionNote, bundlePath, BUNDLE_FILE } from './actions.mjs';
 import { reduceMonitor, Overlay, patchKeys, monitorValues, MonitorSender, setPatch, patchKey, soloPress, mutePress, setLabels, controlRoom, safetyNotes, clampLevel, clampTrim, clampMax,
   monitorOffered, monitorKind, readGroups, saveGroups, addGroup, removeGroup, peakText, dbWords, ledRing, knobAngle, stateLine,
-  LEVEL_MIN, MONITOR_POLL_MS, DRAG_DB_PER_PX, KEY_STEP_DB, BUTTON_STEP_DB, TRIM_STEP_DB } from './monitor.mjs';
+  LEVEL_MIN, MONITOR_POLL_MS, DRAG_DB_PER_PX, KEY_STEP_DB, BUTTON_STEP_DB, TRIM_STEP_DB,
+  selectionKeys, sourcePress, setSumPatch, setFollowPatch, selectSourcePatch, toggleSourcePatch, setCueDbPatch, setSourceTrimPatch, clampSrcMax } from './monitor.mjs';
 import { controlRoomView, controlUnavailableView } from './view-control.mjs';
 import { pageRole, operatorRole, tabsShown, settleTab } from './role.mjs';
 import { LiveQueue, LIVE_DEBOUNCE_MS } from './live.mjs';
 import { History } from './history.mjs';
 import { delaysFromDistances, parseDistance } from './align.mjs';
 import { MeterHold, levelPercent, FLOOR_DB } from './meter-hold.mjs';
-import { countChanges, changeBar } from './changes.mjs';
+import { countChanges, changeBar, sourceChanges } from './changes.mjs';
+import { addSource, removeSource, setSourceLayout, setSourceFrom, setSourceOffered, sourcePeakDb, sourceReadout, SOURCE_LIMITS } from './sources.mjs';
+import { sourcesView } from './view-sources.mjs';
 import { readPrefs, savePrefs } from './prefs.mjs';
 import { presetSlug, storeName, nameProblem, presetRows } from './presets.mjs';
 import { esc, parseNumber, parseSend, msText, dbText } from './ui.mjs';
@@ -80,6 +83,10 @@ const holds = {computer: new MeterHold(), 'to-network': new MeterHold(), 'from-n
 // overview only: not a Status row, so not in `holds`.
 const preHold = new MeterHold();
 let preShown = null;
+// The two sides a source can come from (the computer, Dante), as wide as
+// their taps: the Sources tab's and the Control Room's per-source meters.
+const srcHolds = {usb: new MeterHold(32), dante: new MeterHold(32)};
+let srcShown = null;
 // A change to the device in progress: the last status seen and the poll that follows it.
 let applyStatus = null, applyBusy = false, applyPoll = null, shutdownRequested = false;
 // A reboot asked for from here: the page says so until the device answers again.
@@ -182,6 +189,10 @@ const effectiveLive = () => health ? gate(liveState(health, draftShapeKey, draft
 // The monitor section goes only to an engine that knows it; the same flag for
 // Apply, a live edit and Keep, read from the last health.
 const monitorFlag = () => monitorEngine(health);
+// Version 2 of that section (the Control Room's sources) goes only to an
+// engine that takes it. A preset with sources of its own is refused in words
+// (sourcesProblem) before it reaches an engine that would refuse the file.
+const sourcesFlag = () => sourcesEngine(health);
 
 let liveCompileTimer = null, liveCompileSeq = 0;
 
@@ -202,8 +213,11 @@ function scheduleLive() {
     if (!health || !operatorRole(role) || seq !== liveCompileSeq) return;
     if (gate(liveState(health, null)).state !== 'live') { liveQueue.cancel(); return; }
     let compiled;
+    const problem = sourcesProblem(config, health);
+    if (problem) { liveQueue.cancel(); liveLine = `Not sent to the device: ${problem}`; renderBar(); return; }
     // At the rate the engine runs: an artifact for another rate is refused by it.
-    try { validateConfig(config); compiled = await compileDraft(config, undefined, {rate: runningRate(health), monitor: monitorFlag()}); }
+    // A preset installed before sources keeps its shape, so its edits stay live (preferShape).
+    try { validateConfig(config); compiled = await compileDraft(config, undefined, {rate: runningRate(health), monitor: monitorFlag(), sources: sourcesFlag(), preferShape: gate(liveState(health, null)).liveShape || null}); }
     catch (e) { if (seq === liveCompileSeq) { liveLine = `Not sent to the device: ${e.message}`; renderBar(); } return; }
     if (seq !== liveCompileSeq) return;
     draftShapeKey = compiled.shapeKey; draftPlainShapeKey = compiled.plainShapeKey;
@@ -362,6 +376,8 @@ function began() { applyStatus = {current: null, pending: true, inFlight: false}
 
 /** Install the draft on the device under a name and restart audio on it. */
 async function applyDraft({saveAs = false} = {}) {
+  const problem = sourcesProblem(config, health);
+  if (problem) { toast(problem); return; }
   const taken = Object.keys(presetStore.cache || {});
   const own = !saveAs && !fresh ? storeName(config.name) : null;
   const name = await ask({title: saveAs ? 'Save as a new preset' : 'Apply and restart audio',
@@ -372,13 +388,13 @@ async function applyDraft({saveAs = false} = {}) {
   const previous = config.name;
   config.name = name;
   let compiled;
-  try { validateConfig(config); compiled = await compileDraft(config, undefined, {monitor: monitorFlag()}); }
+  try { validateConfig(config); compiled = await compileDraft(config, undefined, {monitor: monitorFlag(), sources: sourcesFlag()}); }
   catch (e) { config.name = previous; toast(`This preset cannot be built: ${e.message}`); return; }
   if (!await ask({title: 'Ready to apply', text: presetSummary(compiled, name, health), ok: 'Apply and restart audio'})) { config.name = previous; render(); return; }
   applyBusy = true; renderLive();
   try {
     // The Dante engine keeps one file per sample rate; the AES67 bridge runs 48 kHz only.
-    const others = health?.stack === 'dante' ? await compileOtherRates(config, undefined, {monitor: monitorFlag()}) : null;
+    const others = health?.stack === 'dante' ? await compileOtherRates(config, undefined, {monitor: monitorFlag(), sources: compiled.sourcesSection}) : null;
     const result = await requestPreset(config.name, compiled.artifact, liveProfile(), undefined, others);
     toast(`${result.replacing ? 'Replacing' : 'Installing'} ${name}. ${result.note || ''}`);
     await saveDraft();
@@ -403,8 +419,10 @@ async function keepLive() {
     try {
       validateConfig(config);
       const rate = runningRate(health);
-      if ((await compileDraft(config, undefined, {rate, monitor: monitorFlag()})).sha256 !== state.liveSha256) { toast('The last change is still on its way to the device. Try again in a moment.'); return; }
-      others = await compileOtherRates(config, undefined, {except: rate, monitor: monitorFlag()});
+      // The same version of the monitor section the engine is playing (preferShape), at every rate.
+      const playing = await compileDraft(config, undefined, {rate, monitor: monitorFlag(), sources: sourcesFlag(), preferShape: state.liveShape || null});
+      if (playing.sha256 !== state.liveSha256) { toast('The last change is still on its way to the device. Try again in a moment.'); return; }
+      others = await compileOtherRates(config, undefined, {except: rate, monitor: monitorFlag(), sources: playing.sourcesSection});
     } catch (e) { toast(`This preset cannot be built at the other sample rates: ${e.message}`); return; }
   }
   applyBusy = true; renderLive();
@@ -455,8 +473,10 @@ async function runPreset(kind, name) {
   const title = kind === 'profile' && name === 'direct' ? 'Run without processing?' : `Run ${name}`;
   let compiled = null, document = null;
   if (row && !row.installed) {
-    try { document = normalise(parsePreset(JSON.stringify(presetStore.cache[name]))); compiled = await compileDraft(document, undefined, {monitor: monitorFlag()}); }
+    try { document = normalise(parsePreset(JSON.stringify(presetStore.cache[name]))); compiled = await compileDraft(document, undefined, {monitor: monitorFlag(), sources: sourcesFlag()}); }
     catch (e) { toast(`${name} cannot be built: ${e.message}`); return; }
+    const problem = sourcesProblem(document, health);
+    if (problem) { toast(problem); return; }
   }
   const text = compiled ? presetSummary(compiled, name, health)
     : `${outageWords()}. If the device does not come up clean it goes back to ${liveProfile() || 'what it ran before'} by itself. Stop playback first.`;
@@ -464,7 +484,7 @@ async function runPreset(kind, name) {
   applyBusy = true; renderLive();
   try {
     if (compiled) {
-      const others = health?.stack === 'dante' ? await compileOtherRates(document, undefined, {monitor: monitorFlag()}) : null;
+      const others = health?.stack === 'dante' ? await compileOtherRates(document, undefined, {monitor: monitorFlag(), sources: compiled.sourcesSection}) : null;
       await requestPreset(name, compiled.artifact, liveProfile(), undefined, others);
     } else await requestProfile(target, liveProfile());
     // With nothing unsaved in the editor, show what is about to run.
@@ -738,6 +758,7 @@ function viewState() {
   const mainSubs = main ? main.outputIds.filter(i => config.outputs[i].role === 'sub').length : 0;
   return {
     addSet, addSetLayouts: addSet ? addSetLayouts() : [], mainSubs, setsSwitchable: !health || monitorFlag(),
+    sourcesEngine: health ? sourcesFlag() : null, sourceChanges: sourceChanges(baseline, config, {engine: (!health || sourcesFlag()) && effectiveLive()?.state !== 'needs-apply'}),
     chooserNotes: chooser?.mode === 'layout' ? chooserNotes(chooser.layoutId) : [],
     config, health, connected: Boolean(health), dante: health?.stack === 'dante', changes: changes(), rate: runningRate(health),
     cards: statusCards(health), rows: meterRows(meterBody), meterNote: meterNote(),
@@ -747,7 +768,7 @@ function viewState() {
     chooser, layouts: LAYOUTS.map(l => ({id: l.id, label: l.label, outputs: l.routing.length, fits: chooser?.mode === 'new' || l.routing.length <= (main?.outputIds.length || 0) + free})),
     facts: systemFacts(health), generated: health?.generated, big: prefs.big, busy: busyNow(), shutdownRequested, rebootRequested,
     actions: Array.isArray(health?.control?.apply?.actions) ? health.control.apply.actions : [], actionNote: actionLocal || actionNote(current),
-    safety: monitorKind(health, 'monitor-limits') && monitor ? {limits: monitor.limits, notes: safetyNotes(monitor.limits), note: safetyNote, busy: busyNow()} : null,
+    safety: monitorKind(health, 'monitor-limits') && monitor ? {limits: monitor.limits, notes: safetyNotes(monitor.limits), note: safetyNote, busy: busyNow(), sources: monitor.version === 2} : null,
     ptpTimestamps: operatorRole(role) && health?.clock?.timestamps?.changeable ? {...health.clock.timestamps, note: ptpTsNote, busy: busyNow()} : null,
     canApply: Boolean(health) && choices.available, applyReason: health && !choices.available ? (choices.reason || 'This device cannot switch presets.') : '',
     outage: terms().outage, presetRows: rowsNow(), editing: draftStoreName,
@@ -766,9 +787,9 @@ function processorView(S) {
       <button type="button" data-act="redo" ${history.canRedo ? '' : 'disabled'} title="Redo (Shift + Cmd or Ctrl + Z)" aria-label="Redo the change you undid">Redo</button>
       <button type="button" data-act="layout-open">Change speaker layout</button><button type="button" data-act="new-open">New preset</button></div></section>`;
   if (chooser) return head + chooserView(S);
-  const tabs = [['outputs', 'Outputs'], ['routing', 'Routing'], ['sets', 'Speakers & headphones'], ['bass', 'Bass management']];
+  const tabs = [['outputs', 'Outputs'], ['routing', 'Routing'], ['sets', 'Speakers & headphones'], ['sources', 'Sources'], ['bass', 'Bass management']];
   const nav = `<nav class="subtabs" aria-label="Processor sections">${tabs.map(([id, label]) => `<button type="button" data-ptab="${id}" ${id === ptab ? 'aria-current="page"' : ''}>${label}</button>`).join('')}</nav>`;
-  const view = ptab === 'routing' ? routingView(S) : ptab === 'sets' ? setsView(S) : ptab === 'bass' ? bassView(S) : outputsView(S);
+  const view = ptab === 'routing' ? routingView(S) : ptab === 'sets' ? setsView(S) : ptab === 'sources' ? sourcesView(S) : ptab === 'bass' ? bassView(S) : outputsView(S);
   return head + nav + view;
 }
 
@@ -956,7 +977,7 @@ function patchActions(node, html) {
 function monitorFingerprint() {
   if (!monitor) return 'none';
   if (!monitor.available) return `off:${monitor.reason}:${JSON.stringify(monitor.limits)}`;
-  return JSON.stringify([monitor.limits, monitor.sets, monitor.effective, [...overlay.entries.entries()].map(([k, e]) => [k, e.value])]);
+  return JSON.stringify([monitor.limits, monitor.version, monitor.sources, monitor.sets, monitor.effective, [...overlay.entries.entries()].map(([k, e]) => [k, e.value])]);
 }
 
 async function refreshMonitor() {
@@ -1052,9 +1073,26 @@ function buildControlMeterCache() {
       outs: monitor.sets.find(set => set.id === s.id)?.outputs || [],
       level: null, hold: null, held: null, noData: null,
     })),
+    sources: (crModel.sources?.rows || []).filter(row => monitor.sources.some(s => s.id === row.id)).map(row => {
+      const src = monitor.sources.find(s => s.id === row.id);
+      return {id: row.id, from: src.from, first: src.first, width: src.width, el: document.getElementById(`crsm-${row.id}`),
+        textEl: document.getElementById(`crsp-${row.id}`), text: null, over: null, level: null, hold: null, held: null, noData: null};
+    }),
     clipsBtns: [...document.querySelectorAll('[data-clips]')],
     anyClip: null,
   };
+}
+
+/** One source's meter and its words: the loudest of its channels, with the gain it is given added to the words. */
+function patchSourceMeter(entry, gainDb) {
+  const bank = srcShown?.[entry.from] || null;
+  const peak = sourcePeakDb(bank, entry.first, entry.width);
+  const hold = bank && peak !== null ? Math.max(...bank.slice(entry.first, entry.first + entry.width).map(ch => ch.hold)) : null;
+  patchMeter(entry, peak === null ? null : {peak, hold}, peak === null);
+  if (!entry.textEl) return;
+  const readout = sourceReadout(peak, gainDb, FLOOR_DB);
+  if (entry.text !== readout.text) { entry.text = readout.text; entry.textEl.textContent = readout.text; }
+  if (entry.over !== readout.over) { entry.over = readout.over; entry.textEl.classList.toggle('warn-text', readout.over); entry.textEl.classList.toggle('muted', !readout.over); }
 }
 
 function drawControlMeters(bank, pre = null) {
@@ -1077,6 +1115,10 @@ function drawControlMeters(bank, pre = null) {
     const loud = bank ? Math.max(FLOOR_DB, ...s.outs.map(o => bank[o.n]?.peak ?? FLOOR_DB)) : null;
     patchMeter(s, loud === null ? null : {peak: loud, hold: FLOOR_DB}, !bank);
   }
+  if (cache.sources.length) {
+    const trims = monitorValues(monitor, overlay).srcTrim || {};
+    for (const entry of cache.sources) patchSourceMeter(entry, trims[entry.id] ?? 0);
+  }
   const anyClip = holds['to-network'].anyClip;
   if (cache.anyClip !== anyClip) {
     cache.anyClip = anyClip;
@@ -1090,8 +1132,22 @@ const roomOf = id => crModel?.rooms.find(r => r.id === id) || null;
 /** One change to the monitor: shown at once, sent by the sender. */
 function change(body, {immediate = true} = {}) {
   if (!monitor?.available) return;
-  if (sender.submit(patchKey(body), body, {immediate})) for (const [key, value] of Object.entries(patchKeys(body))) overlay.set(key, value);
+  // What the selection becomes is worked out from what is shown now, before the overlay moves.
+  const selection = monitor.version === 2 ? selectionKeys(body, monitorValues(monitor, overlay)) : {};
+  if (sender.submit(patchKey(body), body, {immediate, repeat: sourcePress(body)})) {
+    for (const [key, value] of Object.entries(patchKeys(body))) overlay.set(key, value);
+    for (const [key, value] of Object.entries(selection)) overlay.setVia(key, value, body);
+  }
   renderControl();
+}
+/** A source's trim or a headphone cue, typed or stepped. */
+function setSourceTrim(id, value, options) {
+  if (monitor?.version !== 2 || !monitor.sources.some(src => src.id === id)) return;
+  change(setSourceTrimPatch(id, value, monitor.limits.srcMaxDb), options);
+}
+function setCue(set, id, value, options) {
+  if (monitor?.version !== 2 || !(id in (monitorValues(monitor, overlay).sel[set] || {}))) return;
+  change(setCueDbPatch(set, id, value, monitor.limits.srcMaxDb), options);
 }
 function setLevel(c, value, options) {
   if (!c) return;
@@ -1171,6 +1227,16 @@ function controlClick(spec, event) {
     case 'subs': change({subs: !values.subs}); return;
     case 'trim-step': change({set: a, trimDb: clampTrim(values.sets[a].trimDb + Number(b) * TRIM_STEP_DB)}); return;
     case 'active': change({active: a}); return;
+    // Sources (a version 2 monitor): one source per set unless its Sum is on.
+    case 'src': {
+      const col = crModel.sources?.columns.find(x => x.id === a), cell = crModel.sources?.rows.find(r => r.id === b)?.cells.find(x => x.set === a);
+      if (!col || !cell || !cell.offered || cell.locked) return;
+      change(col.sum ? toggleSourcePatch(a, b, !cell.on) : selectSourcePatch(a, b)); return;
+    }
+    case 'sum': { const col = crModel.sources?.columns.find(x => x.id === a); if (col && !col.following) change(setSumPatch(a, !col.sum)); return; }
+    case 'follow': { const col = crModel.sources?.columns.find(x => x.id === a); if (col && col.follow !== null) change(setFollowPatch(a, !col.follow)); return; }
+    case 'src-trim-step': if (values.srcTrim && a in values.srcTrim) setSourceTrim(a, values.srcTrim[a] + Number(b) * TRIM_STEP_DB); return;
+    case 'cue-step': { const [src, dir] = String(b).split(','); const cue = values.sel?.[a]?.[src]; if (cue !== undefined) setCue(a, src, cue + Number(dir) * TRIM_STEP_DB); return; }
     case 'solo': case 'group-solo': { const r = roomOf(a); if (r) change({solo: soloPress(values.solo, r.setOuts, outs(b), additive)}); return; }
     case 'out-mute': case 'group-mute': change({outMute: mutePress(values.outMute, outs(b))}); return;
     case 'clear-solo': change({clearSolo: true}); return;
@@ -1199,6 +1265,9 @@ function controlField(m, v, text) {
     case 'trim': change({set: v, trimDb: clampTrim(value)}); return;
     case 'ref': if (c) storeReference(c, clampLevel(value, c.maxDb), c.note); return;
     case 'note': if (c) storeReference(c, c.ref, text.trim()); return;
+    case 'src-trim': setSourceTrim(v, value); return;
+    case 'cue': { const [set, src] = v.split(','); setCue(set, src, value); return; }
+    case 'sf-src-max': if (monitor) changeLimits({srcMaxDb: clampSrcMax(value)}); return;
     case 'sf-max': if (monitor) changeLimits({maxDb: clampMax(value)}); return;
     case 'sf-start-db': if (monitor) changeLimits({startDb: clampLevel(value, monitor.limits.maxDb)}); return;
     default:
@@ -1340,13 +1409,21 @@ function runStepHold(spec) {
     if (cur === undefined) { clearStepHold(); return; }
     const next = clampTrim(cur + dir * TRIM_STEP_DB);
     if (next !== cur) change({set: a, trimDb: next}, {immediate: false});
+  } else if (op === 'src-trim-step' || op === 'cue-step') {
+    const values = monitorValues(monitor, overlay);
+    if (op === 'src-trim-step') { const cur = values.srcTrim?.[a]; if (cur === undefined) { clearStepHold(); return; } setSourceTrim(a, cur + dir * TRIM_STEP_DB, {immediate: false}); return; }
+    const [src, way] = String(b).split(','), cur = values.sel?.[a]?.[src];
+    if (cur === undefined) { clearStepHold(); return; }
+    setCue(a, src, cur + Number(way) * TRIM_STEP_DB, {immediate: false});
   }
 }
+const STEP_OPS = ['step;', 'trim-step;', 'src-trim-step;', 'cue-step;'];
+const isStepOp = spec => STEP_OPS.some(prefix => spec.startsWith(prefix));
 document.addEventListener('pointerdown', event => {
   const btn = event.target.closest?.('[data-cr]');
   if (!btn || event.button !== 0 || tab !== 'control' || btn.disabled) return;
   const spec = btn.dataset.cr;
-  if (!spec.startsWith('step;') && !spec.startsWith('trim-step;')) return;
+  if (!isStepOp(spec)) return;
   clearStepHold();
   const hold = {btn, spec, pointerId: event.pointerId, repeated: false, delayTimer: 0, repeatTimer: 0};
   stepHold = hold;
@@ -1412,6 +1489,15 @@ function buildStatusMeterCache() {
   };
 }
 
+function buildSourcesMeterCache() {
+  return {
+    tab: 'sources',
+    items: config.sources.map(source => ({id: source.id, from: source.from, first: source.first, width: source.width, levelDb: source.levelDb,
+      el: document.getElementById(`srcm-${source.id}`), textEl: document.getElementById(`srcp-${source.id}`),
+      text: null, over: null, level: null, hold: null, held: null, noData: null})),
+  };
+}
+
 function buildOutputsMeterCache() {
   return {
     tab: 'outputs',
@@ -1454,13 +1540,16 @@ function drawMeters(force = false) {
     if (meterCache?.tab !== 'outputs') meterCache = buildOutputsMeterCache();
     const bank = live?.['to-network'];
     for (let i = 0; i < CHANNELS; i += 1) patchMeter(meterCache.items[i], bank?.[i] || null, !bank, 'clip');
+  } else if (tab === 'processor' && ptab === 'sources' && !chooser && health) {
+    if (meterCache?.tab !== 'sources') meterCache = buildSourcesMeterCache();
+    for (const entry of meterCache.items) patchSourceMeter(entry, entry.levelDb);
   }
 }
 
 // Read the taps at up to 10 Hz, only while meters are on screen and the
 // service says a tap exists; one request in flight at a time, so a slow
 // answer thins the rate rather than queueing.
-const metersOnScreen = () => tab === 'status' || tab === 'control' || (tab === 'processor' && ptab === 'outputs' && !chooser);
+const metersOnScreen = () => tab === 'status' || tab === 'control' || (tab === 'processor' && (ptab === 'outputs' || ptab === 'sources') && !chooser);
 async function pollMeters() {
   if (meterBusy || document.hidden || !metersOnScreen() || !health?.meters?.available) return;
   meterBusy = true;
@@ -1470,6 +1559,9 @@ async function pollMeters() {
       const now = performance.now();
       meterBody = body; meterAt = now;
       meterShown = Object.fromEntries(meterRows(body).map(row => [row.id, row.bank ? holds[row.id].update(row.bank, now) : null]));
+      const sides = sourceBanks(body);
+      srcShown = {usb: sides.usb ? srcHolds.usb.update(sides.usb, now).slice(0, sides.usb.length) : null,
+        dante: sides.dante ? srcHolds.dante.update(sides.dante, now).slice(0, sides.dante.length) : null};
       const pre = preFaderBank(body);
       const hadPre = Boolean(preShown);
       preShown = pre ? preHold.update(pre, now) : null;
@@ -1483,7 +1575,7 @@ setInterval(() => {
   pollMeters();
   const had = Boolean(meterShown);
   if (had && !freshMeters()) {
-    meterShown = null;
+    meterShown = null; srcShown = null;
     requestAnimationFrame(() => drawMeters(true));
   }
 }, METER_POLL_MS);
@@ -1641,6 +1733,11 @@ function setField(f, i, text) {
       case 'set.subShare': getBus(c, i).subShare = text; return null;
       case 'set.out': { const [id, ear] = i.split(','); const ids = [...getBus(c, id).outputIds]; ids[Number(ear)] = Number(text); return setBusOutputs(c, id, ids); }
       case 'set.pair': { const [id, ear] = i.split(','); const pair = [...getBus(c, id).inputPair]; pair[Number(ear)] = Number(text); return setHeadphonePair(c, id, pair); }
+      case 'src.label': c.sources.find(s => s.id === i).label = text.trim(); return null;
+      case 'src.levelDb': c.sources.find(s => s.id === i).levelDb = number(text, 'Level'); return null;
+      case 'src.first': c.sources.find(s => s.id === i).first = Number(text); return null;
+      case 'src.from': return setSourceFrom(c, i, text);
+      case 'src.layout': return setSourceLayout(c, i, text);
       case 'band.frequency': case 'band.gainDb': case 'band.q': c.outputs[eqOpen].bands[Number(i)][f.slice(5)] = number(text, 'Band'); return mirrorLinkedEq(c, eqOpen);
       case 'bass.xover': return applyCrossover(c, mains(c), number(text, 'Crossover'));
       case 'lfe.lowpassHz': c.lfe.lowpassHz = number(text, 'LFE low-pass'); return null;
@@ -1755,6 +1852,12 @@ function act(name, v, i) {
       } else if (addSet) { addSet.error = 'The speaker set was not added.'; render(); }
       return;
     }
+    // Sources
+    case 'src-add': edit(d => { addSource(d, {from: v === 'dante' ? 'dante' : 'usb', layout: '2.0'}); }); return;
+    case 'src-remove': edit(d => removeSource(d, v)); return;
+    case 'src-offer': { const [id, busId] = v.split(','); edit(d => { const s = d.sources.find(x => x.id === id); return setSourceOffered(d, id, busId, !(s.offered === null || s.offered.includes(busId))); }); return; }
+    case 'src-offer-all': edit(d => { d.sources.find(s => s.id === v).offered = null; }); return;
+    case 'src-level-step': { const [id, direction] = v.split(','); const s = c.sources.find(x => x.id === id); if (s) setField('src.levelDb', id, String(Math.max(SOURCE_LIMITS.levelDb[0], Math.min(SOURCE_LIMITS.levelDb[1], Math.round((s.levelDb + Number(direction) * 0.5) * 10) / 10)))); return; }
     // Bass management
     case 'bass-toggle': edit(d => { d.bassEnabled = !d.bassEnabled; }); return;
     case 'bass-hp': edit(d => { d.inputs[Number(v)].crossover = !d.inputs[Number(v)].crossover; }); return;
@@ -1808,7 +1911,7 @@ document.addEventListener('click', event => {
   if (!b || b.disabled) return;
   if (b.dataset.tab) { tab = settleTab(role, b.dataset.tab); if (tab === 'control' || tab === 'system') refreshMonitor(); render(); return; }
   if (b.dataset.cr) {
-    if (suppressStepClick && (b.dataset.cr.startsWith('step;') || b.dataset.cr.startsWith('trim-step;'))) { suppressStepClick = false; return; }
+    if (suppressStepClick && isStepOp(b.dataset.cr)) { suppressStepClick = false; return; }
     controlClick(b.dataset.cr, event); return;
   }
   if (b.dataset.ptab) { ptab = b.dataset.ptab; render(); return; }
@@ -1948,7 +2051,7 @@ async function pollHealth() {
         : shutdownRequested ? 'The device has powered off. When its lights stop, unplug the USB cable, then the network cable.'
         : rebootRequested ? 'The Pi is rebooting. This page reconnects by itself when it answers again; your draft is still here.'
         : 'Lost the device. Your draft is still here; presets are back in this browser.');
-      shutdownRequested = false; meterShown = null;
+      shutdownRequested = false; meterShown = null; srcShown = null;
       await adoptStore(browserStore(storageKey));
     } else if (role !== wasRole) {
       // Signed in or out without a reload: what the page reads follows the role.

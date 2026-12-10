@@ -236,3 +236,117 @@ export function sourceHeadroomDb(active) {
   }
   return sum ? 20 * Math.log10(sum) : -Infinity;
 }
+
+// ------------------------------------------------------- editing (the page)
+
+const find = (config, id) => {
+  const source = (config.sources || []).find(s => s.id === id);
+  if (!source) throw new Error('Unknown source');
+  return source;
+};
+
+/** The first channels a source of `width` may start on, on its side of the device (0-based). */
+export function firstChoices(from, width, io) {
+  const side = domainWidth(from, io);
+  return Array.from({length: Math.max(0, side - width + 1)}, (_, first) => first);
+}
+
+/** A source's channels in words, 1-based: "1–2", "9". */
+export const channelSpan = (first, width) => `${first + 1}${width > 1 ? `–${first + width}` : ''}`;
+
+/**
+ * Give a source a standard layout, in place: its width becomes the layout's,
+ * a map of its own goes, and it moves down when it would no longer fit its
+ * side of the device.
+ */
+export function setSourceLayout(config, id, layoutId) {
+  const source = find(config, id);
+  const standard = Object.hasOwn(SOURCE_LAYOUTS, layoutId) ? SOURCE_LAYOUTS[layoutId] : null;
+  if (!standard) throw new Error(`Unknown source layout ${layoutId}`);
+  const side = domainWidth(source.from, config.io);
+  if (standard.width > side) throw new Error(`${source.label}: ${standard.label} needs ${standard.width} channels; that side has ${side}`);
+  source.layout = layoutId; source.width = standard.width; source.map = null;
+  source.first = Math.min(source.first, side - standard.width);
+  return config;
+}
+
+/** Move a source to the other side of the device, in place, keeping its first channel when it fits. */
+export function setSourceFrom(config, id, from) {
+  const source = find(config, id);
+  if (!SOURCE_DOMAINS.includes(from)) throw new Error('A source comes from usb or dante');
+  const side = domainWidth(from, config.io);
+  if (source.width > side) throw new Error(`${source.label}: its ${source.width} channels do not fit that side`);
+  source.from = from;
+  source.first = Math.min(source.first, side - source.width);
+  // Only a Dante source prints its input strip.
+  if (from !== 'dante' && source.strip?.tap === 'print') source.strip = {...source.strip, tap: 'monitor'};
+  return config;
+}
+
+/**
+ * Offer a source to a bus or stop offering it, in place. Offered to every
+ * bus is stored as null, so a bus added later is offered it too.
+ */
+export function setSourceOffered(config, id, busId, on) {
+  const source = find(config, id);
+  const all = (config.buses || []).map(bus => bus.id);
+  if (!all.includes(busId)) throw new Error('Unknown bus');
+  const now = new Set(source.offered === null ? all : source.offered);
+  if (on) now.add(busId); else now.delete(busId);
+  const next = all.filter(bus => now.has(bus));
+  source.offered = next.length === all.length ? null : next;
+  return config;
+}
+
+/** Whether a source is offered to a bus. */
+export const sourceOffered = (source, busId) => source.offered === null || source.offered.includes(busId);
+
+/**
+ * Sources that listen to Dante inputs 1–16, as [{id, label, span}]. On a rig
+ * where the device's own outputs come back on those inputs (a digital loop),
+ * such a source carries the computer's audio a few milliseconds late:
+ * summed with the computer it comb-filters, and at unity it can feed back.
+ * The page cannot see the cabling, so this is a reminder, never a refusal.
+ */
+export function loopbackRisks(sources, loopChannels = 16) {
+  return (sources || []).filter(s => s.from === 'dante' && s.first < loopChannels)
+    .map(s => ({id: s.id, label: s.label, span: channelSpan(s.first, Math.min(s.width, loopChannels - s.first))}));
+}
+
+/**
+ * The loudest channel of a source in a bank of meters of its side
+ * ([{peak}], as wide as the tap), dB; null when the bank is missing or does
+ * not reach the source's channels.
+ */
+export function sourcePeakDb(bank, first, width) {
+  if (!Array.isArray(bank) || first + width > bank.length) return null;
+  let peak = -Infinity;
+  for (let i = first; i < first + width; i += 1) if (Number.isFinite(bank[i]?.peak)) peak = Math.max(peak, bank[i].peak);
+  return peak;
+}
+
+/**
+ * A source's level readout from its input peak and the gain it is given
+ * (the preset's level, or the Control Room's trim): {peakDb, text, over}.
+ * `text` says the peak after the gain and the room left to full scale;
+ * `over` when the gain takes the peak above it.
+ */
+export function sourceReadout(peakDb, gainDb = 0, floorDb = -60) {
+  if (peakDb === null || !Number.isFinite(peakDb) || peakDb <= floorDb) return {peakDb: null, text: 'No signal', over: false};
+  const at = Math.round((peakDb + gainDb) * 10) / 10 + 0;
+  const words = value => `${value < 0 ? '−' : value > 0 ? '+' : ''}${Math.abs(value).toFixed(1)} dB`;
+  return at > 0 ? {peakDb: at, text: `Peak ${words(at)} · over by ${Math.abs(at).toFixed(1)} dB`, over: true}
+    : {peakDb: at, text: `Peak ${words(at)} · ${Math.abs(at).toFixed(1)} dB of headroom`, over: false};
+}
+
+/**
+ * The most each bus could be handed if every source offered to it played at
+ * once: [{id, label, sumDb, count}], sumDb the coherent bound of the preset
+ * levels (-Infinity with nothing offered). A bound, not a measurement.
+ */
+export function offeredBounds(config) {
+  return (config.buses || []).map(bus => {
+    const offered = (config.sources || []).filter(source => sourceOffered(source, bus.id));
+    return {id: bus.id, label: bus.label, count: offered.length, sumDb: sourceHeadroomDb(offered.map(source => source.levelDb))};
+  });
+}
