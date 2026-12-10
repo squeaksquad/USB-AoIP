@@ -56,7 +56,7 @@ jobs:
         working-directory: dante/owner
         run: |
           mkdir -p "$RUNNER_TEMP/owner"
-          for t in servo chan_holes seq_check rate_check net_mix; do
+          for t in servo chan_holes seq_check rate_check net_mix usb_return; do
             c++ $CXXFLAGS_STRICT -I ../../dsp-core/include -o "$RUNNER_TEMP/owner/${t}_test" "${t}_test.cpp"
             "$RUNNER_TEMP/owner/${t}_test"
           done
@@ -115,6 +115,8 @@ jobs:
         run: bash install/dev-unit/test-owner-monitor.sh
       - name: The development unit's owner-idlephase update, against a stand-in root
         run: bash install/dev-unit/test-owner-idlephase.sh
+      - name: The development unit's 32-channel Dante receive update, against a stand-in root
+        run: bash install/dev-unit/test-dante-rx32.sh
 
   # The installer's own build step on arm64, as on the Pi: Statime and the
   # patched Inferno plugin at the pinned revisions, the owner, the DSP runner.

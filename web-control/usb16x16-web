@@ -176,6 +176,9 @@ MONITOR_LOADER_MARK = b"dsp artifact: monitor: "
 SOURCES_LOADER_MARK = b"dsp artifact: sources: "
 # Phase B (`strips 1`, fixed-strip multi-channel input DSP).
 STRIPS_LOADER_MARK = b"dsp artifact: strips: "
+# Milestone D2: the owner polls the applier's usb-return file (the host's return
+# selector); its status file starts with this, a literal in the binary.
+USB_RETURN_LOADER_MARK = b"usb16x16 usb-return v1"
 ENGINE_BINARY_MAX = 1 << 27
 # The Inferno ALSA config whose NAME "..." line is the Dante device name.
 INFERNO_CONF = Path(os.environ.get("USB16X16_INFERNO_CONF", "/etc/usb16x16/dante/asound-inferno-owner.conf"))
@@ -1380,7 +1383,9 @@ class Collector:
                                     "rate": int(rate) if rate.isdigit() else None}
             else:
                 state["profile"] = {"selected": None, "profiles": [], "reason": f"{DANTE_CONF} unreadable"}
-            state["device"] = {"name": parse_device_name(read_text(INFERNO_CONF, 1 << 16))}
+            inferno_text = read_text(INFERNO_CONF, 1 << 16)
+            dante_rx, dante_tx = inferno_widths(inferno_text)
+            state["device"] = {"name": parse_device_name(inferno_text), "danteRx": dante_rx, "danteTx": dante_tx}
             statime_text = read_text(STATIME_CONF, 1 << 14)
             self._statime_loglevel = parse_statime_loglevel(statime_text)
             ts_iface, ts_mode = parse_statime_timestamps(statime_text)
@@ -1418,6 +1423,7 @@ class Collector:
             },
             "monitor": monitor_control(dante, state["services"], reason is None),
             "strips": bool(dante and owner_knows_strips()),
+            "usbReturn": usb_return_control(dante, reason is None, (state.get("device") or {}).get("danteRx", 16)),
         }
 
         system: dict = {}
@@ -1777,6 +1783,116 @@ def owner_knows_strips(path: Path | None = None) -> bool:
     """Whether the installed owner binary holds STRIPS_LOADER_MARK: its
     loader reads `strips 1` (the applier's binary_knows_strips)."""
     return owner_holds(STRIPS_LOADER_MARK, path)
+
+
+def owner_knows_usb_return(path: Path | None = None) -> bool:
+    """Whether the installed owner binary holds USB_RETURN_LOADER_MARK: it
+    polls the usb-return file (the applier's binary_knows_usb_return)."""
+    return owner_holds(USB_RETURN_LOADER_MARK, path)
+
+
+# ------------------------------------------------------------- USB return
+# Milestone D2: which Dante receive channel each USB capture channel carries.
+# The applier writes APPLY_STATE/usb-return (0644, kind usb-return); the owner
+# polls it and writes DANTE_RUN_DIR/usb-return.status. Both read here.
+USB_RETURN_FILE = APPLY_STATE / "usb-return"
+USB_RETURN_OUTPUTS = 16
+USB_RETURN_MAX_RX = 32
+USB_RETURN_STATES = ("default", "applied", "clamped", "invalid")
+
+
+def inferno_widths(text: str | None) -> tuple[int, int]:
+    """(RX_CHANNELS, TX_CHANNELS) of the Inferno config, as the start wrapper
+    reads them; 16 each when absent or unreadable."""
+    rx, tx = 16, 16
+    for line in (text or "").splitlines():
+        match = re.match(r'^\s*(RX|TX)_CHANNELS\s+"?([0-9]{1,2})"?\s*$', line)
+        if match and 1 <= int(match.group(2)) <= USB_RETURN_MAX_RX:
+            if match.group(1) == "RX":
+                rx = int(match.group(2))
+            else:
+                tx = int(match.group(2))
+    return rx, tx
+
+
+def identity_return() -> list:
+    return list(range(USB_RETURN_OUTPUTS))
+
+
+def parse_usb_return_map(text: str | None) -> list | None:
+    """The `map` line of a usb-return file or status: 16 entries, a receive
+    channel (0-based) or None for `-`. None when there is no such line."""
+    for line in (text or "").splitlines():
+        words = line.split()
+        if words[:1] == ["map"] and len(words) == USB_RETURN_OUTPUTS + 1:
+            out: list = []
+            for word in words[1:]:
+                if word == "-":
+                    out.append(None)
+                elif re.fullmatch(r"[0-9]{1,2}", word) and int(word) < USB_RETURN_MAX_RX:
+                    out.append(int(word))
+                else:
+                    return None
+            return out
+    return None
+
+
+def parse_usb_return_status(text: str | None) -> dict | None:
+    """The owner's usb-return.status: {state, map, capture, clamped, reason},
+    or None when absent or not the owner's (first line USB_RETURN_LOADER_MARK)."""
+    if not text or not text.startswith(USB_RETURN_LOADER_MARK.decode("ascii") + "\n"):
+        return None
+    fields: dict = {}
+    for line in text.splitlines()[1:]:
+        key, _, value = line.partition(" ")
+        fields[key] = value.strip()
+    state = fields.get("state")
+    if state not in USB_RETURN_STATES:
+        return None
+    capture = fields.get("capture", "")
+    clamped = fields.get("clamped", "")
+    reason = fields.get("reason", "-")
+    return {"state": state, "map": parse_usb_return_map(text),
+            "capture": int(capture) if capture.isdigit() else None,
+            "clamped": int(clamped) if clamped.isdigit() else 0,
+            "reason": "" if reason == "-" else reason[:200]}
+
+
+def usb_return_control(dante: bool, apply_available: bool, dante_rx: int) -> dict:
+    """control.usbReturn: whether the page may send a map now (the Dante stack,
+    Apply available, an owner that knows the selector), the map root's file
+    holds (identity when there is none), the receive width, the owner's status."""
+    if not dante:
+        return {"available": False, "reason": "The USB return is the Dante endpoint's.", "map": identity_return(),
+                "danteRx": 16, "status": None, "endpoint": "/api/apply/usb-return"}
+    status = parse_usb_return_status(read_text(DANTE_RUN_DIR / "usb-return.status", 4096))
+    engine = status is not None or owner_knows_usb_return()
+    text = read_text(USB_RETURN_FILE, 4096)
+    mapping = parse_usb_return_map(text) if text is not None else identity_return()
+    reason = ""
+    if not engine:
+        reason = "The installed audio engine has no USB return selector: the computer hears Dante 1-16."
+    elif not apply_available:
+        reason = "Apply is not available on this Pi."
+    return {"available": bool(engine and apply_available), "reason": reason,
+            "map": mapping if mapping is not None else identity_return(), "danteRx": dante_rx,
+            "status": status, "endpoint": "/api/apply/usb-return"}
+
+
+def usb_return_from_body(value, dante_rx: int):
+    """A page's map: 16 entries, each null or a receive channel 0 .. dante_rx-1
+    (duplicates allowed). Returns the list, or a string saying what is wrong."""
+    if not isinstance(value, list) or len(value) != USB_RETURN_OUTPUTS:
+        return f"map must be a list of {USB_RETURN_OUTPUTS} entries"
+    out = []
+    for n, entry in enumerate(value):
+        if entry is None:
+            out.append(None)
+        elif isinstance(entry, bool) or not isinstance(entry, int) or entry < 0 or entry >= dante_rx:
+            return f"map entry {n + 1} must be null or a Dante receive channel 0-{dante_rx - 1}"
+        else:
+            out.append(entry)
+    return out
 
 
 def owner_holds(mark: bytes, path: Path | None = None) -> bool:
@@ -4393,6 +4509,8 @@ class Handler(BaseHTTPRequestHandler):
             self.api_apply_bundle()
         elif route == "/api/apply/password":
             self.api_apply_password()
+        elif route == "/api/apply/usb-return":
+            self.api_apply_usb_return()
         elif route == "/api/apply/monitor-limits":
             self.api_apply_monitor_limits()
         elif route == "/api/apply/monitor-reference":
@@ -4475,9 +4593,18 @@ class Handler(BaseHTTPRequestHandler):
         if target not in users and len(users) >= USER_PRESET_CAP:
             self.send_error_json(HTTPStatus.CONFLICT, f"{USER_PRESET_CAP} user presets are installed; remove one first")
             return
+        extra = {"kind": "preset", "name": name, "slug": slug, "artifactSha256": computed}
+        if body.get("usbReturn") is not None:
+            if stack() != "dante":
+                self.send_error_json(HTTPStatus.CONFLICT, "This stack has no Dante receive side")
+                return
+            mapping = usb_return_from_body(body["usbReturn"], int(((snapshot.get("device") or {}).get("danteRx")) or 16))
+            if isinstance(mapping, str):
+                self.send_error_json(HTTPStatus.BAD_REQUEST, f"usbReturn: {mapping}")
+                return
+            extra["usbReturn"] = mapping
         try:
-            ident = write_apply_request(target, expected, self.current_user(),
-                                        extra={"kind": "preset", "name": name, "slug": slug, "artifactSha256": computed},
+            ident = write_apply_request(target, expected, self.current_user(), extra=extra,
                                         artifact=data, rate_artifacts=rate_artifacts)
         except OSError as error:
             self.send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, f"Could not queue the request: {error}")
@@ -4970,6 +5097,31 @@ class Handler(BaseHTTPRequestHandler):
         self.queue_action("monitor-limits", "Queued. The applier writes the monitor's limits; no restart. "
                                             "The endpoint follows them within a moment.", extra)
 
+    def api_apply_usb_return(self) -> None:
+        """The host's return selector (Milestone D2): {"map": [16 x null or 0..danteRx-1]}.
+        Operator only (not on the open-monitor allowlist). No restart: the
+        applier writes root's file and the owner follows it."""
+        body = self.small_body()
+        if body is None:
+            return
+        if stack() != "dante":
+            self.send_error_json(HTTPStatus.CONFLICT, "This stack has no Dante receive side")
+            return
+        unknown = sorted(str(key)[:24] for key in body if key != "map")
+        if unknown:
+            self.send_error_json(HTTPStatus.BAD_REQUEST, f"unknown key {unknown[0]!r}")
+            return
+        control = (self.collector.snapshot().get("control") or {}).get("usbReturn") or {}
+        if not control.get("available"):
+            self.send_error_json(HTTPStatus.CONFLICT, control.get("reason") or "The USB return cannot be changed on this Pi")
+            return
+        mapping = usb_return_from_body(body.get("map"), int(control.get("danteRx") or 16))
+        if isinstance(mapping, str):
+            self.send_error_json(HTTPStatus.BAD_REQUEST, mapping)
+            return
+        self.queue_action("usb-return", "Queued. The applier writes the USB return; no restart. "
+                                        "The endpoint follows it within a moment.", {"map": mapping})
+
     def api_apply_monitor_reference(self) -> None:
         """One set's reference level and note. Refused here when the limits
         say lock=1 (the applier refuses it too) and, while the owner shows its
@@ -5031,7 +5183,7 @@ class Handler(BaseHTTPRequestHandler):
                 HTTPStatus.NOT_IMPLEMENTED,
                 "This service is read-only apart from the POST /api/apply/* requests "
                 "(profile, preset, live, commit, shutdown, reboot, restart-audio, restart-clock, "
-                "bundle, password, monitor-limits, monitor-reference) and POST /api/monitor. "
+                "bundle, password, monitor-limits, monitor-reference, usb-return) and POST /api/monitor. "
                 "Nothing else is implemented; run other commands on the Pi instead.",
             )
         else:

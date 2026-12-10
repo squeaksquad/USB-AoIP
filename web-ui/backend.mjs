@@ -16,7 +16,7 @@ export const METERS_PATH = '/api/meters';
 export const METER_POLL_MS = 100;
 
 import { actionNote, isActionReceipt } from './actions.mjs';
-import { isDefaultUsbOnlySources } from './sources.mjs';
+import { isDefaultUsbOnlySources, USB_RETURN_CHANNELS } from './sources.mjs';
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -865,6 +865,49 @@ export function stripsProblem(config, health) {
   return `${config.name || 'This preset'} uses input DSP strips, and this device's audio engine does not support them yet. Update the audio engine, or remove the input strips from the preset.`;
 }
 
+// ------------------------------------------------- the USB return (Milestone D2)
+
+/** The device's io widths from health (device.danteRx / danteTx), or null
+ *  when not connected or an older service does not say. */
+export function deviceIo(health) {
+  const device = health?.device;
+  if (!isObject(device) || !Number.isInteger(device.danteRx)) return null;
+  return {usb: 16, danteRx: device.danteRx, danteTx: Number.isInteger(device.danteTx) ? device.danteTx : 16};
+}
+
+/** Whether the device takes USB return maps now (control.usbReturn.available):
+ *  the Dante stack, Apply available, an owner with the selector. */
+export const usbReturnEngine = health => health?.control?.usbReturn?.available === true;
+
+/** The map the device holds (control.usbReturn.map), or null. */
+export function deviceUsbReturn(health) {
+  const map = health?.control?.usbReturn?.map;
+  return Array.isArray(map) && map.length === USB_RETURN_CHANNELS ? map : null;
+}
+
+/** Send one USB return map: POST /api/apply/usb-return {map}. No restart. */
+export async function requestUsbReturn(map, fetchImpl = globalThis.fetch) {
+  if (!Array.isArray(map) || map.length !== USB_RETURN_CHANNELS) throw new Error(`The USB return needs ${USB_RETURN_CHANNELS} entries`);
+  const response = await sendRequest('/api/apply/usb-return', {body: {map}}, fetchImpl);
+  const result = await response.json().catch(() => null);
+  if (!response.ok || !isObject(result) || result.ok !== true) {
+    throw new Error(isObject(result) && result.error ? result.error : `USB return request failed (${response.status})`);
+  }
+  return result;
+}
+
+/**
+ * Why this preset cannot go to this device, or '' when it can: it is made
+ * for more Dante receive channels than the device has (io.danteRx against
+ * device.danteRx). Not connected, or a service that does not say, is no
+ * problem: nothing is known to refuse.
+ */
+export function danteRxProblem(config, health) {
+  const device = deviceIo(health), want = config?.io?.danteRx;
+  if (!device || !Number.isInteger(want) || want <= device.danteRx) return '';
+  return `${config.name || 'This preset'} is made for ${want} Dante receive channels and this device receives ${device.danteRx}. Set the preset's Dante receive channels to ${device.danteRx}, or open the device's receive side to ${want} first.`;
+}
+
 /** Whether a preset needs an engine that takes sources: anything but the
  *  computer's sixteen channels as its one source, or 32 Dante channels. */
 export function presetNeedsSources(config) {
@@ -937,9 +980,11 @@ export function presetSummary(compiled, name, health = null) {
   return lines.join('\n');
 }
 
-export async function requestPreset(name, artifact, expectedProfile, fetchImpl = globalThis.fetch, rateArtifacts = null) {
+export async function requestPreset(name, artifact, expectedProfile, fetchImpl = globalThis.fetch, rateArtifacts = null, usbReturn = null) {
   const payload = {name, artifact, expectedProfile};
   if (rateArtifacts && Object.keys(rateArtifacts).length) payload.rateArtifacts = rateArtifacts;
+  // The preset's USB return goes with it (D2): the applier writes it before the restart.
+  if (Array.isArray(usbReturn)) payload.usbReturn = usbReturn;
   const response = await sendRequest('/api/apply/preset', {body: payload}, fetchImpl);
   const body = await response.json().catch(() => null);
   if (!response.ok || !isObject(body) || body.ok !== true) {

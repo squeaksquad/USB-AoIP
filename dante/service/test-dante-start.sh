@@ -8,6 +8,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 wrapper=$here/usb16x16-dante-start
 [ "${1:-}" = transport ] && wrapper=$here/usb16x16-dante-start-transport
 export USB16X16_DANTE_TRANSPORT=/nonexistent/transport.conf
+export USB16X16_DANTE_INFERNO_CONF=/nonexistent/asound-inferno-owner.conf
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/dsp" "$work/elsewhere"
@@ -170,5 +171,26 @@ if [ "${1:-}" = transport ]; then
   [ "$out" = "${at882_rate882/--capture-drain /--capture-drain --idle-phase 60 }" ] || { echo "FAIL: transport-idlephase.conf at 88.2: $out"; failures=$((failures + 1)); }
   [ "$(grep -v '^#' "$here/transport-idlephase.conf" | grep -v '^IDLE_PHASE=60$')" = "$(grep -v '^#' "$here/transport-rate882.conf")" ] ||
     { echo "FAIL: transport-idlephase.conf is not transport-rate882.conf plus IDLE_PHASE=60"; failures=$((failures + 1)); }
+  # The Inferno widths (Milestone D2): read from the Inferno config; nothing added at 16.
+  rm -f "$work/transport.conf"
+  export USB16X16_DANTE_INFERNO_CONF=$work/inferno.conf
+  cp "$here/../config/asound-inferno-owner-usb-aoip-rate882.conf" "$work/inferno.conf"
+  run $'METERS=1\n'; expect "the installed Inferno config at 16 adds nothing" 0 "--log-every 60 --meter-file /run/x/meters.txt "
+  [[ $out != *dante-rx-channels* && $out != *dante-tx-channels* ]] || { echo "FAIL: widths at 16: $out"; failures=$((failures + 1)); }
+  sed 's/^\(\s*RX_CHANNELS\) "16"$/\1 "32"/' "$here/../config/asound-inferno-owner-usb-aoip-rate882.conf" > "$work/inferno.conf"
+  grep -q 'RX_CHANNELS "32"' "$work/inferno.conf" || printf '\tRX_CHANNELS "32"\n' >> "$work/inferno.conf"
+  run $'METERS=1\n'; expect "RX_CHANNELS 32" 0 "--meter-file /run/x/meters.txt --dante-rx-channels 32 "
+  [[ $out != *dante-tx-channels* ]] || { echo "FAIL: TX at 16 added: $out"; failures=$((failures + 1)); }
+  printf '\tRX_CHANNELS 32\n\tTX_CHANNELS "8"\n' > "$work/inferno.conf"
+  run ""; expect "unquoted RX, TX 8" 0 "--log-every 60 --dante-rx-channels 32 --dante-tx-channels 8 "
+  printf '\tRX_CHANNELS "33"\n' > "$work/inferno.conf"
+  run ""; expect "RX 33 refused" 2 "RX_CHANNELS must be"
+  printf '\tTX_CHANNELS "0"\n' > "$work/inferno.conf"
+  run ""; expect "TX 0 refused" 2 "TX_CHANNELS must be"
+  printf '\tRX_CHANNELS "x"\n' > "$work/inferno.conf"
+  run ""; expect "RX not a number refused" 2 "RX_CHANNELS must be"
+  printf '# no widths\n' > "$work/inferno.conf"
+  run ""; [ "$out" = "$base" ] || { echo "FAIL: a config without widths: $out"; failures=$((failures + 1)); }
+  export USB16X16_DANTE_INFERNO_CONF=/nonexistent/asound-inferno-owner.conf
 fi
 if [ "$failures" -eq 0 ]; then echo "test-dante-start: all passed"; else echo "test-dante-start: $failures FAILED"; exit 1; fi

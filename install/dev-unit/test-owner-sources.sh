@@ -29,7 +29,7 @@ sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -c1-6
 pin() { sed -n "s/^$1=\([0-9a-f]*\)\$/\1/p" "$2"; }
 
 installer=$repo/install/dev-unit/install-owner-sources.sh
-start_wrapper=$repo/dante/service/usb16x16-dante-start-transport
+start_wrapper=$repo/install/dev-unit/wrapper-203c6fa5/usb16x16-dante-start-transport
 
 # --- staging
 before=$fail

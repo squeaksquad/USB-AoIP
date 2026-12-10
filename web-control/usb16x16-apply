@@ -155,6 +155,18 @@ program: a knob must not cost a root process. Both stacks take the two
 kinds (the code is the base class's); the web service offers them on the
 Dante stack only, the one whose engine reads the file.
 
+One more (2026-12-10, Milestone D2, Dante stack only): "usb-return" writes
+the host's return selector, usb-return in the state directory, which the
+owner polls (dante/owner/usb_return.hpp): which Dante receive channel each
+of the 16 USB capture channels carries. The request's "map" is 16 entries,
+each null (silence) or a receive channel 0 .. RX_CHANNELS-1 of the installed
+Inferno config; duplicates are allowed. Refused unless the installed owner
+holds USB_RETURN_LOADER_MARK. Nothing is restarted. A "preset" or "profile"
+request may carry the same "usbReturn": checked before anything is touched
+and written just before the switch, except for the direct profile, which
+leaves the file alone. An artifact whose monitor section reads more Dante
+inputs than RX_CHANNELS is refused.
+
 Exit status is 0 when a receipt was written (even for a refused or failed
 request: the outcome is the receipt) or when nothing was pending, 2 for a
 broken environment (including a state directory that fails its checks, or the
@@ -241,8 +253,16 @@ MONITOR_KINDS = ("monitor-limits", "monitor-reference")
 # The page's System actions (1.10.0): envelope checks only, like "shutdown";
 # the monitor's two kinds (1.11.0); and PTP timestamp mode (1.12.0).
 SYSTEM_KINDS = ("reboot", "restart-audio", "restart-clock", "ptp-timestamps", "bundle", "password", *MONITOR_KINDS)
+# The host's return selector (Milestone D2): root's file the Dante owner polls.
+USB_RETURN_KINDS = ("usb-return",)
+SYSTEM_KINDS = (*SYSTEM_KINDS, *USB_RETURN_KINDS)
 # What a drain may take more of in the same run: nothing here restarts or stops audio.
-NO_RESTART_KINDS = ("live", "commit", "bundle", "password", *MONITOR_KINDS)
+NO_RESTART_KINDS = ("live", "commit", "bundle", "password", *MONITOR_KINDS, *USB_RETURN_KINDS)
+USB_RETURN_NAME = "usb-return"
+USB_RETURN_STATUS_NAME = "usb-return.status"   # the owner's, in the endpoint's run directory
+USB_RETURN_OUTPUTS = 16
+USB_RETURN_MAX_RX = 32
+USB_RETURN_STATUS_MAX = 4096
 MONITOR_LIMITS_NAME = "monitor-limits"
 MONITOR_LIMITS_MAX = 8192
 MONITOR_REFS_MAX = 16
@@ -1385,6 +1405,7 @@ def parse_artifact(text: str, rate: int = NOMINAL_RATE) -> dict:
     closing = reader.word("'end'")
     monitor_sets = 0
     monitor_version = 0
+    inputs_net = 0
     strips_parsed = None
     source_mix_rows = 0
     if closing == "strips":
@@ -1397,6 +1418,7 @@ def parse_artifact(text: str, rate: int = NOMINAL_RATE) -> dict:
             raise Refused("artifact: strips: strips section requires monitor 2")
         monitor_sets = section["sets"]
         monitor_version = section["version"]
+        inputs_net = (section.get("inputs") or {}).get("net", 0)
         # A fold gain is a mix gain at the stage's input: the same bound.
         max_gain = max(max_gain, section["maxGain"])
         if monitor_version == 2:
@@ -1419,7 +1441,7 @@ def parse_artifact(text: str, rate: int = NOMINAL_RATE) -> dict:
         )
     return {"preset": preset, "internal": internal, "biquads": sections, "maxDelay": max_delay, "rate": rate,
             "monitorSets": monitor_sets, "monitorVersion": monitor_version,
-            "stripsCount": len(strips_list), "cpuUs": round(cpu_us, 2)}
+            "stripsCount": len(strips_list), "cpuUs": round(cpu_us, 2), "inputsNet": inputs_net}
 
 
 def artifact_shape(text: str) -> str:
@@ -1647,6 +1669,69 @@ def binary_knows_strips(path: Path) -> bool:
     """True when `path` is a regular file holding STRIPS_LOADER_MARK (its
     loader reads `strips 1`); False otherwise, or when it cannot be read."""
     return binary_holds(path, STRIPS_LOADER_MARK)
+
+
+# The owner's capability marker for the host's return selector: the first line of
+# its usb-return.status, a literal in the binary (dante/owner/usb_return.hpp, kMark).
+USB_RETURN_LOADER_MARK = b"usb16x16 usb-return v1"
+
+
+def binary_knows_usb_return(path: Path) -> bool:
+    """True when `path` is a regular file holding USB_RETURN_LOADER_MARK (an
+    owner that polls the usb-return file); False otherwise or unreadable."""
+    return binary_holds(path, USB_RETURN_LOADER_MARK)
+
+
+def inferno_widths(text: str | None) -> tuple[int, int]:
+    """(RX_CHANNELS, TX_CHANNELS) of an Inferno config, as the start wrapper reads
+    them: the last line of each, quoted or not; 16 when absent or unreadable."""
+    rx, tx = 16, 16
+    for line in (text or "").splitlines():
+        match = re.match(r'^\s*(RX|TX)_CHANNELS\s+"?([0-9]{1,2})"?\s*$', line)
+        if match and 1 <= int(match.group(2)) <= USB_RETURN_MAX_RX:
+            if match.group(1) == "RX":
+                rx = int(match.group(2))
+            else:
+                tx = int(match.group(2))
+    return rx, tx
+
+
+def check_usb_return_map(value, rx_channels: int) -> list:
+    """The page's map: 16 entries, each None (silence) or a receive channel
+    0 .. rx_channels-1. Duplicates are allowed. Returns it as a new list."""
+    if not isinstance(value, list) or len(value) != USB_RETURN_OUTPUTS:
+        raise Refused(f"map must be a list of {USB_RETURN_OUTPUTS} entries")
+    out = []
+    for n, entry in enumerate(value):
+        if entry is None:
+            out.append(None)
+            continue
+        if isinstance(entry, bool) or not isinstance(entry, int) or entry < 0 or entry >= rx_channels:
+            raise Refused(f"map entry {n + 1} must be null or a Dante receive channel 0-{rx_channels - 1}")
+        out.append(entry)
+    return out
+
+
+def render_usb_return(mapping: list) -> str:
+    """The file the owner reads (dante/owner/usb_return.hpp)."""
+    return "USB_RETURN v=1\nmap " + " ".join("-" if entry is None else str(entry) for entry in mapping) + "\n"
+
+
+def parse_usb_return(text: str) -> list | None:
+    """The map in a usb-return file or status line `map ...`, or None."""
+    for line in text.splitlines():
+        words = line.split()
+        if words[:1] == ["map"] and len(words) == USB_RETURN_OUTPUTS + 1:
+            out = []
+            for word in words[1:]:
+                if word == "-":
+                    out.append(None)
+                elif re.fullmatch(r"[0-9]{1,2}", word) and int(word) < USB_RETURN_MAX_RX:
+                    out.append(int(word))
+                else:
+                    return None
+            return out
+    return None
 
 
 def binary_holds(path: Path, mark: bytes) -> bool:
@@ -2495,6 +2580,8 @@ class Applier:
             return self.bundle()
         if kind in MONITOR_KINDS:
             return self.monitor_limits(kind, request)
+        if kind in USB_RETURN_KINDS:
+            return self.usb_return(request)
         return self.password(request)
 
     def failed_at(self, name: str, reason: str) -> dict:
@@ -2843,6 +2930,13 @@ class Applier:
             self.state["srcMaxDbDropped"] = dropped
         return self.finish("done")
 
+    def usb_return(self, request: dict) -> dict:
+        """The host's return selector: the Dante stack's (DanteApplier)."""
+        raise Refused("this stack has no Dante receive side; the USB return is the Dante owner's")
+
+    def rx_channels(self) -> int:
+        return 16
+
     def monitor_status_version(self) -> int:
         """2 when the owner's monitor status (in this applier's run directory)
         reads as MONITOR v=2 whole: no link, a regular file within its cap,
@@ -2877,6 +2971,11 @@ class Applier:
             return f"would {kind} on {self.live_profile() or 'an unreadable configuration'}"
         if kind in MONITOR_KINDS:
             return f"would update {self.state_dir / MONITOR_LIMITS_NAME} ({kind})"
+        if kind in USB_RETURN_KINDS:
+            if self.STACK != "dante":
+                raise Refused("this stack has no Dante receive side; the USB return is the Dante owner's")
+            mapping = check_usb_return_map(request.get("map"), self.rx_channels())
+            return f"would write {self.state_dir / USB_RETURN_NAME}: map {render_usb_return(mapping).split(chr(10))[1][4:]}"
         return f"would {kind}"
 
     def consume(self) -> dict | None:
@@ -3118,6 +3217,42 @@ class DanteApplier(Applier):
 
     def engine_binary(self) -> Path:
         return DANTE_OWNER
+
+    # ---- the host's return selector (Milestone D2)
+
+    def rx_channels(self) -> int:
+        """The Dante receive width of the installed Inferno config (16 when unreadable)."""
+        return inferno_widths(read_text(DANTE_INFERNO_CONF, 1 << 16))[0]
+
+    def check_monitor_engine(self, stats: dict, what: str = "the artifact") -> None:
+        super().check_monitor_engine(stats, what)
+        rx = self.rx_channels()
+        if stats.get("inputsNet", 0) > rx:
+            raise Refused(f"{what} reads {stats['inputsNet']} Dante inputs and this device receives {rx}; "
+                          f"compile it for {rx} Dante receive channels (the preset's io.danteRx)")
+
+    def checked_usb_return(self, value) -> list:
+        if not binary_knows_usb_return(DANTE_OWNER):
+            raise Refused(f"the installed owner ({DANTE_OWNER}) has no USB return selector; update the owner")
+        return check_usb_return_map(value, self.rx_channels())
+
+    def write_usb_return(self, mapping: list) -> None:
+        path = self.state_dir / USB_RETURN_NAME
+        self.step("writing", f"{path}, 0644; no restart: the owner polls it")
+        write_bytes_atomic(path, render_usb_return(mapping).encode("ascii"), mode=0o644)
+        self.state["usbReturn"] = mapping
+
+    def usb_return(self, request: dict) -> dict:
+        """usb-return: the 16-entry map written whole; nothing restarted."""
+        mapping = self.checked_usb_return(request.get("map"))
+        self.state["profile"] = self.live_profile()
+        self.step("validating", "usb-return: " + " ".join("-" if e is None else str(e + 1) for e in mapping)
+                  + f" (Dante receive channels, 1-based; {self.rx_channels()} received)")
+        try:
+            self.write_usb_return(mapping)
+        except OSError as error:
+            return self.failed_at("writing", f"{self.state_dir / USB_RETURN_NAME} could not be written ({error.strerror or error})")
+        return self.finish("done")
 
     def __init__(self, inbox: Path = INBOX_DIR, state_dir: Path = STATE_DIR, conf_path: Path = DANTE_CONF_PATH,
                  run_dir: Path = DANTE_RUN_DIR, runner: Runner | None = None, start_timeout: float = DANTE_START_TIMEOUT_S,
@@ -3841,6 +3976,10 @@ class DanteApplier(Applier):
                 return self.system(kind, request)
             conf = self.conf()
             previous_text = read_text(self.conf_path) or ""
+            # A preset's USB return goes with it: checked before anything is touched.
+            usb_return_map = None
+            if kind in ("preset", "profile") and request.get("usbReturn") is not None:
+                usb_return_map = self.checked_usb_return(request["usbReturn"])
             if kind == "preset":
                 spec = self.validate_preset(request, conf)
                 self.step("validating", f"{spec['stats']['biquads']} biquads, internal {spec['stats']['internal']}, "
@@ -3894,6 +4033,14 @@ class DanteApplier(Applier):
         new_text = render_owner_conf(conf.get("METERS", "0"),
                                      Path(target["dspPreset"]) if target["dspPreset"] else None, target["dspSha256"],
                                      conf.get("RATE"))
+        if usb_return_map is not None:
+            if target["name"] == DANTE_DIRECT:
+                self.step("validating", f"{DANTE_DIRECT}: the USB return is left as it is")
+            else:
+                try:
+                    self.write_usb_return(usb_return_map)
+                except OSError as error:
+                    return self.failed_at("writing", f"{self.state_dir / USB_RETURN_NAME} could not be written ({error.strerror or error})")
         reason = self.switch_to(new_text, target)
         if reason is None:
             return self.finish("done")

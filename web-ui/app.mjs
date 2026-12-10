@@ -10,7 +10,7 @@ import { resetBand } from './reset-band.mjs';
 import { getBus, applyBusLayout, setHeadphoneMode, setHeadphonePair, setHeadphoneMatrix, createHeadphoneBus, removeBus, setBusEqLink, setBusOutputs, speakerGroupSourceIds, addSpeakerSet, speakerSetSize, subShareChoices } from './buses.mjs';
 import { resetEq, setEqBypass, mirrorLinkedEq, exportEq, importEq } from './eq-tools.mjs';
 import { polarityNote } from './crossover-notes.mjs';
-import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, deviceModeLabel, formatRate, deviceName, fetchLogs, systemFacts, browserStore, piStore, POLL_MS, requestProfile, fetchApplyStatus, applyFinished, applyLine, applyStepLabel, profileChoices, APPLY_POLL_MS, compileDraft, compileOtherRates, runningRate, monitorEngine, presetSummary, requestPreset, removePreset, userPresets, fetchMeters, METER_POLL_MS, liveState, requestLive, requestCommit, awaitReceipt, requestShutdown, requestReboot, requestRestartAudio, requestRestartClock, requestPtpTimestamps, requestBundle, requestPassword, fetchSupportBundle, stackTerms, statusCards, meterRows, preFaderBank, fetchMonitor, postMonitor, requestMonitorLimits, requestMonitorReference, sourcesEngine, sourcesProblem, stripsEngine, stripsProblem, sourceBanks, sourceGrMap } from './backend.mjs';
+import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, deviceModeLabel, formatRate, deviceName, fetchLogs, systemFacts, browserStore, piStore, POLL_MS, requestProfile, fetchApplyStatus, applyFinished, applyLine, applyStepLabel, profileChoices, APPLY_POLL_MS, compileDraft, compileOtherRates, runningRate, monitorEngine, presetSummary, requestPreset, removePreset, userPresets, fetchMeters, METER_POLL_MS, liveState, requestLive, requestCommit, awaitReceipt, requestShutdown, requestReboot, requestRestartAudio, requestRestartClock, requestPtpTimestamps, requestBundle, requestPassword, fetchSupportBundle, stackTerms, statusCards, meterRows, preFaderBank, fetchMonitor, postMonitor, requestMonitorLimits, requestMonitorReference, sourcesEngine, sourcesProblem, stripsEngine, stripsProblem, sourceBanks, sourceGrMap, usbReturnEngine, deviceIo, deviceUsbReturn, requestUsbReturn, danteRxProblem } from './backend.mjs';
 import { confirmDialog, passwordProblem, actionNote, bundlePath, BUNDLE_FILE } from './actions.mjs';
 import { reduceMonitor, Overlay, patchKeys, monitorValues, MonitorSender, setPatch, patchKey, soloPress, mutePress, setLabels, controlRoom, safetyNotes, clampLevel, clampTrim, clampMax,
   monitorOffered, monitorKind, readGroups, saveGroups, addGroup, removeGroup, peakText, dbWords, ledRing, knobAngle, stateLine,
@@ -23,7 +23,7 @@ import { History } from './history.mjs';
 import { delaysFromDistances, parseDistance } from './align.mjs';
 import { MeterHold, levelPercent, FLOOR_DB } from './meter-hold.mjs';
 import { countChanges, changeBar, sourceChanges } from './changes.mjs';
-import { addSource, removeSource, setSourceLayout, setSourceFrom, setSourceOffered, sourcePeakDb, sourceReadout, SOURCE_LIMITS } from './sources.mjs';
+import { addSource, removeSource, setSourceLayout, setSourceFrom, setSourceOffered, sourcePeakDb, sourceReadout, SOURCE_LIMITS, setUsbReturn, resetUsbReturn, setDanteRx, usbReturnOf } from './sources.mjs';
 import { defaultStrip, addStripToSource, removeStripFromSource, setStripTap, grFraction } from './strip.mjs';
 import { sourcesView } from './view-sources.mjs';
 import { readPrefs, savePrefs } from './prefs.mjs';
@@ -217,7 +217,7 @@ function scheduleLive() {
     if (!health || !operatorRole(role) || seq !== liveCompileSeq) return;
     if (gate(liveState(health, null)).state !== 'live') { liveQueue.cancel(); return; }
     let compiled;
-    const problem = sourcesProblem(config, health) || stripsProblem(config, health);
+    const problem = sourcesProblem(config, health) || stripsProblem(config, health) || danteRxProblem(config, health);
     if (problem) { liveQueue.cancel(); liveLine = `Not sent to the device: ${problem}`; renderBar(); return; }
     // At the rate the engine runs: an artifact for another rate is refused by it.
     // A preset installed before sources keeps its shape, so its edits stay live (preferShape).
@@ -234,7 +234,28 @@ function scheduleLive() {
   }, LIVE_DEBOUNCE_MS);
 }
 
-function markDraft() { editedSinceLoad = true; liveAnsweredForeign = null; scheduleLive(); }
+function markDraft() { editedSinceLoad = true; liveAnsweredForeign = null; scheduleLive(); scheduleUsbReturn(); }
+
+// The USB return (Milestone D2) is not in the artifact: the map goes to the
+// device by its own request, no restart, while the editor holds the preset the
+// device runs (the same gate as a live edit). Health's map is the device's
+// word: a draft map equal to it is not sent.
+let usbReturnTimer = null;
+function scheduleUsbReturn() {
+  if (usbReturnTimer !== null) { clearTimeout(usbReturnTimer); usbReturnTimer = null; }
+  if (!health || !operatorRole(role) || !usbReturnEngine(health)) return;
+  usbReturnTimer = setTimeout(async () => {
+    usbReturnTimer = null;
+    if (!health || !operatorRole(role) || !usbReturnEngine(health)) return;
+    if (gate(liveState(health, null)).state !== 'live' || danteRxProblem(config, health)) return;
+    // Entries beyond what the device receives are silent there; send them as off.
+    const rx = deviceIo(health)?.danteRx ?? 16;
+    const map = usbReturnOf(config.io).map(v => v === null || v >= rx ? null : v);
+    if (JSON.stringify(map) === JSON.stringify(deviceUsbReturn(health))) return;
+    try { await requestUsbReturn(map); }
+    catch (e) { toast(`The USB return was not changed: ${e.message}`); }
+  }, LIVE_DEBOUNCE_MS);
+}
 
 /**
  * One change to the draft. `change` edits the draft in place or returns a new
@@ -380,7 +401,7 @@ function began() { applyStatus = {current: null, pending: true, inFlight: false}
 
 /** Install the draft on the device under a name and restart audio on it. */
 async function applyDraft({saveAs = false} = {}) {
-  const problem = sourcesProblem(config, health) || stripsProblem(config, health);
+  const problem = sourcesProblem(config, health) || stripsProblem(config, health) || danteRxProblem(config, health);
   if (problem) { toast(problem); return; }
   const taken = Object.keys(presetStore.cache || {});
   const own = !saveAs && !fresh ? storeName(config.name) : null;
@@ -399,7 +420,7 @@ async function applyDraft({saveAs = false} = {}) {
   try {
     // The Dante engine keeps one file per sample rate; the AES67 bridge runs 48 kHz only.
     const others = health?.stack === 'dante' ? await compileOtherRates(config, undefined, {monitor: monitorFlag(), sources: compiled.sourcesSection}) : null;
-    const result = await requestPreset(config.name, compiled.artifact, liveProfile(), undefined, others);
+    const result = await requestPreset(config.name, compiled.artifact, liveProfile(), undefined, others, usbReturnEngine(health) ? usbReturnOf(config.io) : null);
     toast(`${result.replacing ? 'Replacing' : 'Installing'} ${name}. ${result.note || ''}`);
     await saveDraft();
     began();
@@ -449,6 +470,7 @@ async function discardChanges() {
   config = clone(baseline);
   if (JSON.stringify(before) !== JSON.stringify(config)) history.record(before);
   draftShapeKey = null; draftPlainShapeKey = null; cancelLiveCompile(); liveQueue.cancel();
+  scheduleUsbReturn();
   if (state?.previewing) {
     applyBusy = true; render();
     try { await requestLive(null, state.profile, state.liveSha256); liveLastSent = state.installedSha256; began(); }
@@ -479,7 +501,7 @@ async function runPreset(kind, name) {
   if (row && !row.installed) {
     try { document = normalise(parsePreset(JSON.stringify(presetStore.cache[name]))); compiled = await compileDraft(document, undefined, {monitor: monitorFlag(), sources: sourcesFlag()}); }
     catch (e) { toast(`${name} cannot be built: ${e.message}`); return; }
-    const problem = sourcesProblem(document, health) || stripsProblem(document, health);
+    const problem = sourcesProblem(document, health) || stripsProblem(document, health) || danteRxProblem(document, health);
     if (problem) { toast(problem); return; }
   }
   const text = compiled ? presetSummary(compiled, name, health)
@@ -489,7 +511,7 @@ async function runPreset(kind, name) {
   try {
     if (compiled) {
       const others = health?.stack === 'dante' ? await compileOtherRates(document, undefined, {monitor: monitorFlag(), sources: compiled.sourcesSection}) : null;
-      await requestPreset(name, compiled.artifact, liveProfile(), undefined, others);
+      await requestPreset(name, compiled.artifact, liveProfile(), undefined, others, usbReturnEngine(health) ? usbReturnOf(document.io) : null);
     } else await requestProfile(target, liveProfile());
     // With nothing unsaved in the editor, show what is about to run.
     if (row?.stored && !changes() && !fresh) { try { adopt(validateConfig(parsePreset(JSON.stringify(presetStore.cache[name]))), {from: name}); } catch { /* the list still runs it */ } }
@@ -764,6 +786,7 @@ function viewState() {
     addSet, addSetLayouts: addSet ? addSetLayouts() : [], mainSubs, setsSwitchable: !health || monitorFlag(),
     sourcesEngine: health ? sourcesFlag() : null,
     stripsEngine: health ? stripsFlag() : null,
+    usbReturnEngine: health ? usbReturnEngine(health) : null, deviceIo: deviceIo(health), danteRxProblem: danteRxProblem(config, health),
     openStrip,
     sourceChanges: sourceChanges(baseline, config, {engine: (!health || sourcesFlag()) && effectiveLive()?.state !== 'needs-apply', stripsEngine: !health || stripsFlag()}),
     chooserNotes: chooser?.mode === 'layout' ? chooserNotes(chooser.layoutId) : [],
@@ -1769,6 +1792,8 @@ function setField(f, i, text) {
       case 'set.subShare': getBus(c, i).subShare = text; return null;
       case 'set.out': { const [id, ear] = i.split(','); const ids = [...getBus(c, id).outputIds]; ids[Number(ear)] = Number(text); return setBusOutputs(c, id, ids); }
       case 'set.pair': { const [id, ear] = i.split(','); const pair = [...getBus(c, id).inputPair]; pair[Number(ear)] = Number(text); return setHeadphonePair(c, id, pair); }
+      case 'usb.return': return setUsbReturn(c, Number(i), text === '' ? null : Number(text));
+      case 'io.danteRx': return setDanteRx(c, Number(text));
       case 'src.label': c.sources.find(s => s.id === i).label = text.trim(); return null;
       case 'src.levelDb': c.sources.find(s => s.id === i).levelDb = number(text, 'Level'); return null;
       case 'src.first': c.sources.find(s => s.id === i).first = Number(text); return null;
@@ -1911,6 +1936,7 @@ function act(name, v, i) {
     // Sources
     case 'src-add': edit(d => { addSource(d, {from: v === 'dante' ? 'dante' : 'usb', layout: '2.0'}); }); return;
     case 'src-remove': if (openStrip === v) openStrip = null; edit(d => removeSource(d, v)); return;
+    case 'usb-return-reset': edit(d => resetUsbReturn(d)); return;
     case 'src-offer': { const [id, busId] = v.split(','); edit(d => { const s = d.sources.find(x => x.id === id); return setSourceOffered(d, id, busId, !(s.offered === null || s.offered.includes(busId))); }); return; }
     case 'src-offer-all': edit(d => { d.sources.find(s => s.id === v).offered = null; }); return;
     case 'src-level-step': { const [id, direction] = v.split(','); const s = c.sources.find(x => x.id === id); if (s) setField('src.levelDb', id, String(Math.max(SOURCE_LIMITS.levelDb[0], Math.min(SOURCE_LIMITS.levelDb[1], Math.round((s.levelDb + Number(direction) * 0.5) * 10) / 10)))); return; }

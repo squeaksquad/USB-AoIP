@@ -442,6 +442,13 @@ dialog::backdrop { background: rgba(5, 8, 9, .7); }
 
 /* Processor > Sources: a row per source of the preset. */
 .src-rows { display: flex; flex-direction: column; }
+/* To the computer (USB return): sixteen rows, as many columns as fit. */
+.usb-ret-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr)); gap: 6px 14px; }
+.usb-ret-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.usb-ret-usb { min-width: 3.6em; font-variant-numeric: tabular-nums; }
+.usb-ret-arrow { color: var(--muted, inherit); }
+.usb-ret-row select { flex: 1; min-width: 0; }
+.usb-ret-note { margin: 4px 0 8px; }
 .src-row { display: flex; flex-direction: column; gap: 6px; padding: 10px 4px; border-top: 1px solid var(--line); }
 .src-main { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
 .src-main .num { color: var(--muted); font-variant-numeric: tabular-nums; }

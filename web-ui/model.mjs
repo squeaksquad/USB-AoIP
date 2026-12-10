@@ -1,5 +1,5 @@
 // Browser-only design model. No hardware commands or CamillaDSP configuration output.
-import { defaultIo, defaultSources, validateIo, validateSources } from './sources.mjs';
+import { defaultIo, defaultSources, normalizeIo, validateIo, validateSources } from './sources.mjs';
 import { normalizeStrip } from './strip.mjs';
 
 export const CHANNELS = 16;
@@ -182,6 +182,11 @@ export function readPreset(text) {
     parsed = migrated.config; notes.push(...migrated.notes);
   }
   if (parsed?.version === 3) parsed = migrateV3Preset(parsed);
+  // The USB return (D2) is part of io. A preset without one returns Dante 1–16, as
+  // before, and is left without one (usbReturnOf reads it as the identity), so an
+  // older preset reads and saves as it was; one with a map is normalised (-1 is off,
+  // an entry beyond io.danteRx is off).
+  if (parsed?.io && typeof parsed.io === 'object' && parsed.io.usbReturn !== undefined) normalizeIo(parsed.io);
   if (Array.isArray(parsed?.sources)) {
     for (const s of parsed.sources) {
       if (s && typeof s === 'object' && s.strip !== null && s.strip !== undefined) {

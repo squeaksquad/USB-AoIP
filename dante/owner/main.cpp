@@ -80,7 +80,7 @@
 // the owner a slip the Mac sees was made.
 //
 // With --chan-holes N (diagnostic, off by default) the loop watches channels
-// 1..N of what Inferno delivers for runs of 16 to 4800 zero frames that end in
+// 1..N of the host's return (the 16 channels the selector picked, as Inferno delivered them) for runs of 16 to 4800 zero frames that end in
 // signal, on any subset of channels (back_holes counts only all-sixteen runs),
 // and the telemetry thread prints a CHANHOLE line, with the wall clock, for each
 // (chan_holes.hpp). It is the trigger for the 96 kHz catch (RATE96_PLAN.md):
@@ -148,15 +148,28 @@
 // starts. With no Dante source active every path is exactly what it was. The
 // return to the host never passes through any of this. --dante-rx-channels and
 // --dante-tx-channels (default 16, up to 32) are the Inferno PCMs' widths: the
-// host's return is the first 16 receive channels, and a transmit side wider
+// host's return is 16 of the receive channels, and a transmit side wider
 // than 16 carries the stage's 16 and silence above them.
+//
+// The host's return selector (Milestone D2, usb_return.hpp): which receive
+// channel each of the 16 USB capture channels carries. A thread made before
+// the device is opened (rule 3), never real-time, polls --usb-return-file
+// (default /var/lib/usb16x16-apply/usb-return, written by root's applier)
+// every 50 ms and writes what is in force to --usb-return-status (default
+// /run/usb16x16-dante/usb-return.status). A missing file is receive channels
+// 1-16, as before; with that map and a 16-wide capture the return is passed in
+// place, exactly the path it always was. Otherwise the loop gathers the 16
+// channels after the print strips and the dante-capture tap, so a printed
+// channel reaches the computer printed. --no-usb-return: no thread, no status,
+// receive channels 1-16.
 //
 // Build on the Pi (the bridge core is the one source file DspStage lives in):
 //   g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -I ../../phase4-bridge/include
 //       -o usb16x16-dante-owner main.cpp ../../phase4-bridge/src/bridge_core.cpp -lasound -lpthread
 // (one line)
 // (the headers beside it; servo_test.cpp, dsp_path_test.cpp, dsp_live_test.cpp,
-// meter_tap_test.cpp, monitor_ctl_test.cpp, net_mix_test.cpp, rate_check_test.cpp and chan_holes_test.cpp are their
+// meter_tap_test.cpp, monitor_ctl_test.cpp, net_mix_test.cpp, rate_check_test.cpp, chan_holes_test.cpp and
+// usb_return_test.cpp are their
 // tests and build anywhere; monitor_sim.cpp runs the monitor control and the stage without ALSA)
 
 #include <alsa/asoundlib.h>
@@ -168,6 +181,7 @@
 #include "monitor_ctl.hpp"
 #include "net_mix.hpp"
 #include "chan_holes.hpp"
+#include "usb_return.hpp"
 #include "rate_check.hpp"
 #include "seq_check.hpp"
 #include "servo.hpp"
@@ -284,6 +298,10 @@ struct Options {
     std::string monitor_limits{"/var/lib/usb16x16-apply/monitor-limits"};
     std::string monitor_status{"/run/usb16x16-dante/monitor.status"};
     bool no_monitor{false};
+    // The host's return selector (usb_return.hpp). Compiled-in defaults, as the monitor's.
+    std::string usb_return_file{"/var/lib/usb16x16-apply/usb-return"};
+    std::string usb_return_status{"/run/usb16x16-dante/usb-return.status"};
+    bool no_usb_return{false};
     // The Inferno PCMs' widths (1..32; 16 is every installed config).
     unsigned dante_rx_channels{16};
     unsigned dante_tx_channels{16};
@@ -333,6 +351,7 @@ struct Options {
                "                     [--meter-file PATH] [--rate-request-file PATH] [--stall-at SECONDS --stall-ms MS]\n"
                "                     [--monitor-state PATH] [--monitor-saved PATH] [--monitor-limits PATH]\n"
                "                     [--monitor-status PATH] [--no-monitor]\n"
+               "                     [--usb-return-file PATH] [--usb-return-status PATH] [--no-usb-return]\n"
                "                     [--dante-rx-channels 16] [--dante-tx-channels 16]\n"
                "                     [--gap-trace MICROSECONDS] [--event-trace] [--seq-check N] [--chan-holes N] [--open-phase] [--impulse-trace] [--prime-drop D]\n"
                "                     [--capture-drain]\n"
@@ -363,9 +382,14 @@ struct Options {
                "  --monitor-status   where what the monitor has in force is written\n"
                "                     (default /run/usb16x16-dante/monitor.status)\n"
                "  --no-monitor       no monitor thread, no status file, monitor gains never published\n"
+               "  --usb-return-file  which receive channel each USB capture channel carries\n"
+               "                     (default /var/lib/usb16x16-apply/usb-return; missing: channels 1-16)\n"
+               "  --usb-return-status  where the selector in force is written\n"
+               "                     (default /run/usb16x16-dante/usb-return.status)\n"
+               "  --no-usb-return    no selector thread or status: the return is receive channels 1-16\n"
                "  --dante-rx-channels, --dante-tx-channels   the Inferno capture and playback widths (1 to 32,\n"
-               "                     default 16, as the Inferno config has them); the host's return is receive\n"
-               "                     channels 1-16, and transmit channels past 16 carry silence\n"
+               "                     default 16, as the Inferno config has them); the host's return is the 16\n"
+               "                     receive channels the selector names, and transmit channels past 16 carry silence\n"
                "  --guard     frames behind the clock that are not cleared yet\n"
                "  --seconds   stop after this long; 0 runs until a signal\n"
                "  --stall-at, --stall-ms   test only: stall the loop once, MS long, SECONDS after it starts\n"
@@ -408,6 +432,7 @@ Options parse_options(int argc, char** argv) {
         if (a == "--impulse-trace") { o.impulse_trace = true; continue; }
         if (a == "--capture-drain") { o.capture_drain = true; continue; }
         if (a == "--no-monitor") { o.no_monitor = true; continue; }
+        if (a == "--no-usb-return") { o.no_usb_return = true; continue; }
         if (a == "--help" || i + 1 >= argc) { usage(); }
         const char* v = argv[++i];
         if (a == "--pcm") o.pcm = v;
@@ -429,6 +454,8 @@ Options parse_options(int argc, char** argv) {
         else if (a == "--monitor-saved") o.monitor_saved = v;
         else if (a == "--monitor-limits") o.monitor_limits = v;
         else if (a == "--monitor-status") o.monitor_status = v;
+        else if (a == "--usb-return-file") o.usb_return_file = v;
+        else if (a == "--usb-return-status") o.usb_return_status = v;
         else if (a == "--rate-request-file") o.rate_request_file = v;
         else if (a == "--dante-rx-channels") o.dante_rx_channels = static_cast<unsigned>(parse_number(v, "--dante-rx-channels"));
         else if (a == "--dante-tx-channels") o.dante_tx_channels = static_cast<unsigned>(parse_number(v, "--dante-tx-channels"));
@@ -1101,6 +1128,34 @@ void* monitor_entry(void* argument) {
         }
     }
     print_monitor("stopped", control);
+    return nullptr;
+}
+
+struct UsbReturnContext {
+    usb16x16::owner::usb_return::UsbReturnControl* control;
+};
+
+void print_usb_return(const char* why, const usb16x16::owner::usb_return::UsbReturnControl& control) {
+    std::printf("USBRETURN %s state=%s map=%s clamped=%zu reason=%s\n", why,
+                usb16x16::owner::usb_return::state_name(control.state()),
+                usb16x16::owner::usb_return::map_text(control.current().source).c_str(), control.clamped(),
+                control.reason().empty() ? "-" : control.reason().c_str());
+}
+
+// Never real-time: polls the selector's file every 50 ms (usb_return.hpp).
+void* usb_return_entry(void* argument) {
+    const UsbReturnContext context = *static_cast<UsbReturnContext*>(argument);
+    usb16x16::owner::usb_return::UsbReturnControl& control = *context.control;
+    std::uint64_t writes = control.status_writes();
+    while (!stop_requested.load(std::memory_order_relaxed)) {
+        timespec nap{0, 50000000};
+        nanosleep(&nap, nullptr);
+        control.poll();
+        if (control.status_writes() != writes) {
+            writes = control.status_writes();
+            print_usb_return("changed", control);
+        }
+    }
     return nullptr;
 }
 
@@ -1777,6 +1832,9 @@ struct UsbHalf {
     std::uint32_t monitor_prime_frames{480};
     // The monitor control, for net_sources_active(); null with --no-monitor.
     const usb16x16::owner::monitor::MonitorControl* monitor_ctl{nullptr};
+    // The host's return selector: the map in force (the loop's copy) and where new ones come from.
+    usb16x16::owner::usb_return::ReturnMap* return_ring{nullptr};
+    usb16x16::owner::usb_return::Map return_map{usb16x16::owner::usb_return::identity_map()};
     // The last block committed to Dante was the stage's output with the Dante
     // side mixed in (an idle render or a mixed host block): the stage is
     // running on the Dante side, so a prime keeps it going rather than reset it.
@@ -2624,17 +2682,16 @@ bool service(NetHalf& net, UsbHalf& usb, UsbHandles& handles, const Options& o, 
         usb.meters->observe(net.rx_scratch.data(), static_cast<std::size_t>(received), usb.meters->dante_capture);
         add_meter_cost(t, now_ns() - before);
     }
+    // The newest selector map, taken whether or not a host is there, so the writer is never kept waiting.
+    if (usb.return_ring != nullptr) usb.return_ring->take(usb.return_map);
     if (usb.attached) {
-        // The host's return: the first 16 receive channels, in place when the capture is 16 wide.
+        // The host's return: the 16 receive channels the selector names, after the print strips
+        // and the dante-capture tap. Receive channels 1-16 of a 16-wide capture pass in place.
         const std::int32_t* back = net.rx_scratch.data();
-        if (net.capture.channels != kChannels && received > 0) {
-            const std::size_t width = net.capture.channels;
-            const std::size_t carried = std::min<std::size_t>(width, kChannels);
-            for (std::size_t frame = 0; frame < static_cast<std::size_t>(received); ++frame) {
-                std::int32_t* const row = usb.rx_scratch.data() + frame * kChannels;
-                std::memcpy(row, net.rx_scratch.data() + frame * width, carried * sizeof(std::int32_t));
-                if (carried < kChannels) std::memset(row + carried, 0, (kChannels - carried) * sizeof(std::int32_t));
-            }
+        if (received > 0 && !(usb.return_map.identity && net.capture.channels == kChannels)) {
+            usb16x16::owner::usb_return::gather(net.rx_scratch.data(), net.capture.channels,
+                                                static_cast<std::size_t>(received), usb.return_map,
+                                                usb.rx_scratch.data());
             back = usb.rx_scratch.data();
         }
         if (received > 0) {
@@ -2820,6 +2877,34 @@ int main(int argc, char** argv) {
         print_monitor("first", monitor_control);
         monitor_thread = start_thread(monitor_entry, &monitor_context, "monitor");
     }
+    // The host's return selector: first poll here, so the map is in force before the loop;
+    // the thread owns every later poll. Only with the USB half.
+    static usb16x16::owner::usb_return::ReturnMap return_ring;
+    static usb16x16::owner::usb_return::UsbReturnControl return_control(
+        return_ring, {options.usb_return_file, options.usb_return_status}, options.dante_rx_channels);
+    UsbReturnContext return_context{&return_control};
+    pthread_t return_thread{};
+    const bool return_enabled = !options.no_usb_return && !options.no_usb;
+    if (return_enabled) {
+        usb.return_ring = &return_ring;
+        return_control.poll();
+        return_ring.take(usb.return_map);
+        std::printf("USBRETURN following file=%s status=%s capture=%u\n", options.usb_return_file.c_str(),
+                    options.usb_return_status.c_str(), options.dante_rx_channels);
+        print_usb_return("first", return_control);
+        return_thread = start_thread(usb_return_entry, &return_context, "usb return");
+    }
+    if (dsp.enabled() && dsp.has_print_strips()) {
+        for (const auto& spec : dsp.print_strips().specs()) {
+            for (std::size_t c = 0; c < spec.width; ++c) {
+                if (spec.channels[c] >= options.dante_rx_channels) {
+                    std::printf("PRINT warning: strip %s reads Dante input %zu and the capture has %u; that strip does not run\n",
+                                spec.source_id.c_str(), spec.channels[c] + 1, options.dante_rx_channels);
+                    break;
+                }
+            }
+        }
+    }
     thread_inventory("before-open", true);
 
     // 3. The Inferno device, at normal priority: its control threads inherit the opener's policy.
@@ -2979,6 +3064,7 @@ int main(int argc, char** argv) {
     if (live_enabled) pthread_join(dsp_live_thread, nullptr);
     if (meters_enabled) pthread_join(meter_thread, nullptr);
     if (monitor_enabled) pthread_join(monitor_thread, nullptr);
+    if (return_enabled) pthread_join(return_thread, nullptr);
     pthread_join(telemetry_thread, nullptr);
 
     const double elapsed = static_cast<double>(now_ns() - started) / 1e9;

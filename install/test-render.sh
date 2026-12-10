@@ -78,8 +78,11 @@ cmp -s "$dev/etc/sudoers.d/usb16x16-dante" "$tmp/sudoers.chain" || bad "developm
 # The pinned hashes of the audio-path files, as the handoff records them.
 pinned() { [ "$(sha "$dev$1" | cut -c1-8)" = "$2" ] || bad "development unit: $1 is $(sha "$dev$1" | cut -c1-8), the point of record has $2"; }
 # The wrapper with the IDLE_PHASE key and the transport that sets it (2026-11-20), installed by
-# install-owner-idlephase.sh and ACCEPTED 2026-11-24 with the owner bb3cd6ca.
-pinned /usr/local/libexec/usb16x16-dante/usb16x16-dante-start 203c6fa5
+# install-owner-idlephase.sh and ACCEPTED 2026-11-24 with the owner bb3cd6ca, was 203c6fa5
+# (kept as install/dev-unit/wrapper-203c6fa5/). Milestone D2 (2026-12-10) adds the Inferno
+# widths, read from the Inferno config; at RX_CHANNELS/TX_CHANNELS 16 its command line is
+# 203c6fa5's, argument for argument (dante/service/test-dante-start.sh transport).
+pinned /usr/local/libexec/usb16x16-dante/usb16x16-dante-start dc0db95a
 pinned /etc/usb16x16/dante/transport.conf                     6818176f
 pinned /etc/usb16x16/dante/asound-inferno-owner.conf          85a5256f
 pinned /etc/usb16x16/dante/statime.toml                       11b055df
@@ -204,6 +207,34 @@ grep -q '^PrivateDevices=yes$' "$tssb$u/usb16x16-statime.service" && bad "timest
 grep -q '^SUBSYSTEM=="ptp", GROUP="usb16x16-dante", MODE="0660"$' "$tssb/etc/udev/rules.d/90-usb-aoip-ptp.rules" || bad "timestamps+sandbox: udev rule missing or wrong"
 [ $fail = $before ] && ok "PTP timestamps: software renders the accepted config; auto/hardware change only statime.toml; with sandbox adds PHC capabilities, DeviceAllow and udev rule"
 
+# --- 3e. a 32-wide Dante receive side changes the Inferno config's RX_CHANNELS and nothing else
+before=$fail
+{ grep -v '^DANTE_RX_CHANNELS=' "$repo/install/test/fresh-unit.conf"; echo DANTE_RX_CHANNELS=32; } > "$tmp/rx32.conf"
+rx32=$tmp/rx32
+"$repo/install/install.sh" render --root "$rx32" --config "$tmp/rx32.conf" --with-dev-tools >/dev/null || bad "render (DANTE_RX_CHANNELS=32) failed"
+grep -q '^[[:space:]]*RX_CHANNELS "32"$' "$rx32/etc/usb16x16/dante/asound-inferno-owner.conf" || bad "rx32: the Inferno config lacks RX_CHANNELS \"32\""
+grep -q '^[[:space:]]*TX_CHANNELS "16"$' "$rx32/etc/usb16x16/dante/asound-inferno-owner.conf" || bad "rx32: TX_CHANNELS is not 16"
+grep -q '^[[:space:]]*RX_CHANNELS "16"$' "$new/etc/usb16x16/dante/asound-inferno-owner.conf" || bad "rx32 off: the Inferno config is not RX_CHANNELS \"16\""
+[ "$(diff "$new/etc/usb16x16/dante/asound-inferno-owner.conf" "$rx32/etc/usb16x16/dante/asound-inferno-owner.conf" | grep -c '^[<>]')" = 2 ] || bad "rx32: the Inferno config differs by more than RX_CHANNELS"
+( cd "$new" && find . -type f ! -name manifest.rendered | sort ) | while read -r f; do
+  case "$f" in ./etc/usb16x16/dante/asound-inferno-owner.conf) continue ;; esac
+  cmp -s "$new/$f" "$rx32/$f" || echo "$f"
+done > "$tmp/rx32.diff"
+[ -s "$tmp/rx32.diff" ] && bad "rx32: other files changed: $(tr '\n' ' ' < "$tmp/rx32.diff")"
+# The rendered wrapper turns that config into --dante-rx-channels 32.
+printf 'METERS=1\n' > "$tmp/rx32-owner.conf"
+line=$(USB16X16_DANTE_CONF="$tmp/rx32-owner.conf" USB16X16_DANTE_TRANSPORT=/nonexistent USB16X16_DANTE_INFERNO_CONF="$rx32/etc/usb16x16/dante/asound-inferno-owner.conf" \
+       bash "$rx32/usr/local/libexec/usb16x16-dante/usb16x16-dante-start" --print | tr '\n' ' ')
+[[ $line == *"--dante-rx-channels 32 "* && $line != *dante-tx-channels* ]] || bad "rx32: the wrapper's command line lacks --dante-rx-channels 32: $line"
+line=$(USB16X16_DANTE_CONF="$tmp/rx32-owner.conf" USB16X16_DANTE_TRANSPORT=/nonexistent USB16X16_DANTE_INFERNO_CONF="$new/etc/usb16x16/dante/asound-inferno-owner.conf" \
+       bash "$new/usr/local/libexec/usb16x16-dante/usb16x16-dante-start" --print | tr '\n' ' ')
+[[ $line != *dante-rx-channels* ]] || bad "rx32 off: the wrapper adds a width at 16: $line"
+# 'install' refuses 32 while the point of record's owner has no USB return selector; 'render' does not.
+if ! grep -rqF 'usb16x16 usb-return v1' "$repo/dante/owner/point-of-record/"; then
+  grep -q 'por_has_usb_return' "$repo/install/install.sh" || bad "rx32: install.sh does not check the point of record for the selector"
+fi
+[ $fail = $before ] && ok "Dante receive width: 16 renders the accepted config; 32 changes only its RX_CHANNELS line, and the wrapper passes it on"
+
 # --- 4. bad values are refused
 before=$fail
 refused() {   # refused KEY VALUE
@@ -228,6 +259,8 @@ refused PTP_TIMESTAMPS 'required'
 refused PTP_SANDBOX '2'
 refused PTP_STATE 'yes'
 refused MONITOR_OPEN 'yes'
+{ cat "$repo/install/test/fresh-unit.conf"; echo "DANTE_RX_CHANNELS=24"; } > "$tmp/bad.conf"
+"$repo/install/install.sh" render --root "$tmp/bad" --config "$tmp/bad.conf" >/dev/null 2>&1 && bad "config: DANTE_RX_CHANNELS=24 was accepted"
 { cat "$repo/install/test/fresh-unit.conf"; echo "NOT_A_KEY=1"; } > "$tmp/bad.conf"
 "$repo/install/install.sh" render --root "$tmp/bad" --config "$tmp/bad.conf" >/dev/null 2>&1 && bad "config: an unknown key was accepted"
 [ $fail = $before ] && ok "config: bad values and unknown keys are refused"

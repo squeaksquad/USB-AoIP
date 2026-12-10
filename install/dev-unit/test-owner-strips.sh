@@ -12,7 +12,7 @@ sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -c1-6
 pin() { sed -n "s/^$1=\([0-9a-f]*\)\$/\1/p" "$2"; }
 
 installer=$repo/install/dev-unit/install-owner-strips.sh
-start_wrapper=$repo/dante/service/usb16x16-dante-start-transport
+start_wrapper=$repo/install/dev-unit/wrapper-203c6fa5/usb16x16-dante-start-transport
 
 # --- staging
 before=$fail
@@ -34,7 +34,7 @@ present=$(cd "$tmp/bundle" && find build-owner-strips.sh src -type f | wc -l | t
 [ "$listed" = "$present" ] || bad "the list has $listed entries for $present files"
 [ "$(pin OWNER_OLD "$installer")" = "$(pin OWNER_NEW "$repo/install/dev-unit/install-owner-sources.sh")" ] || bad "OWNER_OLD is not install-owner-sources.sh's OWNER_NEW"
 [ "$(pin RUNNER_OLD "$installer")" = "$(pin RUNNER_NEW "$repo/install/dev-unit/install-owner-sources.sh")" ] || bad "RUNNER_OLD is not install-owner-sources.sh's RUNNER_NEW"
-[ "$(pin START_WRAPPER "$installer")" = "$(sha "$start_wrapper")" ] || bad "START_WRAPPER is not dante/service/usb16x16-dante-start-transport"
+[ "$(pin START_WRAPPER "$installer")" = "$(sha "$start_wrapper")" ] || bad "START_WRAPPER is not install/dev-unit/wrapper-203c6fa5/usb16x16-dante-start-transport"
 
 mkdir -p "$tmp/repo/install" "$tmp/repo/dante" "$tmp/repo/dsp-compiler/fixtures"
 cp -R "$repo/install/dev-unit" "$tmp/repo/install/"

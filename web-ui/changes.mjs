@@ -2,6 +2,7 @@
 // it already or needs a restart to take it. The split is not decided here: it
 // is liveState's answer (backend.mjs), which compares the draft's compiled
 // shape with the running preset's. This module counts and words it.
+import { usbReturnOf } from './sources.mjs';
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -33,9 +34,26 @@ export function countChanges(base, draft) {
   for (const id of ids) {
     if (!same((base.buses || []).find(bus => bus.id === id), (draft.buses || []).find(bus => bus.id === id))) n += 1;
   }
-  fields(base.io, draft.io);
+  // The io widths, one per field; the USB return is counted by its own entries below.
+  const widths = io => { if (!io || typeof io !== 'object') return io; const {usbReturn, ...rest} = io; void usbReturn; return rest; };
+  fields(widths(base.io), widths(draft.io));
   const sources = sourceChanges(base, draft);
-  return n + sources.live + sources.restart;
+  return n + sources.live + sources.restart + usbReturnChanges(base, draft).live;
+}
+
+/**
+ * What differs between two drafts' USB return maps (io.usbReturn, the 16
+ * channels the computer records): {live, restart, channels}. Every edit is
+ * live: the owner follows root's usb-return file while it plays and the
+ * compiled artifact never carries the map, so a USB return edit never needs
+ * a restart. `channels` lists the USB channels (0-based) that changed. A
+ * missing map is the identity (Dante 1–16).
+ */
+export function usbReturnChanges(base, draft) {
+  const a = usbReturnOf(base?.io), b = usbReturnOf(draft?.io);
+  const channels = [];
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) if ((a[i] ?? null) !== (b[i] ?? null)) channels.push(i);
+  return {live: channels.length, restart: 0, channels};
 }
 
 // A source's fields that are numbers or words in the compiled artifact, not

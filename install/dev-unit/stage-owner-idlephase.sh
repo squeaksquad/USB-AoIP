@@ -55,7 +55,9 @@ rm -f "$out/src/dante/owner/main.cpp"
 if ! patch -s -f -R -r - -o "$out/src/dante/owner/main.cpp" "$repo/$por/main.cpp" < "$repo/dante/owner/idle-phase.patch" >/dev/null 2>&1; then
   echo "stage-owner-idlephase: idle-phase.patch does not come back out of $por/main.cpp" >&2; exit 1
 fi
-cp "$repo/dante/service/usb16x16-dante-start-transport" "$repo/dante/service/transport-idlephase.conf" "$out/service/"
+# The wrapper 203c6fa5 this bundle installs is kept in wrapper-203c6fa5/: the development
+# line in dante/service/ has moved on (Milestone D2, the Inferno widths).
+cp "$repo/install/dev-unit/wrapper-203c6fa5/usb16x16-dante-start-transport" "$repo/dante/service/transport-idlephase.conf" "$out/service/"
 cp "$repo/install/dev-unit/build-owner-idlephase.sh" "$out/"
 chmod 755 "$out/build-owner-idlephase.sh"
 

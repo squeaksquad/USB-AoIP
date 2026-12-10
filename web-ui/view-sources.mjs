@@ -4,7 +4,7 @@
 // live gain-reduction bars, and real-time CPU budget readout.
 // Pure: state in, HTML text out (zero inline styles, zero inline handlers).
 import { SOURCE_LAYOUTS, SOURCE_LAYOUT_IDS, SOURCE_LIMITS, CUSTOM_LAYOUT, domainWidth, firstChoices, channelSpan, sourceOffered,
-  loopbackRisks, offeredBounds, isDefaultUsbOnlySources } from './sources.mjs';
+  loopbackRisks, offeredBounds, isDefaultUsbOnlySources, usbReturnOf, isIdentityReturn, USB_RETURN_CHANNELS } from './sources.mjs';
 import { estimateConfigBudget, stripSummaryText, STRIP_BAND_TYPES } from './strip.mjs';
 import { esc, pressed, options, disabledAttr, numField, dbText } from './ui.mjs';
 
@@ -150,6 +150,36 @@ function row(S, source, n) {
 }
 
 /**
+ * To the computer (USB return, Milestone D2): which Dante receive channel
+ * each of the sixteen USB inputs of the computer carries. S.usbReturnEngine:
+ * whether the device takes a map now (null when not connected).
+ * S.danteRxProblem: why this preset's Dante width does not fit the device.
+ * S.deviceIo: the device's widths from health, or null.
+ */
+function usbReturnSection(S) {
+  const c = S.config, map = usbReturnOf(c.io), width = c.io.danteRx;
+  const choices = [['', 'Off'], ...Array.from({length: width}, (_, n) => [String(n), `Dante ${n + 1}`])];
+  const identity = isIdentityReturn(map);
+  const rows = Array.from({length: USB_RETURN_CHANNELS}, (_, n) => {
+    const v = map[n];
+    return `<label class="usb-ret-row"><span class="usb-ret-usb">USB ${n + 1}</span><span class="usb-ret-arrow" aria-hidden="true">←</span>
+      <select data-f="usb.return" data-i="${n}" aria-label="What USB ${n + 1} to the computer carries">${options(choices, v === null || v === undefined ? '' : String(v))}</select></label>`;
+  }).join('');
+  const device = S.deviceIo ? ` This device receives ${S.deviceIo.danteRx}.` : '';
+  const engine = S.usbReturnEngine === false
+    ? '<p class="banner warn usb-ret-engine" role="status"><strong>Warning:</strong> This device does not take a USB return map now (it needs the Dante engine with the selector, and Apply). The computer gets Dante 1–16 until it does; the map is kept in the preset.</p>' : '';
+  const problem = S.danteRxProblem ? `<p class="banner warn usb-ret-width" role="status"><strong>Warning:</strong> ${esc(S.danteRxProblem)}</p>` : '';
+  return `<section class="panel usb-ret-panel" aria-label="To the computer (USB return)">
+    <div class="row-head"><div><strong class="title">To the computer (USB return)</strong> <span class="muted">Which Dante input each of the computer's sixteen inputs records. Changes play at once on a device running this preset; no restart.</span></div>
+      <div class="toolbar"><label class="inline">Dante receive <select data-f="io.danteRx" aria-label="Dante receive channels of this preset">${options([['16', '16 channels'], ['32', '32 channels']], String(width))}</select></label>
+        <button type="button" data-act="usb-return-reset" ${disabledAttr(identity)} title="${identity ? 'USB 1–16 already carry Dante 1–16' : 'USB 1–16 carry Dante 1–16 again'}">Reset to 1–16</button></div></div>
+    <p class="muted usb-ret-note">Preset made for ${width} Dante receive channels.${device}</p>
+    ${engine}${problem}
+    <div class="usb-ret-grid">${rows}</div>
+  </section>`;
+}
+
+/**
  * S.config is the draft. S.sourcesEngine / S.stripsEngine: engine capability
  * flags from /api/health (null when not connected). S.openStrip: source ID of
  * the currently expanded input strip drawer (or null).
@@ -187,5 +217,6 @@ export function sourcesView(S) {
     <div class="src-rows">${sources.map((source, n) => row(S, source, n)).join('')}</div>
     ${bounds.length ? `<p class="muted src-bounds">If every source offered played at once: ${bounds.map(b => `${esc(b.label)} ${Number.isFinite(b.sumDb) ? esc(words(b.sumDb)) : 'silent'}`).join(' · ')}. Above 0 dB the sum can clip before the level knob; the Control Room shows the sum of what is actually picked.</p>` : ''}
     <p class="muted">Each source is laid onto the same sixteen programme channels the rest of the preset works in (L R C LFE Ls Rs …), so routing, bass management and EQ treat every source alike. Mono (L+R) plays on left and right, 3 dB down each; Mono (C) plays on the centre.</p>
-  </section>`;
+  </section>
+  ${usbReturnSection(S)}`;
 }

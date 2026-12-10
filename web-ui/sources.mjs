@@ -96,14 +96,86 @@ export function sourceRows(source, io = null) {
   return standard.rows.map(row => ({dest: row.dest, input: source.first + row.input, gain: row.gain * level}));
 }
 
-/** The io block of a preset: sixteen USB channels, 16 or 32 Dante each way. */
+/** The USB return's width: the sixteen channels the computer records ("To the computer"). */
+export const USB_RETURN_CHANNELS = 16;
+
+/** The USB return as it always was: USB n carries Dante receive channel n. */
+export function identityReturn() {
+  return Array.from({length: USB_RETURN_CHANNELS}, (_, i) => i);
+}
+
+/** Whether a USB return map is the identity (a missing map is). */
+export function isIdentityReturn(map) {
+  if (map === undefined || map === null) return true;
+  return Array.isArray(map) && map.length === USB_RETURN_CHANNELS && map.every((v, i) => v === i);
+}
+
+/** The USB return in force for an io block: its map, or the identity when it has none. */
+export const usbReturnOf = io => (Array.isArray(io?.usbReturn) ? io.usbReturn : identityReturn());
+
+/**
+ * An io block made whole, in place, and returned: a missing usbReturn becomes
+ * the identity; -1 (the owner's file's "off") becomes null; an entry at or
+ * beyond io.danteRx becomes null (the receive side it named is gone). Entries
+ * that are not whole numbers are left for validateIo to refuse.
+ */
+export function normalizeIo(io) {
+  if (!io || typeof io !== 'object' || Array.isArray(io)) return io;
+  if (io.usbReturn === undefined || io.usbReturn === null) { io.usbReturn = identityReturn(); return io; }
+  if (!Array.isArray(io.usbReturn)) return io;
+  const width = Number.isInteger(io.danteRx) ? io.danteRx : 16;
+  io.usbReturn = io.usbReturn.map(v => (v === -1 || (Number.isInteger(v) && v >= width) ? null : v));
+  return io;
+}
+
+/**
+ * The io block of a preset: sixteen USB channels, 16 or 32 Dante each way,
+ * and, when present, the USB return: 16 entries, each null (silence) or a
+ * Dante receive channel 0 .. danteRx - 1 (0-based; the same one twice is fine).
+ */
 export function validateIo(io) {
   const fail = message => { throw new Error(message); };
   if (!io || typeof io !== 'object' || Array.isArray(io)) fail('Missing input and output widths');
   if (io.usb !== 16) fail('The computer side has 16 channels');
   if (![16, 32].includes(io.danteRx)) fail('Dante receive channels: expected 16 or 32');
   if (![16, 32].includes(io.danteTx)) fail('Dante transmit channels: expected 16 or 32');
+  if (io.usbReturn !== undefined) {
+    if (!Array.isArray(io.usbReturn) || io.usbReturn.length !== USB_RETURN_CHANNELS) fail(`The USB return needs ${USB_RETURN_CHANNELS} entries`);
+    io.usbReturn.forEach((v, i) => {
+      if (v !== null && (!Number.isInteger(v) || v < 0 || v >= io.danteRx)) fail(`USB ${i + 1}: expected off or Dante 1–${io.danteRx}`);
+    });
+  }
   return io;
+}
+
+/**
+ * Point one USB return channel at a Dante receive channel (0-based) or null,
+ * in place. A missing map starts from the identity.
+ */
+export function setUsbReturn(config, usb, dante) {
+  if (!Number.isInteger(usb) || usb < 0 || usb >= USB_RETURN_CHANNELS) throw new Error('Unknown USB return channel');
+  if (dante !== null && (!Number.isInteger(dante) || dante < 0 || dante >= config.io.danteRx)) throw new Error(`USB ${usb + 1}: expected off or Dante 1–${config.io.danteRx}`);
+  const map = [...usbReturnOf(config.io)];
+  map[usb] = dante;
+  config.io.usbReturn = map;
+  return config;
+}
+
+/** The USB return back to Dante 1–16, in place. */
+export function resetUsbReturn(config) {
+  config.io.usbReturn = identityReturn();
+  return config;
+}
+
+/**
+ * The Dante receive width of the preset (16 or 32), in place. The USB return
+ * loses entries the narrower side no longer has; a source beyond it is
+ * refused by validateSources, so the caller's edit is put back.
+ */
+export function setDanteRx(config, width) {
+  if (![16, 32].includes(width)) throw new Error('Dante receive channels: expected 16 or 32');
+  config.io = normalizeIo({...config.io, usbReturn: [...usbReturnOf(config.io)], danteRx: width});
+  return config;
 }
 
 function validateStrip(strip, source, fail) {

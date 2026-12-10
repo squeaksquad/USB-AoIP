@@ -48,7 +48,7 @@ grep -Eq 'dsp_offline|CMakeLists' "$tmp/bundle/owner-idlephase.sha256" && bad "t
 listed=$(wc -l < "$tmp/bundle/owner-idlephase.sha256" | tr -d ' ')
 present=$(cd "$tmp/bundle" && find build-owner-idlephase.sh service src -type f | wc -l | tr -d ' ')
 [ "$listed" = "$present" ] || bad "the list has $listed entries for $present files"
-[ "$(pin WRAPPER_NEW "$installer")" = "$(sha "$repo/dante/service/usb16x16-dante-start-transport")" ] || bad "WRAPPER_NEW is not dante/service/usb16x16-dante-start-transport"
+[ "$(pin WRAPPER_NEW "$installer")" = "$(sha "$repo/install/dev-unit/wrapper-203c6fa5/usb16x16-dante-start-transport")" ] || bad "WRAPPER_NEW is not install/dev-unit/wrapper-203c6fa5/usb16x16-dante-start-transport"
 [ "$(pin TRANSPORT_NEW "$installer")" = "$(sha "$repo/dante/service/transport-idlephase.conf")" ] || bad "TRANSPORT_NEW is not dante/service/transport-idlephase.conf"
 [ "$(pin WRAPPER_OLD "$installer")" = "$(sha "$tmp/old-wrapper")" ] || bad "WRAPPER_OLD is not the wrapper of $tag"
 [ "$(pin TRANSPORT_OLD "$installer")" = "$(sha "$repo/dante/service/transport-rate882.conf")" ] || bad "TRANSPORT_OLD is not dante/service/transport-rate882.conf"
@@ -59,7 +59,7 @@ mkdir -p "$tmp/repo/install" "$tmp/repo/dante" "$tmp/repo/dsp-core/src"
 cp -R "$repo/install/dev-unit" "$tmp/repo/install/"; cp -R "$repo/dante/owner" "$repo/dante/service" "$tmp/repo/dante/"
 cp -R "$repo/dsp-core/include" "$tmp/repo/dsp-core/"; cp "$repo/dsp-core/src/bridge_core.cpp" "$tmp/repo/dsp-core/src/"
 bash "$tmp/repo/install/dev-unit/stage-owner-idlephase.sh" "$tmp/copy-bundle" >/dev/null 2>&1 || bad "the copy of the repository does not stage as is"
-for f in dante/owner/point-of-record/servo.hpp dante/owner/idle-phase.patch dante/service/usb16x16-dante-start-transport dante/service/transport-idlephase.conf; do
+for f in dante/owner/point-of-record/servo.hpp dante/owner/idle-phase.patch install/dev-unit/wrapper-203c6fa5/usb16x16-dante-start-transport dante/service/transport-idlephase.conf; do
   cp "$tmp/repo/$f" "$tmp/saved"; echo "# changed" >> "$tmp/repo/$f"
   bash "$tmp/repo/install/dev-unit/stage-owner-idlephase.sh" "$tmp/copy-bundle" > "$tmp/changed.out" 2>&1 && bad "a changed $f staged"
   grep -q "$(basename "$f")" "$tmp/changed.out" || bad "the refusal does not name the changed $f"
@@ -123,7 +123,7 @@ before=$fail
 fresh_root a
 run install > "$tmp/install.out" 2>&1 || bad "install failed: $(tail -3 "$tmp/install.out")"
 [ "$(sha "$root$owner")" = "$OWNER_NEW" ] || bad "install: the owner is not the new one"
-cmp -s "$root$start" "$repo/dante/service/usb16x16-dante-start-transport" || bad "install: the start wrapper is not the new one"
+cmp -s "$root$start" "$repo/install/dev-unit/wrapper-203c6fa5/usb16x16-dante-start-transport" || bad "install: the start wrapper is not the new one"
 cmp -s "$root$transport" "$repo/dante/service/transport-idlephase.conf" || bad "install: transport.conf is not the new one"
 [ "$(sha "$root$owner.idlephase-previous")" = "$OWNER_OLD" ] || bad "install: the old owner was not kept"
 cmp -s "$root$start.idlephase-previous" "$tmp/old-wrapper" || bad "install: the old start wrapper was not kept"

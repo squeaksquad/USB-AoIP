@@ -61,6 +61,13 @@
 # (PRIME_DROP_96000= : no --prime-drop at 96 kHz). The applier moves RATE=; this
 # file is what each rate then runs with.
 #
+# The Inferno PCMs' widths (Milestone D2, 2026-12-10): RX_CHANNELS and TX_CHANNELS
+# are read from the installed Inferno config (USB16X16_DANTE_INFERNO_CONF,
+# default /etc/usb16x16/dante/asound-inferno-owner.conf; absent: 16 each), so the
+# owner opens the PCMs as wide as the plugin offers them. A width other than 16
+# adds --dante-rx-channels N / --dante-tx-channels N; at 16 the command line is
+# exactly the one before. A width outside 1 to 32 is a refusal.
+#
 # A configuration that cannot be honoured is a refusal (exit 2), never a
 # quieter start: a system set up with crossovers must not come up without
 # them. The unit does not restart on exit 2.
@@ -69,6 +76,7 @@ set -euo pipefail
 conf=${USB16X16_DANTE_CONF:-/etc/usb16x16/dante/owner.conf}
 owner=${USB16X16_DANTE_OWNER:-/usr/local/libexec/usb16x16-dante/usb16x16-dante-owner}
 transport=${USB16X16_DANTE_TRANSPORT:-/etc/usb16x16/dante/transport.conf}
+inferno=${USB16X16_DANTE_INFERNO_CONF:-/etc/usb16x16/dante/asound-inferno-owner.conf}
 dsp_dir=${USB16X16_DSP_DIR:-/etc/usb16x16/dsp}
 run_dir=${USB16X16_DANTE_RUN_DIR:-/run/usb16x16-dante}
 state_dir=${USB16X16_DANTE_STATE_DIR:-/var/lib/usb16x16-dante}
@@ -147,6 +155,23 @@ for k in $transport_keys; do
   if [ "${!has}" = 1 ]; then r=r_$k; declare "$k=${!r}"; else t=t_$k; declare "$k=${!t}"; fi
 done
 
+# The Inferno widths: the last RX_CHANNELS / TX_CHANNELS line of the config, quoted or not.
+rx_channels=16
+tx_channels=16
+if [ -e "$inferno" ]; then
+  [ -r "$inferno" ] || refuse "$inferno cannot be read"
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ $line =~ ^[[:space:]]*(RX|TX)_CHANNELS[[:space:]]+\"?([^\"[:space:]]*)\"?[[:space:]]*$ ]]; then
+      side=${BASH_REMATCH[1]}
+      width=${BASH_REMATCH[2]}
+      [[ $width =~ ^[0-9]{1,2}$ ]] && [ "$width" -ge 1 ] && [ "$width" -le 32 ] ||
+        refuse "$inferno: ${side}_CHANNELS must be a number of channels from 1 to 32"
+      width=$((10#$width))
+      if [ "$side" = RX ]; then rx_channels=$width; else tx_channels=$width; fi
+    fi
+  done < "$inferno"
+fi
+
 sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -c1-64; else shasum -a 256 "$1" | cut -c1-64; fi; }
 
 arguments=(--seconds 0 --ppm-file "$state_dir/usb16x16-dante-owner.ppm" --log-every 60)
@@ -163,6 +188,8 @@ arguments=(--seconds 0 --ppm-file "$state_dir/usb16x16-dante-owner.ppm" --log-ev
 [ "$CAPTURE_DRAIN" = 1 ] && arguments+=(--capture-drain)
 [ -n "$IDLE_PHASE" ] && arguments+=(--idle-phase "$IDLE_PHASE")
 [ "$meters" = 1 ] && arguments+=(--meter-file "$run_dir/meters.txt")
+[ "$rx_channels" != 16 ] && arguments+=(--dante-rx-channels "$rx_channels")
+[ "$tx_channels" != 16 ] && arguments+=(--dante-tx-channels "$tx_channels")
 if [ -n "$preset" ]; then
   [[ $preset == "$dsp_dir"/*.dsp && $preset != *..* && ${preset#"$dsp_dir"/} != */* ]] ||
     refuse "DSP_PRESET must be a .dsp file directly under $dsp_dir"
