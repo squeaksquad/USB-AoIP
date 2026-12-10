@@ -1322,7 +1322,7 @@ function clearStepHold() {
   stepHold = null;
   if (repeated) {
     suppressStepClick = true;
-    setTimeout(() => { suppressStepClick = false; }, 0);
+    setTimeout(() => { suppressStepClick = false; }, 250);
   }
 }
 function runStepHold(spec) {

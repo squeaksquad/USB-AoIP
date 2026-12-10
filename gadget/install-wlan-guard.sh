@@ -17,7 +17,7 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 # (2026-12-10). `install` writes over whatever guard is there, so a unit on
 # the first pair (guard 89ec5484, unit d1cd33d6, 2026-11-24) is updated in
 # place; to return to that pair, run that revision's installer.
-guard_new=ace3467393556d39748d21839f7511c09436eadf5e240d0690e1ee01781c7ce6
+guard_new=1234093ce38f789f14c4fdcbbff068fb0a006a0a45359850d4b502e2a681777b
 unit_new=999ec249ac92464e9bfa86778a7e3df1442d321ddc5216aa007da41a0d1a4f03
 guard=/usr/local/sbin/usb16x16-wlan-guard
 unit=/etc/systemd/system/usb16x16-wlan-guard.service

@@ -233,7 +233,7 @@ OWNER_THROTTLE_S = 30.0
 PHC_CACHE_TTL_S = 120.0
 THERMAL_PATH = Path(os.environ.get("USB16X16_THERMAL_PATH", "/sys/class/thermal/thermal_zone0/temp"))
 NET_SYSFS = Path(os.environ.get("USB16X16_NET_SYSFS", "/sys/class/net"))
-MAX_CONCURRENT_CONNECTIONS = 24
+MAX_CONCURRENT_CONNECTIONS = 32
 SERVER_REQUEST_QUEUE_SIZE = 32
 
 # The same rule the preset route uses: the shipped draft's name carries a middle dot.
@@ -565,7 +565,7 @@ _RE_PORT_LEADER = re.compile(r"[0-9a-f]{0,40}")
 _RE_DSPLIVE_FIELD = re.compile(r'(\w+)=("([^"]*)"|\S+)')
 _RE_TEMP_NUM = re.compile(r"([0-9.]+)")
 _RE_THERMAL_INT = re.compile(r"-?[0-9]{1,7}")
-_RE_GZIP_ACCEPT = re.compile(r"\bgzip\b(?!\s*;\s*q=0(?:\.0+)?\b)")
+_RE_GZIP_ACCEPT = re.compile(r"\bgzip\b(?!\s*;\s*q=0(?:\.0+)?(?:\s*,|\s*$))", re.IGNORECASE)
 
 
 def interface_address(name: str) -> str | None:
@@ -3053,7 +3053,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt: str, *args) -> None:  # quieter journal
         cmd = getattr(self, "command", None)
-        route = urlparse(getattr(self, "path", "") or "").path
+        try:
+            route = urlparse(getattr(self, "path", "") or "").path
+        except ValueError:
+            route = ""
         if cmd == "GET" and route == "/api/health":
             return
         if fmt == '"%s" %s %s' and len(args) == 3 and str(args[1]) in ("200", "304"):
@@ -4110,7 +4113,7 @@ class BoundedHTTPServer(ThreadingHTTPServer):
             self._conn_sem.release()
 
     def process_request(self, request, client_address) -> None:
-        if not self._conn_sem.acquire(blocking=False):
+        if not self._conn_sem.acquire(timeout=2.0):
             self.shutdown_request(request)
             return
         try:

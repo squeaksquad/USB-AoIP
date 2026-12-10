@@ -160,10 +160,21 @@ band_toggle_ready() {
   [ $((SECONDS - last_band_toggle)) -ge "$BAND_TOGGLE_COOLDOWN" ]
 }
 
+band_toggle_conn=""
+cleanup_band_toggle() {
+  if [ -n "$band_toggle_conn" ]; then
+    log "band-toggle recovery interrupted on '$band_toggle_conn': restoring 5 GHz (band=a)"
+    nmcli connection modify "$band_toggle_conn" 802-11-wireless.band a >/dev/null 2>&1 || true
+    band_toggle_conn=""
+  fi
+}
+trap cleanup_band_toggle EXIT INT TERM
+
 band_toggle_recovery() {
   local conn=$1
   log "band-toggle recovery on '$conn': temporarily switching to 2.4 GHz (band=bg)"
   if nmcli connection modify "$conn" 802-11-wireless.band bg >/dev/null 2>&1; then
+    band_toggle_conn=$conn
     if nmcli -w 30 connection up "$conn" >/dev/null 2>&1; then
       log "band-toggle recovery on '$conn': 2.4 GHz connected; settling ${BAND_TOGGLE_SETTLE}s"
       [ "$BAND_TOGGLE_SETTLE" = 0 ] || nap "$BAND_TOGGLE_SETTLE"
@@ -176,6 +187,7 @@ band_toggle_recovery() {
   log "band-toggle recovery on '$conn': restoring 5 GHz (band=a)"
   nmcli connection modify "$conn" 802-11-wireless.band a >/dev/null 2>&1 ||
     log "band-toggle recovery on '$conn': failed to restore band=a"
+  band_toggle_conn=""
   nmcli -w 45 connection up "$conn" >/dev/null 2>&1 ||
     log "band-toggle recovery on '$conn': 5 GHz reconnect failed"
 }

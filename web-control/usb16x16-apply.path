@@ -12,6 +12,8 @@ Documentation=file:///home/bdimaio/usb-16x16-work/web-control/README.md
 PathExistsGlob=/var/spool/usb-aoip/inbox/*.request
 Unit=usb16x16-apply.service
 MakeDirectory=no
+TriggerLimitIntervalSec=10s
+TriggerLimitBurst=20
 
 [Install]
 WantedBy=multi-user.target

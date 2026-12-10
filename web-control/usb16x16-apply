@@ -520,7 +520,7 @@ UNTRUSTED_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 
 
 def remove_entry(path: Path) -> None:
-    """Remove a name without following it; an empty directory too."""
+    """Remove a name without following it; a directory (even non-empty) too."""
     try:
         os.unlink(path)
     except FileNotFoundError:
@@ -529,7 +529,11 @@ def remove_entry(path: Path) -> None:
         try:
             os.rmdir(path)
         except OSError:
-            pass
+            try:
+                if not os.path.islink(path) and os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+            except OSError:
+                pass
 
 
 def read_fd(fd: int, cap: int) -> bytes:
@@ -2707,6 +2711,7 @@ class DanteApplier(Applier):
         entry = cache.get(key)
         if (isinstance(entry, dict)
                 and entry.get("mtime_ns") == info.st_mtime_ns
+                and entry.get("ctime_ns") == info.st_ctime_ns
                 and entry.get("size") == info.st_size
                 and entry.get("ino") == info.st_ino
                 and isinstance(entry.get("sha256"), str)
@@ -2716,6 +2721,7 @@ class DanteApplier(Applier):
         if digest is not None:
             cache[key] = {
                 "mtime_ns": info.st_mtime_ns,
+                "ctime_ns": info.st_ctime_ns,
                 "size": info.st_size,
                 "ino": info.st_ino,
                 "sha256": digest,
@@ -2744,11 +2750,18 @@ class DanteApplier(Applier):
     def unit_status(self) -> tuple[str, str]:
         """(ActiveState, InvocationID) from a single systemctl show call."""
         code, out = self.runner.run(
-            ["systemctl", "show", "-p", "ActiveState,InvocationID", "--value", DANTE_UNIT], timeout=10
+            ["systemctl", "show", "-p", "ActiveState,InvocationID", DANTE_UNIT], timeout=10
         )
         if code != 0:
             return "unknown", ""
+        props = {}
         lines = out.splitlines()
+        for line in lines:
+            if "=" in line:
+                k, v = line.split("=", 1)
+                props[k.strip()] = v.strip()
+        if props:
+            return (props.get("ActiveState") or "unknown"), props.get("InvocationID", "")
         state = lines[0].strip() if lines else "unknown"
         inv = lines[1].strip() if len(lines) > 1 else ""
         return (state or "unknown"), inv

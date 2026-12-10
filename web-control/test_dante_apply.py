@@ -1671,7 +1671,7 @@ class Phase1ApplierTests(unittest.TestCase):
         show_calls = [c for c in self.runner.calls if c[:2] == ["systemctl", "show"]]
         self.assertTrue(show_calls)
         for call in show_calls:
-            self.assertEqual(call, ["systemctl", "show", "-p", "ActiveState,InvocationID", "--value", apply_module.DANTE_UNIT])
+            self.assertEqual(call, ["systemctl", "show", "-p", "ActiveState,InvocationID", apply_module.DANTE_UNIT])
         # verify() did 1 initial check_owner + 2 settle check_owners = 3 journalctl calls (no 4th redundant call).
         journal_calls = [c for c in self.runner.calls if c[0] == "journalctl"]
         self.assertEqual(len(journal_calls), 3)
