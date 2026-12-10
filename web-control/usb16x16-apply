@@ -176,7 +176,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "1.12.0"
+VERSION = "1.13.0"
 
 INBOX_DIR = Path(os.environ.get("USB16X16_APPLY_INBOX", "/var/spool/usb-aoip/inbox"))
 STATE_DIR = Path(os.environ.get("USB16X16_APPLY_STATE", "/var/lib/usb16x16-apply"))
@@ -207,11 +207,14 @@ LABEL_FIELDS = ("DESCRIPTION", "STATUS", "COVER", "MEASURED", "DSP_PRESET", "DSP
 LIVE_FILE = "dsp-live.dsp"          # the bridge's live artifact, under RUN_DIR (the supervisor's names)
 LIVE_STATUS = "dsp-live.status"
 LIVE_TIMEOUT_S = 3.0                 # the bridge polls every 50 ms; a publish waits at most one more poll
-LIVE_POLL_S = 0.1
+LIVE_POLL_S = 0.05
 
 REQUEST_SUFFIX = ".request"         # <id>.request in the inbox
 STATE_NAME = "current.json"
 RECEIPT_DIR = "receipts"
+RECEIPT_MAX_AGE_S = 86400.0
+RECEIPT_KEEP_MIN = 100
+IDENTITY_CACHE_NAME = "identity-cache.json"
 CHECK_DIR = "check"
 LOCK_NAME = "apply.lock"
 RATE_HISTORY_NAME = "rate-history.json"
@@ -303,9 +306,10 @@ def read_text(path: Path, limit: int = 1 << 20) -> str | None:
 CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
-def write_bytes_atomic(path: Path, data: bytes, mode: int = 0o644, group: int | None = None) -> None:
+def write_bytes_atomic(path: Path, data: bytes, mode: int = 0o644, group: int | None = None,
+                       fsync: bool = True) -> None:
     """A new file under an unpredictable name that must not exist (no symlink
-    is followed), fsync, then rename over `path`. `group`, when given, is the
+    is followed), optionally fsync, then rename over `path`. `group`, when given, is the
     file's group (not root, as under a test: left as it is)."""
     temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
     fd = os.open(temporary, CREATE_FLAGS, 0o600)
@@ -313,7 +317,8 @@ def write_bytes_atomic(path: Path, data: bytes, mode: int = 0o644, group: int | 
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
-            os.fsync(handle.fileno())
+            if fsync:
+                os.fsync(handle.fileno())
             if group is not None:
                 try:
                     os.fchown(handle.fileno(), -1, group)
@@ -329,8 +334,8 @@ def write_bytes_atomic(path: Path, data: bytes, mode: int = 0o644, group: int | 
         raise
 
 
-def write_atomic(path: Path, payload: dict) -> None:
-    write_bytes_atomic(path, json.dumps(payload, indent=2, sort_keys=True).encode("utf-8"))
+def write_atomic(path: Path, payload: dict, fsync: bool = True) -> None:
+    write_bytes_atomic(path, json.dumps(payload, indent=2, sort_keys=True).encode("utf-8"), fsync=fsync)
 
 
 def clamp_text(value):
@@ -1219,24 +1224,39 @@ MONITOR_LOADER_MARK = b"dsp artifact: monitor: "
 ENGINE_BINARY_MAX = 1 << 27
 
 
+_BINARY_MONITOR_CACHE: dict[tuple[str, int, int, int, int], bool] = {}
+
+
 def binary_knows_monitor(path: Path) -> bool:
     """True when `path` is a regular file holding MONITOR_LOADER_MARK; False
     when it does not, or cannot be read (the safe side: a section is refused)."""
     try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        fast_key = (str(path), st.st_mtime_ns, st.st_size, st.st_ino, st.st_dev)
+        if fast_key in _BINARY_MONITOR_CACHE:
+            return _BINARY_MONITOR_CACHE[fast_key]
         with open(path, "rb") as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
                 return False
-            tail, total = b"", 0
+            key = (str(path), info.st_mtime_ns, info.st_size, info.st_ino, info.st_dev)
+            if key in _BINARY_MONITOR_CACHE:
+                return _BINARY_MONITOR_CACHE[key]
+            found, tail, total = False, b"", 0
             while total <= ENGINE_BINARY_MAX:
                 chunk = handle.read(1 << 20)
                 if not chunk:
-                    return False
+                    break
                 if MONITOR_LOADER_MARK in tail + chunk:
-                    return True
+                    found = True
+                    break
                 tail, total = chunk[-len(MONITOR_LOADER_MARK):], total + len(chunk)
     except OSError:
         return False
-    return False
+    _BINARY_MONITOR_CACHE[key] = found
+    return found
 
 
 class Applier:
@@ -1332,15 +1352,44 @@ class Applier:
             return []
         return [path for _, _, path in sorted(found)]
 
+    def prune_receipts(self, now: float | None = None) -> list[str]:
+        """Remove receipt files older than RECEIPT_MAX_AGE_S while always
+        retaining at least the newest RECEIPT_KEEP_MIN receipts."""
+        now = time.time() if now is None else now
+        found = []
+        try:
+            with os.scandir(self.receipt_dir) as entries:
+                for entry in entries:
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(info.st_mode):
+                        continue
+                    found.append((info.st_mtime, entry.name, Path(entry.path)))
+        except OSError:
+            return []
+        if len(found) <= RECEIPT_KEEP_MIN:
+            return []
+        found.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        removed = []
+        for mtime, name, path in found[RECEIPT_KEEP_MIN:]:
+            if now - mtime > RECEIPT_MAX_AGE_S:
+                remove_entry(path)
+                removed.append(name)
+        return removed
+
     def sweep_inbox(self, now: float | None = None) -> list[str]:
         """Remove anything that is not a pending request and is older than
-        STRAY_AGE_S: artifacts no request claimed, abandoned .tmp files."""
+        STRAY_AGE_S: artifacts no request claimed, abandoned .tmp files, and
+        prune old receipts."""
         now = time.time() if now is None else now
         removed = []
         try:
             with os.scandir(self.inbox) as entries:
                 listed = list(entries)
         except FileNotFoundError:
+            self.prune_receipts(now)
             return removed
         for entry in listed:
             if entry.name.endswith(REQUEST_SUFFIX):
@@ -1352,6 +1401,7 @@ class Applier:
             if now - info.st_mtime > STRAY_AGE_S:
                 remove_entry(Path(entry.path))
                 removed.append(entry.name)
+        self.prune_receipts(now)
         return removed
 
     def remove_artifacts_of(self, ident: str) -> None:
@@ -1365,7 +1415,7 @@ class Applier:
         self.state["updatedAt"] = utc(self.runner.now())
         self.state.setdefault("steps", []).append(
             {"name": name, "at": self.state["updatedAt"], "ok": ok, "detail": detail})
-        write_atomic(self.state_path, self.state)
+        write_atomic(self.state_path, self.state, fsync=False)
 
     def finish(self, state: str, error: str | None = None) -> dict:
         self.state["state"] = state
@@ -2169,9 +2219,12 @@ class Applier:
             hashes["usb_f_uac2_error"] = why
         units = {}
         logs = {}
-        for unit in self.bundle_units():
-            code, out = self.runner.run(["systemctl", "is-active", unit], timeout=10)
-            units[unit] = (out.strip().splitlines() or ["unknown"])[0][:32]
+        bundle_units = self.bundle_units()
+        _, active_out = self.runner.run(["systemctl", "is-active", *bundle_units], timeout=10)
+        active_lines = active_out.splitlines()
+        for index, unit in enumerate(bundle_units):
+            state_line = active_lines[index].strip() if index < len(active_lines) else ""
+            units[unit] = (state_line or "unknown")[:32]
             code, out = self.runner.run(["journalctl", "-u", unit, "-n", str(BUNDLE_LOG_LINES), "--no-pager",
                                          "-o", "short-iso"], timeout=30)
             logs[unit] = [line[:BUNDLE_LINE_MAX] for line in out.splitlines()[-BUNDLE_LOG_LINES:]]
@@ -2612,6 +2665,7 @@ class DanteApplier(Applier):
                  settle: float = DANTE_SETTLE_S, poll: float = POLL_S, web_auth: Path = WEB_AUTH) -> None:
         super().__init__(inbox=inbox, state_dir=state_dir, conf_path=conf_path, run_dir=run_dir, runner=runner,
                          start_timeout=start_timeout, settle=settle, poll=poll, web_auth=web_auth)
+        self._identity_cache: dict | None = None
 
     # ---- reads
 
@@ -2627,10 +2681,55 @@ class DanteApplier(Applier):
         except Refused:
             return None
 
+    def _load_identity_cache(self) -> dict:
+        if self._identity_cache is not None:
+            return self._identity_cache
+        cache_path = self.state_dir / IDENTITY_CACHE_NAME
+        text = read_text(cache_path, 65536)
+        loaded = {}
+        if text:
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    loaded = parsed
+            except ValueError:
+                loaded = {}
+        self._identity_cache = loaded
+        return loaded
+
+    def _cached_binary_sha256(self, path: Path) -> str | None:
+        try:
+            info = os.stat(path)
+        except OSError:
+            return None
+        cache = self._load_identity_cache()
+        key = str(path)
+        entry = cache.get(key)
+        if (isinstance(entry, dict)
+                and entry.get("mtime_ns") == info.st_mtime_ns
+                and entry.get("size") == info.st_size
+                and entry.get("ino") == info.st_ino
+                and isinstance(entry.get("sha256"), str)
+                and len(entry["sha256"]) == 64):
+            return entry["sha256"]
+        digest = sha256_of(path)
+        if digest is not None:
+            cache[key] = {
+                "mtime_ns": info.st_mtime_ns,
+                "size": info.st_size,
+                "ino": info.st_ino,
+                "sha256": digest,
+            }
+            try:
+                write_atomic(self.state_dir / IDENTITY_CACHE_NAME, cache, fsync=False)
+            except OSError:
+                pass
+        return digest
+
     def identity(self) -> dict:
         return {
-            "ownerSha256": sha256_of(DANTE_OWNER),
-            "startSha256": sha256_of(Path(DANTE_START)),
+            "ownerSha256": self._cached_binary_sha256(DANTE_OWNER),
+            "startSha256": self._cached_binary_sha256(Path(DANTE_START)),
             "confSha256": sha256_of(self.conf_path),
         }
 
@@ -2642,6 +2741,18 @@ class DanteApplier(Applier):
         code, out = self.runner.run(["systemctl", "show", "-p", "InvocationID", "--value", DANTE_UNIT], timeout=10)
         return out.strip() if code == 0 else ""
 
+    def unit_status(self) -> tuple[str, str]:
+        """(ActiveState, InvocationID) from a single systemctl show call."""
+        code, out = self.runner.run(
+            ["systemctl", "show", "-p", "ActiveState,InvocationID", "--value", DANTE_UNIT], timeout=10
+        )
+        if code != 0:
+            return "unknown", ""
+        lines = out.splitlines()
+        state = lines[0].strip() if lines else "unknown"
+        inv = lines[1].strip() if len(lines) > 1 else ""
+        return (state or "unknown"), inv
+
     def owner_log(self, invocation: str) -> list[str]:
         """This start of the owner, from the journal."""
         if not invocation:
@@ -2649,6 +2760,21 @@ class DanteApplier(Applier):
         code, out = self.runner.run(["journalctl", "-u", DANTE_UNIT, "--no-pager", "-o", "cat",
                                      f"_SYSTEMD_INVOCATION_ID={invocation}"], timeout=20)
         return out.splitlines() if code == 0 else []
+
+    def preset_row(self, name: str) -> dict | None:
+        """Look up a single preset row (direct or dante-<slug>) without hashing
+        every other installed .dsp file."""
+        if name == DANTE_DIRECT:
+            return {"name": DANTE_DIRECT, "dspPreset": None, "dspSha256": None, "dspLive": False}
+        if not name.startswith(DANTE_PREFIX):
+            return None
+        slug = name[len(DANTE_PREFIX):]
+        if not USER_SLUG.match(slug):
+            return None
+        path = rate_file(name, NOMINAL_RATE)
+        if not path.is_file():
+            return None
+        return {"name": name, "dspPreset": str(path), "dspSha256": sha256_of(path), "dspLive": True}
 
     def table(self) -> dict[str, dict]:
         """direct, and every installed dante-<slug>.dsp."""
@@ -2850,7 +2976,7 @@ class DanteApplier(Applier):
     def live_target(self, request: dict, conf: dict[str, str]) -> dict:
         live = dante_profile_of(conf)
         self.check_expected(request, live)
-        row = self.table().get(live)
+        row = self.preset_row(live)
         if row is None or not live.startswith(DANTE_PREFIX):
             raise Refused(f"{live} is not an installed preset; there is nothing to update live")
         row = self.at_rate(row, running_rate(conf))
@@ -3103,9 +3229,11 @@ class DanteApplier(Applier):
                           "profile": None, "state": "validating", "error": None}
             return self.finish("refused", str(error))
         at = fields["at"] if fields["at"] is not None else self.runner.now()
-        return self.apply({"id": ident, "kind": "rate", "rate": fields["rate"], "source": fields["source"],
-                           "from": fields["from"], "requestedAt": at, "requestedBy": f"{fields['source']} {fields['from']}".strip()},
-                          rate_trigger=True)
+        result = self.apply({"id": ident, "kind": "rate", "rate": fields["rate"], "source": fields["source"],
+                             "from": fields["from"], "requestedAt": at, "requestedBy": f"{fields['source']} {fields['from']}".strip()},
+                            rate_trigger=True)
+        self.prune_receipts()
+        return result
 
     # ---- the configuration file
 
@@ -3150,15 +3278,17 @@ class DanteApplier(Applier):
         self.step("verifying", f"waiting up to {self.start_timeout:.0f} s for the owner to start both streams")
         return self.verify(target, on_running)
 
-    def check_owner(self, target: dict, invocation: str) -> str | None:
+    def check_owner(self, target: dict, invocation: str, log_out: list[str] | None = None) -> str | None:
         """None when this start is what the profile calls for; else the reason.
         'not yet' reasons begin with 'waiting'."""
-        unit = self.unit_state()
+        unit, current_inv = self.unit_status()
         if unit in ("failed", "inactive"):
             return f"{DANTE_UNIT} is {unit}"
-        if self.invocation() != invocation:
+        if current_inv != invocation:
             return f"{DANTE_UNIT} restarted by itself"
         log = self.owner_log(invocation)
+        if log_out is not None:
+            log_out[:] = log
         fatal = [v for v in log if v.startswith(("FATAL", "NETERROR", "usb16x16-dante-start: REFUSED"))]
         if fatal:
             return fatal[0][:200]
@@ -3184,10 +3314,16 @@ class DanteApplier(Applier):
     def verify(self, target: dict, on_running=None) -> str | None:
         deadline = self.runner.now() + self.start_timeout
         invocation = ""
+        last_log: list[str] = []
         while True:
-            invocation = invocation or (self.invocation() if self.unit_state() == "active" else "")
-            reason = self.check_owner(target, invocation) if invocation else (
-                f"{DANTE_UNIT} is {self.unit_state()}" if self.unit_state() in ("failed", "inactive") else "waiting for the unit")
+            unit = ""
+            if not invocation:
+                unit, current_inv = self.unit_status()
+                invocation = current_inv if unit == "active" else ""
+            if invocation:
+                reason = self.check_owner(target, invocation, last_log)
+            else:
+                reason = f"{DANTE_UNIT} is {unit}" if unit in ("failed", "inactive") else "waiting for the unit"
             if reason is None:
                 break
             if not reason.startswith("waiting"):
@@ -3201,11 +3337,11 @@ class DanteApplier(Applier):
         settle_end = self.runner.now() + self.settle
         while self.runner.now() < settle_end:
             self.runner.sleep(self.poll)
-            reason = self.check_owner(target, invocation)
+            reason = self.check_owner(target, invocation, last_log)
             if reason:
                 return reason
         self.state.setdefault("startLines", {})[target["name"]] = [
-            v[:400] for v in self.owner_log(invocation) if v.startswith(("START ", "DSP loaded ", "DSPLIVE following ", "METERS publishing ", "NETSTART ", "USBLINK "))][:12]
+            v[:400] for v in last_log if v.startswith(("START ", "DSP loaded ", "DSPLIVE following ", "METERS publishing ", "NETSTART ", "USBLINK "))][:12]
         return None
 
     def apply(self, request: dict, rate_trigger: bool = False) -> dict:

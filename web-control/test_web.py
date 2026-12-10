@@ -3,6 +3,7 @@ readers, the request writer, and the HTTP surface (cross-site checks, security
 headers, auth pages, bind and TLS). Run from the repo root:
 python3 -m unittest web-control/test_web.py"""
 import base64
+import gzip
 import http.client
 import io
 import importlib.machinery
@@ -427,6 +428,7 @@ class ServerCase(unittest.TestCase):
         handler.presets = self.web.PresetStore(self.presets_dir)
         handler.auth = self.web.Authenticator(self.web.PasswordFile(auth))
         handler.tls = self.context is not None
+        self._orig_log_message = handler.log_message
         handler.log_message = lambda *args: None
         self.server = self.web.make_server("127.0.0.1", 0, self.context)
         self.port = self.server.server_address[1]
@@ -725,6 +727,209 @@ class TlsTests(ServerCase):
             plain.close()
         status, _, _ = self.call("GET", "/api/health", connection=self.https())
         self.assertEqual(status, 200, "the server is still serving")
+
+
+class Phase1WebTests(ServerCase):
+    """Phase 1 web backend optimizations: log filtering, ETag/gzip, HTTP tuning, collector caches."""
+
+    def setUp(self):
+        super().setUp()
+        self.web.Handler.log_message = self._orig_log_message
+        self.big_body = ("// static module\n" + "export const x = 1;\n" * 40).encode("utf-8")
+        (self.static / "big.mjs").write_bytes(self.big_body)
+        (self.static / "tiny.txt").write_text("hi")
+
+    def test_access_log_suppression_keeps_errors_and_apply_changes(self):
+        self.assertEqual(self.call("GET", "/api/health")[0], 200)
+        self.assertEqual(self.call("GET", "/api/meters")[0], 200)
+        self.assertEqual(self.call("GET", "/api/apply/status")[0], 200)
+        self.assertEqual(sys.stderr.getvalue(), "", "routine 200s on health/meters/apply-status are silent")
+
+        # 4xx on quiet endpoints must still be logged.
+        self.assertEqual(self.call("GET", "/api/meters", auth=False)[0], 401)
+        self.assertEqual(self.call("GET", "/api/apply/status", auth=False)[0], 401)
+        logged = sys.stderr.getvalue()
+        self.assertIn("/api/meters", logged)
+        self.assertIn("/api/apply/status", logged)
+
+        # State-changing /api/apply/* requests must still be logged.
+        sys.stderr.truncate(0)
+        sys.stderr.seek(0)
+        self.call("POST", "/api/apply/bundle", headers=CHANGE, body=b"{}")
+        self.assertIn("/api/apply/bundle", sys.stderr.getvalue())
+
+    def test_static_etag_304_and_gzip(self):
+        status, resp, data = self.call("GET", "/big.mjs")
+        self.assertEqual(status, 200)
+        self.assertEqual(data, self.big_body)
+        etag = resp.getheader("ETag")
+        self.assertTrue(etag)
+        self.assertEqual(resp.getheader("Vary"), "Accept-Encoding")
+        self.assertEqual(resp.getheader("Cache-Control"), "no-cache")
+        self.assertIsNone(resp.getheader("Content-Encoding"))
+
+        # Gzip when accepted.
+        status, resp, gz_data = self.call("GET", "/big.mjs", headers={"Accept-Encoding": "gzip, deflate"})
+        self.assertEqual(status, 200)
+        self.assertEqual(resp.getheader("Content-Encoding"), "gzip")
+        self.assertEqual(gzip.decompress(gz_data), self.big_body)
+        self.assertLess(len(gz_data), len(self.big_body))
+
+        # Tiny files (<256 B) are not gzipped.
+        status, resp, tiny_data = self.call("GET", "/tiny.txt", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(status, 200)
+        self.assertIsNone(resp.getheader("Content-Encoding"))
+        self.assertEqual(tiny_data, b"hi")
+
+        # Conditional 304 Not Modified over keep-alive.
+        conn = self.connection()
+        status, resp, body = self.call("GET", "/big.mjs", headers={"If-None-Match": etag}, connection=conn)
+        self.assertEqual((status, body), (304, b""))
+        self.assertEqual(resp.getheader("ETag"), etag)
+        self.assertEqual(resp.getheader("Vary"), "Accept-Encoding")
+        status2, _, _ = self.call("GET", "/tiny.txt", connection=conn)
+        self.assertEqual(status2, 200, "keep-alive stays clean after 304")
+        conn.close()
+
+        # File change invalidates cache.
+        new_body = b"export const x = 2;\n" * 30
+        target = self.static / "big.mjs"
+        info = target.stat()
+        target.write_bytes(new_body)
+        os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000))
+        status, resp, data = self.call("GET", "/big.mjs", headers={"If-None-Match": etag})
+        self.assertEqual(status, 200)
+        self.assertEqual(data, new_body)
+        self.assertNotEqual(resp.getheader("ETag"), etag)
+
+    def test_http_tuning_compact_json_and_cached_bytes(self):
+        self.assertEqual(self.server.request_queue_size, 32)
+        self.assertIsInstance(self.server, self.web.BoundedHTTPServer)
+
+        # Compact JSON on /api/health and /api/meters + cached bytes reuse.
+        status, _, health_raw = self.call("GET", "/api/health")
+        self.assertEqual(status, 200)
+        self.assertNotIn(b": ", health_raw)
+        b1 = self.web.Handler.collector.snapshot_json("operator", False)
+        b2 = self.web.Handler.collector.snapshot_json("operator", False)
+        self.assertIs(b1, b2)
+        b3 = self.web.Handler.collector.snapshot_json("monitor", True)
+        self.assertIsNot(b1, b3)
+
+        # /api/meters compact JSON bytes cache.
+        run_dir = Path(self.tmp.name) / "meters-run"
+        run_dir.mkdir()
+        self.web.METERS_FILE = run_dir / "meters"
+        self.web.METERS_FILE.write_text(METERS_TEXT)
+        self.web._stack["name"] = "aes67"
+        m1 = self.web.read_meters_json()
+        m2 = self.web.read_meters_json()
+        self.assertIs(m1, m2)
+        self.assertIn(b'"ok":true,"available":true', m1)
+
+        # Bounded connection semaphore drops cleanly when exhausted.
+        for _ in range(self.web.MAX_CONCURRENT_CONNECTIONS):
+            self.assertTrue(self.server._conn_sem.acquire(blocking=False))
+        try:
+            a, b = socket.socketpair()
+            try:
+                self.server.process_request(b, ("127.0.0.1", 0))
+                self.assertEqual(a.recv(64), b"")
+            finally:
+                a.close()
+        finally:
+            for _ in range(self.web.MAX_CONCURRENT_CONNECTIONS):
+                self.server._conn_sem.release()
+
+        # TCP_NODELAY set on accepted socket during Handler.setup (and OSError tolerated).
+        fake_sock = mock.MagicMock()
+        with mock.patch.object(self.web.BaseHTTPRequestHandler, "setup", return_value=None):
+            h = object.__new__(self.web.Handler)
+            h.request = fake_sock
+            h.setup()
+            fake_sock.setsockopt.assert_called_once_with(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+        s_pair = socket.socketpair()
+        try:
+            with mock.patch.object(self.web.BaseHTTPRequestHandler, "setup", return_value=None):
+                h2 = object.__new__(self.web.Handler)
+                h2.request = s_pair[0]
+                h2.setup()  # AF_UNIX raises OSError on TCP_NODELAY; must not raise
+        finally:
+            s_pair[0].close()
+            s_pair[1].close()
+
+    def test_collector_forks_thermal_throttled_and_stat_caches(self):
+        root = Path(self.tmp.name)
+        thermal = root / "temp"
+        thermal.write_text("47250\n")
+        self.web.THERMAL_PATH = thermal
+        self.web._stack["name"] = "aes67"
+        self.web.detect_stack = lambda: "aes67"
+        calls = []
+
+        def fake_run(argv, timeout=4.0):
+            calls.append(argv)
+            if argv[:2] == ["systemctl", "is-active"]:
+                return "\n".join(["active"] * (len(argv) - 2))
+            if argv == ["vcgencmd", "get_throttled"]:
+                return "throttled=0x0"
+            if argv == ["vcgencmd", "measure_temp"]:
+                return "temp=55.0'C"
+            return ""
+
+        self.web.run = fake_run
+        collector = self.web.Collector(self.static, self.presets_dir)
+        slow1 = collector.collect_slow()
+        self.assertEqual(slow1["system"]["tempC"], 47.25)
+        self.assertEqual(slow1["system"]["throttled"], "0x0")
+        self.assertFalse(slow1["system"]["throttledNow"])
+        # Single systemctl is-active batch call including APPLY_UNIT, no vcgencmd measure_temp.
+        self.assertEqual(len([c for c in calls if c[:2] == ["systemctl", "is-active"]]), 1)
+        self.assertIn(self.web.APPLY_UNIT, [c for c in calls if c[:2] == ["systemctl", "is-active"]][0])
+        self.assertNotIn(["vcgencmd", "measure_temp"], calls)
+        self.assertEqual(calls.count(["vcgencmd", "get_throttled"]), 1)
+
+        # Second poll within 30 s reuses throttled cache and still skips measure_temp.
+        slow2 = collector.collect_slow()
+        self.assertEqual(slow2["system"]["throttled"], "0x0")
+        self.assertEqual(calls.count(["vcgencmd", "get_throttled"]), 1)
+
+        # Missing thermal sysfs falls back to vcgencmd measure_temp.
+        thermal.unlink()
+        slow3 = collector.collect_slow()
+        self.assertEqual(slow3["system"]["tempC"], 55.0)
+        self.assertIn(["vcgencmd", "measure_temp"], calls)
+
+        # apply_state() stat cache avoids re-reading unchanged current.json.
+        current_path = self.spool / "state" / "current.json"
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        current_path.write_text(json.dumps({"state": "verifying", "updatedAt": now_iso}))
+        with mock.patch.object(self.web, "read_text", wraps=self.web.read_text) as rt:
+            s1 = self.web.apply_state()
+            s2 = self.web.apply_state()
+            self.assertTrue(s1["inFlight"])
+            self.assertEqual(s1, s2)
+            self.assertEqual(rt.call_count, 1)
+            info = current_path.stat()
+            current_path.write_text(json.dumps({"state": "done", "updatedAt": now_iso}))
+            os.utime(current_path, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000))
+            s3 = self.web.apply_state()
+            self.assertFalse(s3["inFlight"])
+            self.assertEqual(rt.call_count, 2)
+
+        # read_live_status() stat cache avoids re-reading unchanged dsp-live.status.
+        live_run = root / "live-run"
+        live_run.mkdir()
+        self.web.RUN_DIR = live_run
+        live_path = live_run / "dsp-live.status"
+        live_path.write_text('DSPLIVE gen=1 sha256=abc state=applied reason="" t_us=5\n')
+        with mock.patch.object(self.web, "read_text", wraps=self.web.read_text) as rt:
+            l1 = self.web.read_live_status()
+            l2 = self.web.read_live_status()
+            self.assertEqual(l1["gen"], 1)
+            self.assertEqual(l2["gen"], 1)
+            self.assertEqual(rt.call_count, 1)
 
 
 if __name__ == "__main__":

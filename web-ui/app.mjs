@@ -4,7 +4,7 @@
 // This file owns the state, the events and everything that talks to the
 // device. The tabs are drawn by the view-*.mjs modules, which are pure
 // (state in, HTML out); the testable logic is in the modules beside them.
-import { CHANNELS, createConfig, validateConfig, readPreset, setOutputRole, bandResponse, eqResponse } from './model.mjs';
+import { CHANNELS, createConfig, validateConfig, readPreset, setOutputRole, eqTrigTable, bandCurve } from './model.mjs';
 import { LAYOUTS, applyLayout, swapOutputs, applyCrossover, dragEqBand, EQ_RANGE_DB, blankConfig } from './workflows.mjs';
 import { resetBand } from './reset-band.mjs';
 import { getBus, applyBusLayout, setHeadphoneMode, setHeadphonePair, setHeadphoneMatrix, createHeadphoneBus, removeBus, setBusEqLink, setBusOutputs, speakerGroupSourceIds, addSpeakerSet, speakerSetSize, subShareChoices } from './buses.mjs';
@@ -13,17 +13,18 @@ import { polarityNote } from './crossover-notes.mjs';
 import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, deviceModeLabel, formatRate, deviceName, fetchLogs, systemFacts, browserStore, piStore, POLL_MS, requestProfile, fetchApplyStatus, applyFinished, applyLine, applyStepLabel, profileChoices, APPLY_POLL_MS, compileDraft, compileOtherRates, runningRate, monitorEngine, presetSummary, requestPreset, removePreset, userPresets, fetchMeters, METER_POLL_MS, liveState, requestLive, requestCommit, awaitReceipt, requestShutdown, requestReboot, requestRestartAudio, requestRestartClock, requestPtpTimestamps, requestBundle, requestPassword, fetchSupportBundle, stackTerms, statusCards, meterRows, preFaderBank, fetchMonitor, postMonitor, requestMonitorLimits, requestMonitorReference } from './backend.mjs';
 import { confirmDialog, passwordProblem, actionNote, bundlePath, BUNDLE_FILE } from './actions.mjs';
 import { reduceMonitor, Overlay, patchKeys, monitorValues, MonitorSender, setPatch, patchKey, soloPress, mutePress, setLabels, controlRoom, safetyNotes, clampLevel, clampTrim, clampMax,
-  monitorOffered, monitorKind, readGroups, saveGroups, addGroup, removeGroup, peakText, dbWords, MONITOR_POLL_MS, DRAG_DB_PER_PX, KEY_STEP_DB, BUTTON_STEP_DB, TRIM_STEP_DB } from './monitor.mjs';
+  monitorOffered, monitorKind, readGroups, saveGroups, addGroup, removeGroup, peakText, dbWords, ledRing, knobAngle, stateLine,
+  LEVEL_MIN, MONITOR_POLL_MS, DRAG_DB_PER_PX, KEY_STEP_DB, BUTTON_STEP_DB, TRIM_STEP_DB } from './monitor.mjs';
 import { controlRoomView, controlUnavailableView } from './view-control.mjs';
 import { pageRole, operatorRole, tabsShown, settleTab } from './role.mjs';
-import { LiveQueue } from './live.mjs';
+import { LiveQueue, LIVE_DEBOUNCE_MS } from './live.mjs';
 import { History } from './history.mjs';
 import { delaysFromDistances, parseDistance } from './align.mjs';
 import { MeterHold, levelPercent, FLOOR_DB } from './meter-hold.mjs';
 import { countChanges, changeBar } from './changes.mjs';
 import { readPrefs, savePrefs } from './prefs.mjs';
 import { presetSlug, storeName, nameProblem, presetRows } from './presets.mjs';
-import { esc, parseNumber, parseSend, msText } from './ui.mjs';
+import { esc, parseNumber, parseSend, msText, dbText } from './ui.mjs';
 import { statusView } from './view-status.mjs';
 import { outputsView, eqView, BAND_COLORS } from './view-outputs.mjs';
 import { routingView, crosspoint } from './view-routing.mjs';
@@ -54,6 +55,7 @@ let draftStoreName = null;
 const history = new History();
 let tab = 'status', ptab = 'outputs';
 let eqOpen = null, band = 0, eqDrag = null, eqObserver = null, eqClipboard = null, eqImport = null, nudgeKey = null;
+let eqGeom = null, eqGridKey = '', eqNodesCache = null, eqRaf = 0, eqReturnFocus = null;
 let align = {open: false, unit: 'm', text: [], preview: null, error: '', note: ''};
 let confirmResetAll = false, setDetail = null, chooser = null, exportState = null;
 // Processor > Speakers & headphones: the Add speaker set form while open.
@@ -105,9 +107,10 @@ let editedSinceLoad = false;
 // The Control Room (phase 3): the device's monitor as last read, the page's
 // own values ahead of the owner's, the sender for knob moves, and what is
 // open on the tab. None of it is part of the draft, a preset or undo.
-let monitor = null, monitorReading = false, crModel = null;
+let monitor = null, monitorReading = false, crModel = null, lastMonitorFp = '';
 const overlay = new Overlay();
-let crKeys = false, crRefOpen = {}, crGroups = readGroups(), crGroupEdit = null, knobDrag = null;
+let crKeys = false, crRefOpen = {}, crGroups = readGroups(), crGroupEdit = null, knobDrag = null, stepHold = null, suppressStepClick = false;
+let meterCache = null;
 // What the Level safety and Clock timestamps panels say after their last request; null for nothing.
 let safetyNote = null, ptpTsNote = null;
 const sender = new MonitorSender({
@@ -138,6 +141,7 @@ let toastTimer;
 function toast(message) { const node = $('#toast'); node.textContent = message; node.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => node.classList.remove('show'), 5000); }
 
 const liveQueue = new LiveQueue({
+  delayMs: 0,
   send: async ({artifact, sha256, expectedProfile, expectedLiveSha256}) => {
     const result = await requestLive(artifact, expectedProfile, expectedLiveSha256);
     liveLastSent = sha256;
@@ -179,22 +183,37 @@ const effectiveLive = () => health ? gate(liveState(health, draftShapeKey, draft
 // Apply, a live edit and Keep, read from the last health.
 const monitorFlag = () => monitorEngine(health);
 
-/** Every edit: compile in the fixed shape and, when the running preset has
- *  the same shape, hand the numbers to the engine through the queue. */
-async function scheduleLive() {
+let liveCompileTimer = null, liveCompileSeq = 0;
+
+function cancelLiveCompile() {
+  if (liveCompileTimer !== null) { clearTimeout(liveCompileTimer); liveCompileTimer = null; }
+  liveCompileSeq += 1;
+}
+
+/** Every edit: debounce before compiling in the fixed shape and, when the
+ *  running preset has the same shape, hand the numbers to the engine through the queue. */
+function scheduleLive() {
+  cancelLiveCompile();
   if (!health || !operatorRole(role)) return;
   if (gate(liveState(health, null)).state !== 'live') { liveQueue.cancel(); return; }
-  let compiled;
-  // At the rate the engine runs: an artifact for another rate is refused by it.
-  try { validateConfig(config); compiled = await compileDraft(config, undefined, {rate: runningRate(health), monitor: monitorFlag()}); }
-  catch (e) { liveLine = `Not sent to the device: ${e.message}`; renderBar(); return; }
-  draftShapeKey = compiled.shapeKey; draftPlainShapeKey = compiled.plainShapeKey;
-  const state = effectiveLive();
-  renderBar();
-  if (state.state !== 'live') { liveQueue.cancel(); return; }
-  const sha256 = compiled.sha256;
-  if (sha256 === (liveLastSent || state.liveSha256)) return;
-  liveQueue.submit({artifact: compiled.artifact, sha256, expectedProfile: state.profile, expectedLiveSha256: liveLastSent || state.liveSha256});
+  const seq = liveCompileSeq;
+  liveCompileTimer = setTimeout(async () => {
+    liveCompileTimer = null;
+    if (!health || !operatorRole(role) || seq !== liveCompileSeq) return;
+    if (gate(liveState(health, null)).state !== 'live') { liveQueue.cancel(); return; }
+    let compiled;
+    // At the rate the engine runs: an artifact for another rate is refused by it.
+    try { validateConfig(config); compiled = await compileDraft(config, undefined, {rate: runningRate(health), monitor: monitorFlag()}); }
+    catch (e) { if (seq === liveCompileSeq) { liveLine = `Not sent to the device: ${e.message}`; renderBar(); } return; }
+    if (seq !== liveCompileSeq) return;
+    draftShapeKey = compiled.shapeKey; draftPlainShapeKey = compiled.plainShapeKey;
+    const state = effectiveLive();
+    renderBar();
+    if (state.state !== 'live') { liveQueue.cancel(); return; }
+    const sha256 = compiled.sha256;
+    if (sha256 === (liveLastSent || state.liveSha256)) return;
+    liveQueue.submit({artifact: compiled.artifact, sha256, expectedProfile: state.profile, expectedLiveSha256: liveLastSent || state.liveSha256});
+  }, LIVE_DEBOUNCE_MS);
 }
 
 function markDraft() { editedSinceLoad = true; liveAnsweredForeign = null; scheduleLive(); }
@@ -219,7 +238,7 @@ function adopt(document, {asBaseline = true, isFresh = false, from = null} = {})
   config = normalise(document);
   draftStoreName = from;
   if (asBaseline) baseline = clone(config);
-  fresh = isFresh; history.clear(); draftShapeKey = null; draftPlainShapeKey = null; liveQueue.cancel();
+  fresh = isFresh; history.clear(); draftShapeKey = null; draftPlainShapeKey = null; cancelLiveCompile(); liveQueue.cancel();
   eqOpen = null; band = 0; eqImport = null; chooser = null; setDetail = null; addSet = null; route = {row: null, col: null};
   align = {...align, open: false, text: [], preview: null, error: '', note: ''};
 }
@@ -289,6 +308,7 @@ function ask({title, text = '', input = null, ok = 'OK', danger = false, validat
     dialog.addEventListener('cancel', () => answer(null), {once: true});
     dialog.showModal();
     if (field) { field.focus(); field.select(); }
+    else if (danger) dialog.querySelector('button[value="cancel"]')?.focus();
   });
 }
 
@@ -406,7 +426,7 @@ async function discardChanges() {
   const before = clone(config);
   config = clone(baseline);
   if (JSON.stringify(before) !== JSON.stringify(config)) history.record(before);
-  draftShapeKey = null; draftPlainShapeKey = null; liveQueue.cancel();
+  draftShapeKey = null; draftPlainShapeKey = null; cancelLiveCompile(); liveQueue.cancel();
   if (state?.previewing) {
     applyBusy = true; render();
     try { await requestLive(null, state.profile, state.liveSha256); liveLastSent = state.installedSha256; began(); }
@@ -701,15 +721,25 @@ function rowsNow() {
 
 function meterNote() { return health ? (meterAbsence(health) || 'No level data.') : 'Not connected: no levels to show.'; }
 
+function filterLogState() {
+  const lines = (logLive[logService] || '').split(/\r?\n/).filter(Boolean);
+  const q = logQuery.toLowerCase();
+  const shown = q ? lines.filter(line => line.toLowerCase().includes(q)) : lines;
+  return {
+    logShown: !health ? 'Not connected: the logs are read from the device.' : !lines.length ? 'Nothing read yet.' : shown.length ? shown.join('\n') : 'No line contains that text.',
+    logCount: lines.length ? `${shown.length} of ${lines.length} lines` : '',
+  };
+}
+
 function viewState() {
   const choices = profileChoices(health), status = applyStatus || health?.apply || null, current = status?.current;
-  const lines = (logLive[logService] || '').split(/\r?\n/).filter(Boolean), shown = lines.filter(line => line.toLowerCase().includes(logQuery.toLowerCase()));
+  const {logShown, logCount} = filterLogState();
   const main = config.buses.find(bus => bus.kind === 'speakers'), free = config.outputs.filter(o => o.busId === null).length;
   const mainSubs = main ? main.outputIds.filter(i => config.outputs[i].role === 'sub').length : 0;
   return {
     addSet, addSetLayouts: addSet ? addSetLayouts() : [], mainSubs, setsSwitchable: !health || monitorFlag(),
     chooserNotes: chooser?.mode === 'layout' ? chooserNotes(chooser.layoutId) : [],
-    config, health, connected: Boolean(health), dante: health?.stack === 'dante', changes: changes(),
+    config, health, connected: Boolean(health), dante: health?.stack === 'dante', changes: changes(), rate: runningRate(health),
     cards: statusCards(health), rows: meterRows(meterBody), meterNote: meterNote(),
     meterCaption: 'Peak level over the last 50 ms, with a peak hold. A clip light stays on until it is cleared.',
     eqOpen, band, eqClipboard, eqImport, align, confirmResetAll, headphoneIds: headphoneIds(),
@@ -723,8 +753,8 @@ function viewState() {
     outage: terms().outage, presetRows: rowsNow(), editing: draftStoreName,
     applyLine: applyLine(status), applySteps: (current?.steps || []).map(step => ({ok: step.ok, detail: step.detail, label: applyStepLabel(step.name, current.stack || terms().stack)})),
     logServices: terms().logs, logService, logQuery, logBusy, logText: logLive[logService],
-    logShown: !health ? 'Not connected: the logs are read from the device.' : !lines.length ? 'Nothing read yet.' : shown.length ? shown.join('\n') : 'No line contains that text.',
-    logCount: lines.length ? `${shown.length} of ${lines.length} lines` : '',
+    logShown,
+    logCount,
   };
 }
 
@@ -747,6 +777,9 @@ function focusKey(el) {
   if (!el || el === document.body) return null;
   const d = el.dataset || {};
   if (d.k) return {k: d.k, start: el.selectionStart ?? null, end: el.selectionEnd ?? null};
+  if (d.f) return {f: d.f, i: d.i ?? ''};
+  if (d.m) return {m: d.m, v: d.v ?? '', start: el.selectionStart ?? null, end: el.selectionEnd ?? null};
+  if (d.ptab) return {ptab: d.ptab};
   if (d.act) return {act: d.act, v: d.v ?? '', i: d.i ?? ''};
   if (d.eqNode !== undefined) return {node: d.eqNode};
   return el.id ? {id: el.id} : null;
@@ -756,6 +789,9 @@ function refocus(key) {
   // The EQ editor is a pop-up outside the view; a control in either can hold the keyboard.
   const view = $('#eq-dialog').open ? $('#eq-dialog') : $('#view');
   const el = key.k ? [...view.querySelectorAll('[data-k]')].find(node => node.dataset.k === key.k)
+    : key.f ? [...view.querySelectorAll('[data-f]')].find(node => node.dataset.f === key.f && (node.dataset.i ?? '') === key.i)
+    : key.m ? [...view.querySelectorAll('[data-m]')].find(node => node.dataset.m === key.m && (node.dataset.v ?? '') === key.v)
+    : key.ptab ? [...view.querySelectorAll('[data-ptab]')].find(node => node.dataset.ptab === key.ptab)
     : key.act ? [...view.querySelectorAll('[data-act]')].find(node => node.dataset.act === key.act && (node.dataset.v ?? '') === key.v && (node.dataset.i ?? '') === key.i)
     : key.node !== undefined ? view.querySelector(`[data-eq-node="${key.node}"]`) : document.getElementById(key.id);
   if (!el || el.disabled) return;
@@ -768,6 +804,9 @@ function render() {
   tab = settleTab(role, tab);
   endEqDrag(true);
   eqObserver?.disconnect();
+  if (eqRaf) { cancelAnimationFrame(eqRaf); eqRaf = 0; }
+  eqGeom = null; eqGridKey = ''; eqNodesCache = null;
+  meterCache = null;
   const key = $('#view').contains(document.activeElement) || $('#eq-dialog').contains(document.activeElement) ? focusKey(document.activeElement) : null;
   const S = viewState();
   document.body.classList.toggle('big', prefs.big);
@@ -777,18 +816,22 @@ function render() {
   else { view.dataset.tab = tab; view.innerHTML = tab === 'status' ? statusView(S) : tab === 'system' ? systemView(S) : processorView(S); }
   // The EQ editor opens over the page, large, as a pop-up.
   const eqDialog = $('#eq-dialog');
+  const wasEqOpen = eqDialog.open;
   if (tab === 'processor' && !chooser && ptab === 'outputs' && eqOpen !== null) {
     eqDialog.innerHTML = eqView(S);
     if (!eqDialog.open) eqDialog.showModal();
+    eqNodesCache = [...eqDialog.querySelectorAll('[data-eq-node]')];
     drawEq();
-    eqObserver = new ResizeObserver(drawEq);
+    eqObserver = new ResizeObserver(entries => { readEqGeometry(entries[0]?.contentRect); drawEq(); });
     eqObserver.observe($('#eq-display'));
   } else {
     eqOpen = null;
     if (eqDialog.open) eqDialog.close();
     eqDialog.innerHTML = '';
   }
-  refocus(key);
+  const nextKey = wasEqOpen && eqOpen === null && eqReturnFocus ? eqReturnFocus : key;
+  if (eqOpen === null) eqReturnFocus = null;
+  refocus(nextKey);
   renderChrome();
   drawMeters(true);
 }
@@ -910,6 +953,12 @@ function patchActions(node, html) {
 // it was written under. The tab is redrawn in place (morph), so a knob being
 // dragged or a field being typed in keeps its element and its focus.
 
+function monitorFingerprint() {
+  if (!monitor) return 'none';
+  if (!monitor.available) return `off:${monitor.reason}:${JSON.stringify(monitor.limits)}`;
+  return JSON.stringify([monitor.limits, monitor.sets, monitor.effective, [...overlay.entries.entries()].map(([k, e]) => [k, e.value])]);
+}
+
 async function refreshMonitor() {
   if (!health || monitorReading) return;
   monitorReading = true;
@@ -923,7 +972,8 @@ async function refreshMonitor() {
   if (tab === 'control') {
     // The monitor role has nowhere else to go: the tab says it is not available.
     if (monitor && !monitor.available && operatorRole(role)) { toast(`The Control Room is not available: ${monitor.reason || 'the device did not say why'}`); tab = 'status'; render(); }
-    else renderControl();
+    else if (knobDrag?.moved) return;
+    else if (monitorFingerprint() !== lastMonitorFp || $('#view').dataset.tab !== 'control') renderControl();
   } else if (tab === 'system') renderLive();
 }
 setInterval(() => { if (tab === 'control' && monitorOffered(health) && !document.hidden) refreshMonitor(); }, MONITOR_POLL_MS);
@@ -944,6 +994,8 @@ function controlHtml() {
 
 function renderControl() {
   if (tab !== 'control') return;
+  meterCache = null;
+  lastMonitorFp = monitorFingerprint();
   const view = $('#view'), html = controlHtml();
   if (view.dataset.tab !== 'control') { view.dataset.tab = 'control'; view.innerHTML = html; }
   else { const t = document.createElement('template'); t.innerHTML = html; morphChildren(view, t.content); }
@@ -977,40 +1029,59 @@ function applyVars(root) {
   for (const el of root.querySelectorAll('[data-x]')) { el.style.setProperty('--x', `${el.dataset.x}%`); el.style.setProperty('--y', `${el.dataset.y}%`); }
 }
 
-function drawControlMeters(bank, pre = null) {
-  const paint = (el, ch) => {
-    if (!el) return;
-    el.style.setProperty('--level', `${ch ? levelPercent(ch.peak) : 0}%`);
-    el.style.setProperty('--hold', `${ch ? levelPercent(ch.hold) : 0}%`);
-    el.classList.toggle('held', Boolean(ch) && ch.hold > FLOOR_DB);
-    el.classList.toggle('no-data', !bank);
+function buildControlMeterCache() {
+  return {
+    tab: 'control',
+    cards: crModel.cards.map(c => ({
+      key: c.key,
+      peakEl: document.getElementById(`crp-${c.key}`),
+      peakText: null,
+      outputs: c.outputs.map(o => ({
+        n: o.n,
+        el: document.getElementById(`crm-${c.key}-${o.n}`),
+        clipEl: document.getElementById(`cro-${c.key}-${o.n}`),
+        level: null, hold: null, held: null, noData: null, clipped: null,
+      })),
+    })),
+    rooms: crModel.rooms.flatMap(r => [...r.tiles, ...r.loose].map(t => ({
+      n: t.n, el: document.getElementById(`crt-${r.id}-${t.n}`),
+      level: null, hold: null, held: null, noData: null,
+    }))),
+    setSwitch: crModel.setSwitch.filter(s => s.meter).map(s => ({
+      el: document.getElementById(`crs-${s.id}`),
+      outs: monitor.sets.find(set => set.id === s.id)?.outputs || [],
+      level: null, hold: null, held: null, noData: null,
+    })),
+    clipsBtns: [...document.querySelectorAll('[data-clips]')],
+    anyClip: null,
   };
-  for (const c of crModel.cards) {
+}
+
+function drawControlMeters(bank, pre = null) {
+  if (meterCache?.tab !== 'control') meterCache = buildControlMeterCache();
+  const cache = meterCache;
+  for (const c of cache.cards) {
     let peak = -Infinity;
     for (const o of c.outputs) {
       const ch = bank?.[o.n];
-      paint(document.getElementById(`crm-${c.key}-${o.n}`), ch);
-      document.getElementById(`cro-${c.key}-${o.n}`)?.classList.toggle('on', Boolean(ch?.clip));
+      patchMeter(o, ch, !bank);
       if (ch) peak = Math.max(peak, ch.peak);
     }
-    const line = document.getElementById(`crp-${c.key}`), text = peakText(bank ? peak : null);
-    if (line && line.textContent !== text) line.textContent = text;
+    const text = peakText(bank ? peak : null);
+    if (c.peakEl && c.peakText !== text) { c.peakText = text; c.peakEl.textContent = text; }
   }
   // The overview's tiles: the tap the Pre / Post switch picked (post without one).
   const tiles = crModel.overviewPre ? pre : bank;
-  for (const r of crModel.rooms) for (const t of [...r.tiles, ...r.loose]) {
-    const el = document.getElementById(`crt-${r.id}-${t.n}`);
-    paint(el, tiles?.[t.n]);
-    el?.classList.toggle('no-data', !tiles);
-  }
-  for (const s of crModel.setSwitch) {
-    if (!s.meter) continue;
-    const outs = monitor.sets.find(set => set.id === s.id)?.outputs || [];
-    const loud = bank ? Math.max(FLOOR_DB, ...outs.map(o => bank[o.n]?.peak ?? FLOOR_DB)) : null;
-    paint(document.getElementById(`crs-${s.id}`), loud === null ? null : {peak: loud, hold: FLOOR_DB});
+  for (const t of cache.rooms) patchMeter(t, tiles?.[t.n], !tiles);
+  for (const s of cache.setSwitch) {
+    const loud = bank ? Math.max(FLOOR_DB, ...s.outs.map(o => bank[o.n]?.peak ?? FLOOR_DB)) : null;
+    patchMeter(s, loud === null ? null : {peak: loud, hold: FLOOR_DB}, !bank);
   }
   const anyClip = holds['to-network'].anyClip;
-  for (const button of document.querySelectorAll('[data-clips]')) button.hidden = !anyClip;
+  if (cache.anyClip !== anyClip) {
+    cache.anyClip = anyClip;
+    for (const button of cache.clipsBtns) button.hidden = !anyClip;
+  }
 }
 
 const cardOf = key => crModel?.cards.find(c => c.key === key) || null;
@@ -1139,7 +1210,12 @@ function controlKey(event, typing) {
   if (!crModel || document.querySelector('dialog[open]')) return false;
   const arrow = {ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1}[event.key];
   const knob = event.target.closest?.('[data-knob]');
-  if (knob && arrow) { event.preventDefault(); const c = cardOf(knob.dataset.knob); setLevel(c, c.level + arrow * KEY_STEP_DB); return true; }
+  if (knob) {
+    const c = cardOf(knob.dataset.knob);
+    if (arrow) { event.preventDefault(); setLevel(c, c.level + arrow * KEY_STEP_DB); return true; }
+    if (event.key === 'PageUp' || event.key === 'PageDown') { event.preventDefault(); setLevel(c, c.level + (event.key === 'PageUp' ? 3 : -3)); return true; }
+    if (event.key === 'Home') { event.preventDefault(); setLevel(c, LEVEL_MIN); return true; }
+  }
   const focus = document.activeElement;
   if (typing || event.metaKey || event.ctrlKey || event.altKey || !(focus === document.body || $('#view').contains(focus))) return false;
   const first = crModel.cards[0], k = event.key;
@@ -1159,7 +1235,33 @@ function controlKey(event, typing) {
   return hit;
 }
 
-// The knob: 0.25 dB a pixel while dragged, the last value sent on release.
+function patchDraggedCard(drag) {
+  drag.raf = 0;
+  const c = cardOf(drag.key);
+  if (!c) return;
+  const level = drag.level, angle = knobAngle(level);
+  drag.node.dataset.rot = String(angle);
+  drag.node.style.setProperty('--rot', `${angle}deg`);
+  drag.node.setAttribute('aria-valuenow', String(level));
+  drag.node.setAttribute('aria-valuetext', dbWords(level));
+  if (drag.levelEl && drag.levelEl !== document.activeElement) drag.levelEl.value = dbWords(level);
+  if (drag.stateEl) {
+    const st = stateLine({playing: c.playing, mute: c.mute, dim: c.dim, level, dimDb: c.dimDb, ref: c.ref, note: c.note});
+    drag.stateEl.textContent = st.text;
+    drag.stateEl.className = `cr-state${st.tone ? ` tone-${st.tone}` : ''}`;
+  }
+  if (drag.ledEls?.length) {
+    const leds = ledRing(level, {maxDb: c.maxDb, ref: c.ref, dim: c.dim, mute: c.mute});
+    for (let k = 0; k < drag.ledEls.length; k += 1) drag.ledEls[k].className = `led${leds[k] ? ` ${leds[k]}` : ''}`;
+  }
+  if (c.trims && drag.trimEls?.length) {
+    c.trims.forEach((s, idx) => {
+      if (drag.trimEls[idx]) drag.trimEls[idx].textContent = `plays at ${dbWords(level + s.trim)}`;
+    });
+  }
+}
+
+// The knob: 0.25 dB a pixel while dragged (past a 5 px dead-zone), the last value sent on release.
 document.addEventListener('pointerdown', event => {
   const node = event.target.closest?.('[data-knob]');
   if (!node || event.button !== 0 || tab !== 'control') return;
@@ -1167,64 +1269,191 @@ document.addEventListener('pointerdown', event => {
   if (!c) return;
   event.preventDefault();
   node.focus({preventScroll: true});
-  knobDrag = {key: c.key, y0: event.clientY, v0: c.level, pointerId: event.pointerId, node};
+  const cardEl = document.getElementById(`cr-card-${c.key}`);
+  knobDrag = {
+    key: c.key, x0: event.clientX, y0: event.clientY, v0: c.level, level: c.level, moved: false,
+    pointerId: event.pointerId, node, raf: 0,
+    levelEl: cardEl?.querySelector('.cr-level') || null,
+    stateEl: cardEl?.querySelector('.cr-state') || null,
+    ledEls: cardEl ? [...cardEl.querySelectorAll('.cr-ring .led')] : [],
+    trimEls: cardEl ? [...cardEl.querySelectorAll('.cr-trim-name .muted')] : [],
+  };
   node.setPointerCapture(event.pointerId);
 });
 document.addEventListener('pointermove', event => {
   if (!knobDrag || event.pointerId !== knobDrag.pointerId) return;
-  setLevel(cardOf(knobDrag.key), knobDrag.v0 + (knobDrag.y0 - event.clientY) * DRAG_DB_PER_PX, {immediate: false});
+  if (!knobDrag.moved) {
+    if (Math.hypot(event.clientX - knobDrag.x0, event.clientY - knobDrag.y0) < 5) return;
+    knobDrag.moved = true;
+    knobDrag.y0 = event.clientY;
+  }
+  const c = cardOf(knobDrag.key);
+  if (!c) return;
+  const level = clampLevel(knobDrag.v0 + (knobDrag.y0 - event.clientY) * DRAG_DB_PER_PX, c.maxDb);
+  if (level === knobDrag.level) return;
+  knobDrag.level = level;
+  c.level = level;
+  const body = setPatch(c.ids, {levelDb: level});
+  if (sender.submit(patchKey(body), body, {immediate: false})) {
+    for (const [key, value] of Object.entries(patchKeys(body))) overlay.set(key, value);
+  }
+  if (!knobDrag.raf) knobDrag.raf = requestAnimationFrame(() => { if (knobDrag) patchDraggedCard(knobDrag); });
 });
 function endKnob(event) {
   if (!knobDrag || (event && event.pointerId !== knobDrag.pointerId)) return;
   const drag = knobDrag; knobDrag = null;
+  if (drag.raf) cancelAnimationFrame(drag.raf);
   if (drag.node.hasPointerCapture?.(drag.pointerId)) drag.node.releasePointerCapture(drag.pointerId);
-  const c = cardOf(drag.key);
-  if (c) change(setPatch(c.ids, {levelDb: c.level}), {immediate: true});
+  if (drag.moved) {
+    const c = cardOf(drag.key);
+    if (c) change(setPatch(c.ids, {levelDb: drag.level}), {immediate: true});
+  }
 }
 document.addEventListener('pointerup', endKnob);
 document.addEventListener('pointercancel', endKnob);
 window.addEventListener('blur', () => endKnob());
+
+// Press-and-hold auto-repeat on Control Room −/+ step buttons (350 ms delay, 80 ms repeat).
+function clearStepHold() {
+  if (!stepHold) return;
+  clearTimeout(stepHold.delayTimer);
+  clearInterval(stepHold.repeatTimer);
+  const repeated = stepHold.repeated;
+  stepHold = null;
+  if (repeated) {
+    suppressStepClick = true;
+    setTimeout(() => { suppressStepClick = false; }, 0);
+  }
+}
+function runStepHold(spec) {
+  const [op, a, b] = spec.split(';');
+  const dir = Number(b);
+  if (!monitor?.available || !crModel) { clearStepHold(); return; }
+  if (op === 'step') {
+    const c = cardOf(a);
+    if (!c) { clearStepHold(); return; }
+    const next = clampLevel(c.level + dir * BUTTON_STEP_DB, c.maxDb);
+    if (next !== c.level) setLevel(c, next, {immediate: false});
+  } else if (op === 'trim-step') {
+    const values = monitorValues(monitor, overlay);
+    const cur = values.sets[a]?.trimDb;
+    if (cur === undefined) { clearStepHold(); return; }
+    const next = clampTrim(cur + dir * TRIM_STEP_DB);
+    if (next !== cur) change({set: a, trimDb: next}, {immediate: false});
+  }
+}
+document.addEventListener('pointerdown', event => {
+  const btn = event.target.closest?.('[data-cr]');
+  if (!btn || event.button !== 0 || tab !== 'control' || btn.disabled) return;
+  const spec = btn.dataset.cr;
+  if (!spec.startsWith('step;') && !spec.startsWith('trim-step;')) return;
+  clearStepHold();
+  const hold = {btn, spec, pointerId: event.pointerId, repeated: false, delayTimer: 0, repeatTimer: 0};
+  stepHold = hold;
+  hold.delayTimer = setTimeout(() => {
+    if (stepHold !== hold) return;
+    hold.repeated = true;
+    runStepHold(spec);
+    hold.repeatTimer = setInterval(() => {
+      if (stepHold === hold) runStepHold(spec);
+    }, 80);
+  }, 350);
+});
+for (const type of ['pointerup', 'pointercancel']) {
+  document.addEventListener(type, event => {
+    if (stepHold && event.pointerId === stepHold.pointerId) clearStepHold();
+  }, true);
+}
+document.addEventListener('pointerleave', event => {
+  if (stepHold && event.target === stepHold.btn) clearStepHold();
+}, true);
+window.addEventListener('blur', clearStepHold);
 
 // ----------------------------------------------------------------- meters
 
 /** The last window if the taps answered within 1.5 s, else nothing. */
 function freshMeters() { return meterShown && performance.now() - meterAt < 1500 ? meterShown : null; }
 function freshPre() { return freshMeters() ? preShown : null; }
+const meterFrac = db => Math.round(levelPercent(db) * 10) / 1000;
+
+function patchMeter(entry, ch, noData, clipClass = 'on') {
+  const el = entry.el;
+  if (!el) return;
+  const level = ch ? meterFrac(ch.peak) : 0;
+  const hold = ch ? meterFrac(ch.hold) : 0;
+  const held = Boolean(ch) && ch.hold > FLOOR_DB;
+  if (entry.level !== level) { entry.level = level; el.style.setProperty('--level', level); }
+  if (entry.hold !== hold) { entry.hold = hold; el.style.setProperty('--hold', hold); }
+  if (entry.held !== held) { entry.held = held; el.classList.toggle('held', held); }
+  if (noData !== null && entry.noData !== noData) { entry.noData = noData; el.classList.toggle('no-data', noData); }
+  if (entry.clipEl) {
+    const clipped = Boolean(ch?.clip);
+    if (entry.clipped !== clipped) { entry.clipped = clipped; entry.clipEl.classList.toggle(clipClass, clipped); }
+  }
+}
+
+function buildStatusMeterCache() {
+  return {
+    tab: 'status',
+    rows: Object.keys(holds).map(id => ({
+      id,
+      bars: document.getElementById(`sm-${id}-bars`),
+      none: document.getElementById(`sm-${id}-none`),
+      hasBank: null,
+      noneText: null,
+      items: Array.from({length: CHANNELS}, (_, i) => ({
+        el: document.getElementById(`sm-${id}-${i}`),
+        clipEl: document.getElementById(`sm-${id}-c${i}`),
+        level: null, hold: null, held: null, noData: null, clipped: null,
+      })),
+    })),
+    clear: $('#clear-clips'),
+    anyClip: null,
+  };
+}
+
+function buildOutputsMeterCache() {
+  return {
+    tab: 'outputs',
+    items: Array.from({length: CHANNELS}, (_, i) => {
+      const el = document.getElementById(`om-${i}`);
+      return {el, clipEl: el, level: null, hold: null, held: null, noData: null, clipped: null};
+    }),
+  };
+}
 
 function drawMeters(force = false) {
   if (document.hidden) return;
   const live = freshMeters();
   if (tab === 'status') {
+    if (meterCache?.tab !== 'status') meterCache = buildStatusMeterCache();
+    const cache = meterCache;
     let anyClip = false;
-    for (const id of Object.keys(holds)) {
-      const bars = document.getElementById(`sm-${id}-bars`), none = document.getElementById(`sm-${id}-none`);
-      if (!bars) return;
-      const bank = live?.[id];
-      bars.hidden = !bank; none.hidden = Boolean(bank);
-      if (!bank) { if (force) none.textContent = live ? 'No level data for this direction.' : meterNote(); continue; }
-      bank.forEach((channel, i) => {
-        const bar = document.getElementById(`sm-${id}-${i}`);
-        bar.style.setProperty('--level', `${levelPercent(channel.peak)}%`);
-        bar.style.setProperty('--hold', `${levelPercent(channel.hold)}%`);
-        bar.classList.toggle('held', channel.hold > FLOOR_DB);
-        document.getElementById(`sm-${id}-c${i}`).classList.toggle('on', channel.clip);
+    for (const row of cache.rows) {
+      if (!row.bars) return;
+      const bank = live?.[row.id];
+      const hasBank = Boolean(bank);
+      if (row.hasBank !== hasBank) { row.hasBank = hasBank; row.bars.hidden = !hasBank; row.none.hidden = hasBank; }
+      if (!bank) {
+        if (force) {
+          const text = live ? 'No level data for this direction.' : meterNote();
+          if (row.noneText !== text) { row.noneText = text; row.none.textContent = text; }
+        }
+        continue;
+      }
+      for (let i = 0; i < bank.length; i += 1) {
+        const channel = bank[i];
+        patchMeter(row.items[i], channel, null);
         anyClip ||= channel.clip;
-      });
+      }
     }
-    const clear = $('#clear-clips'); if (clear) clear.hidden = !anyClip;
+    if (cache.clear && cache.anyClip !== anyClip) { cache.anyClip = anyClip; cache.clear.hidden = !anyClip; }
   } else if (tab === 'control' && crModel) {
     drawControlMeters(live?.['to-network'] || null, freshPre());
   } else if (tab === 'processor' && ptab === 'outputs' && !chooser) {
+    if (meterCache?.tab !== 'outputs') meterCache = buildOutputsMeterCache();
     const bank = live?.['to-network'];
-    for (let i = 0; i < CHANNELS; i += 1) {
-      const meter = document.getElementById(`om-${i}`);
-      if (!meter) continue;
-      meter.style.setProperty('--level', `${bank ? levelPercent(bank[i].peak) : 0}%`);
-      meter.style.setProperty('--hold', `${bank ? levelPercent(bank[i].hold) : 0}%`);
-      meter.classList.toggle('held', Boolean(bank) && bank[i].hold > FLOOR_DB);
-      meter.classList.toggle('clip', Boolean(bank?.[i].clip));
-      meter.classList.toggle('no-data', !bank);
-    }
+    for (let i = 0; i < CHANNELS; i += 1) patchMeter(meterCache.items[i], bank?.[i] || null, !bank, 'clip');
   }
 }
 
@@ -1246,34 +1475,81 @@ async function pollMeters() {
       preShown = pre ? preHold.update(pre, now) : null;
       // The switch is drawn only while the tap is there: redraw when it comes or goes.
       if (hadPre !== Boolean(preShown) && tab === 'control') renderControl();
+      requestAnimationFrame(() => drawMeters());
     }
   } finally { meterBusy = false; }
 }
-setInterval(() => { pollMeters(); const had = Boolean(meterShown); if (had && !freshMeters()) meterShown = null; drawMeters(had && !meterShown); }, METER_POLL_MS);
+setInterval(() => {
+  pollMeters();
+  const had = Boolean(meterShown);
+  if (had && !freshMeters()) {
+    meterShown = null;
+    requestAnimationFrame(() => drawMeters(true));
+  }
+}, METER_POLL_MS);
 
 // --------------------------------------------------------------- EQ editor
 
-function eqGeometry() {
-  const rect = $('#eq-display').getBoundingClientRect();
-  const width = rect.width || 600, height = rect.height || 300;
-  return {width, height, left: 34, top: 14, plotWidth: width - 48, plotHeight: height - 40};
+function readEqGeometry(box) {
+  const rect = box || $('#eq-display')?.getBoundingClientRect();
+  const width = rect?.width || 600, height = rect?.height || 300;
+  eqGeom = {width, height, left: 34, top: 14, plotWidth: width - 48, plotHeight: height - 40};
+  return eqGeom;
 }
 const eqEditable = () => eqOpen !== null && !config.eqBypass && config.outputs[eqOpen].eqEnabled;
 
+function scheduleDrawEq() {
+  if (eqRaf) return;
+  eqRaf = requestAnimationFrame(() => { eqRaf = 0; drawEq(); });
+}
+
 function drawEq() {
-  if (eqOpen === null || !$('#eq-display')) return;
-  const o = config.outputs[eqOpen], {width, height, left, top, plotWidth, plotHeight} = eqGeometry();
-  const x = f => left + Math.log10(f / 20) / 3 * plotWidth, y = g => top + plotHeight / 2 - Math.max(-EQ_RANGE_DB, Math.min(EQ_RANGE_DB, g)) * plotHeight / (EQ_RANGE_DB * 2);
-  const bypassAll = Boolean(config.eqBypass), editable = eqEditable();
-  const grid = [-EQ_RANGE_DB, -EQ_RANGE_DB / 2, 0, EQ_RANGE_DB / 2, EQ_RANGE_DB].map(g => `<line x1="${left}" y1="${y(g)}" x2="${x(20000)}" y2="${y(g)}" class="${g === 0 ? 'eq-zero' : 'eq-grid'}"/><text x="4" y="${y(g) + 4}" class="eq-label">${g > 0 ? '+' : ''}${g}</text>`).join('')
-    + [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000].filter((f, i) => width > 520 || i % 3 === 0).map(f => `<line x1="${x(f)}" y1="${top}" x2="${x(f)}" y2="${y(-EQ_RANGE_DB)}" class="eq-grid"/><text x="${x(f)}" y="${height - 8}" text-anchor="middle" class="eq-label">${f >= 1000 ? `${f / 1000}k` : f}</text>`).join('');
-  const path = response => 'M' + Array.from({length: 201}, (_, i) => { const f = 20 * 1000 ** (i / 200); return `${x(f).toFixed(1)},${y(response(f)).toFixed(1)}`; }).join(' L');
-  const curves = o.eqEnabled && !bypassAll ? o.bands.map((b, i) => !b.enabled ? '' : `<path d="${path(f => bandResponse(b, f))} L${x(20000)},${y(0)} L${left},${y(0)} Z" fill="${BAND_COLORS[i]}" fill-opacity="${i === band ? '.2' : '.03'}"/><path d="${path(f => bandResponse(b, f))}" fill="none" stroke="${BAND_COLORS[i]}" stroke-width="${i === band ? 2 : 1}" opacity="${i === band ? '.95' : '.4'}"/>`).join('') : '';
+  const display = $('#eq-display');
+  if (eqOpen === null || !display) return;
+  const o = config.outputs[eqOpen], {width, height, left, top, plotWidth, plotHeight} = eqGeom || readEqGeometry();
+  const x = f => left + Math.log10(f / 20) / 3 * plotWidth;
+  const y = g => top + plotHeight / 2 - Math.max(-EQ_RANGE_DB, Math.min(EQ_RANGE_DB, g)) * plotHeight / (EQ_RANGE_DB * 2);
+  const bypassAll = Boolean(config.eqBypass), editable = eqEditable(), rate = runningRate(health);
   const chart = $('#eq-chart');
-  chart.setAttribute('viewBox', `0 0 ${width} ${height}`);
-  chart.innerHTML = `${grid}${curves}<path d="${path(f => eqResponse(o, f, bypassAll))}" class="eq-curve"/>`;
-  $('#eq-display').classList.toggle('eq-off', !editable);
-  document.querySelectorAll('[data-eq-node]').forEach(node => {
+  const gridKey = `${width}x${height}`;
+  let gridGroup = chart.querySelector('.eq-grid'), curvesGroup = chart.querySelector('.eq-curves');
+  if (!gridGroup || !curvesGroup) {
+    chart.innerHTML = '<g class="eq-grid"></g><g class="eq-curves"></g>';
+    gridGroup = chart.querySelector('.eq-grid'); curvesGroup = chart.querySelector('.eq-curves');
+    eqGridKey = '';
+  }
+  if (gridKey !== eqGridKey) {
+    eqGridKey = gridKey;
+    chart.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    gridGroup.innerHTML = [-EQ_RANGE_DB, -EQ_RANGE_DB / 2, 0, EQ_RANGE_DB / 2, EQ_RANGE_DB].map(g => `<line x1="${left}" y1="${y(g)}" x2="${x(20000)}" y2="${y(g)}" class="${g === 0 ? 'eq-zero' : 'eq-grid'}"/><text x="4" y="${y(g) + 4}" class="eq-label">${g > 0 ? '+' : ''}${g}</text>`).join('')
+      + [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000].filter((f, i) => width > 520 || i % 3 === 0).map(f => `<line x1="${x(f)}" y1="${top}" x2="${x(f)}" y2="${y(-EQ_RANGE_DB)}" class="eq-grid"/><text x="${x(f)}" y="${height - 8}" text-anchor="middle" class="eq-label">${f >= 1000 ? `${f / 1000}k` : f}</text>`).join('');
+  }
+  const table = eqTrigTable(201, rate);
+  const y0 = y(0).toFixed(1), xLeft = left.toFixed(1), xRight = (left + plotWidth).toFixed(1);
+  const pathFrom = arr => {
+    if (!arr) return `M${xLeft},${y0} L${xRight},${y0}`;
+    let out = `M${xLeft},${y(arr[0]).toFixed(1)}`;
+    for (let k = 1; k < arr.length; k += 1) out += ` L${(left + k / 200 * plotWidth).toFixed(1)},${y(arr[k]).toFixed(1)}`;
+    return out;
+  };
+  let bandPaths = '';
+  let total = null;
+  if (o.eqEnabled && !bypassAll) {
+    total = new Float64Array(table.length);
+    for (let i = 0; i < o.bands.length; i += 1) {
+      const b = o.bands[i];
+      if (!b.enabled) continue;
+      const curve = bandCurve(b, table, rate);
+      if (curve) for (let k = 0; k < table.length; k += 1) total[k] += curve[k];
+      const d = pathFrom(curve);
+      const fill = curve ? `<path d="${d} L${xRight},${y0} L${xLeft},${y0} Z" fill="${BAND_COLORS[i]}" fill-opacity="${i === band ? '.2' : '.03'}"/>` : '';
+      bandPaths += `${fill}<path d="${d}" fill="none" stroke="${BAND_COLORS[i]}" stroke-width="${i === band ? 2 : 1}" opacity="${i === band ? '.95' : '.4'}"/>`;
+    }
+  }
+  curvesGroup.innerHTML = `${bandPaths}<path d="${pathFrom(total)}" class="eq-curve"/>`;
+  display.classList.toggle('eq-off', !editable);
+  const nodes = eqNodesCache || document.querySelectorAll('[data-eq-node]');
+  nodes.forEach(node => {
     const i = Number(node.dataset.eqNode), b = o.bands[i];
     node.style.left = `${x(b.frequency) / width * 100}%`; node.style.top = `${y(b.gainDb) / height * 100}%`;
     node.classList.toggle('selected', i === band); node.classList.toggle('band-off', !b.enabled);
@@ -1288,6 +1564,7 @@ const linkEq = () => { config = mirrorLinkedEq(config, eqOpen); };
 function endEqDrag(cancel = false) {
   if (!eqDrag) return;
   const drag = eqDrag; eqDrag = null;
+  if (eqRaf) { cancelAnimationFrame(eqRaf); eqRaf = 0; }
   drag.node.classList.remove('dragging');
   if (drag.node.hasPointerCapture?.(drag.pointerId)) drag.node.releasePointerCapture(drag.pointerId);
   if (cancel) { config = drag.before; markDraft(); return; }
@@ -1300,6 +1577,7 @@ document.addEventListener('pointerdown', event => {
   const node = event.target.closest?.('[data-eq-node]');
   if (!node || event.button !== 0 || eqDrag || !eqEditable()) return;
   event.preventDefault();
+  readEqGeometry();
   const picked = Number(node.dataset.eqNode);
   // Nothing is redrawn while the drag runs: the handle being held must stay.
   // The band's own controls catch up when the pointer is let go.
@@ -1311,12 +1589,12 @@ document.addEventListener('pointerdown', event => {
 });
 document.addEventListener('pointermove', event => {
   if (!eqDrag || event.pointerId !== eqDrag.pointerId) return;
-  const {plotWidth, plotHeight} = eqGeometry(), dx = (event.clientX - eqDrag.x) / plotWidth, dy = (event.clientY - eqDrag.y) / plotHeight;
+  const {plotWidth, plotHeight} = eqGeom || readEqGeometry(), dx = (event.clientX - eqDrag.x) / plotWidth, dy = (event.clientY - eqDrag.y) / plotHeight;
   eqDrag.x = event.clientX; eqDrag.y = event.clientY;
   if (!dx && !dy) return;
   const o = config.outputs[eqOpen];
   o.bands[band] = dragEqBand(o.bands[band], dx, dy, event.metaKey || event.ctrlKey);
-  markDraft(); drawEq();
+  markDraft(); scheduleDrawEq();
 });
 document.addEventListener('pointerup', event => { if (eqDrag?.pointerId === event.pointerId) endEqDrag(); });
 document.addEventListener('pointercancel', event => { if (eqDrag?.pointerId === event.pointerId) endEqDrag(true); });
@@ -1413,7 +1691,7 @@ function renderExport() {
     <span class="muted">${one ? `The sixteen bands of ${esc(config.outputs[eqOpen].label)}.` : 'The sixteen bands of every output.'} Import EQ reads this file back, one output at a time.</span>
     <label class="stack">What goes in the file<textarea rows="9" readonly>${esc(text)}</textarea></label>
     <label class="stack">File name<input type="text" id="export-name" value="${esc(name)}"></label>
-    <div class="toolbar"><button type="button" class="primary" data-export="download">Download</button><span class="muted">Saves as ${esc(exportState.file)}</span></div></div>`;
+    <div class="toolbar"><button type="button" class="primary" data-export="download">Download</button><span class="muted" id="export-file-note">Saves as ${esc(exportState.file)}</span></div></div>`;
 }
 
 // ------------------------------------------------------------------ events
@@ -1427,7 +1705,7 @@ function act(name, v, i) {
     // Outputs
     case 'pol': edit(d => { d.outputs[i].invert = !d.outputs[i].invert; }); return;
     case 'onoff': edit(d => { d.outputs[i].mute = !d.outputs[i].mute; }); return;
-    case 'eq-open': eqOpen = eqOpen === i ? null : i; band = 0; eqImport = null; render(); return;
+    case 'eq-open': if (eqOpen === null) eqReturnFocus = {act: 'eq-open', v: '', i: String(i)}; eqOpen = eqOpen === i ? null : i; band = 0; eqImport = null; render(); return;
     case 'eq-close': eqOpen = null; eqImport = null; render(); return;
     case 'eq-prev': gotoEq(-1); return;
     case 'eq-next': gotoEq(1); return;
@@ -1529,7 +1807,10 @@ document.addEventListener('click', event => {
   const b = event.target.closest('button');
   if (!b || b.disabled) return;
   if (b.dataset.tab) { tab = settleTab(role, b.dataset.tab); if (tab === 'control' || tab === 'system') refreshMonitor(); render(); return; }
-  if (b.dataset.cr) { controlClick(b.dataset.cr, event); return; }
+  if (b.dataset.cr) {
+    if (suppressStepClick && (b.dataset.cr.startsWith('step;') || b.dataset.cr.startsWith('trim-step;'))) { suppressStepClick = false; return; }
+    controlClick(b.dataset.cr, event); return;
+  }
   if (b.dataset.ptab) { ptab = b.dataset.ptab; render(); return; }
   if (b.dataset.bar) { ({discard: discardChanges, keep: keepLive, apply: () => applyDraft(), 'save-as': () => applyDraft({saveAs: true}), save: saveOnly})[b.dataset.bar](); return; }
   if (b.dataset.export) {
@@ -1568,11 +1849,26 @@ function checkImport() {
 
 document.addEventListener('input', event => {
   const el = event.target;
-  if (el.id === 'log-filter') { logQuery = el.value; requestRender(); return; }
+  if (el.id === 'log-filter') {
+    logQuery = el.value;
+    const {logShown, logCount} = filterLogState();
+    const out = $('#log-output'), count = $('#log-count');
+    if (out) out.textContent = logShown;
+    if (count) count.textContent = logCount;
+    return;
+  }
   if (el.id === 'chooser-name' && chooser) { chooser.name = el.value; return; }
   if (el.id === 'addset-label' && addSet) { addSet.label = el.value; return; }
   if (el.dataset.m === 'group-name' && crGroupEdit) { crGroupEdit.name = el.value; return; }
-  if (el.id === 'export-name' && exportState) { exportState.name = el.value.trim(); const pos = el.selectionStart; renderExport(); const again = $('#export-name'); again.focus(); again.setSelectionRange(pos, pos); return; }
+  if (el.id === 'export-name' && exportState) {
+    const one = exportState.scope === 'one' && eqOpen !== null;
+    exportState.name = el.value.trim();
+    const name = exportState.name || `${presetSlug(config.name) || 'preset'}-eq${one ? `-out${eqOpen + 1}` : ''}`;
+    exportState.file = `${name.replace(/[^A-Za-z0-9 ._-]/g, '-')}.json`;
+    const note = $('#export-file-note');
+    if (note) note.textContent = `Saves as ${exportState.file}`;
+    return;
+  }
   if (el.id === 'eq-import-text' && eqImport) {
     eqImport.text = el.value; checkImport();
     const note = $('#eq-import-note'); note.textContent = eqImport.error || eqImport.note; note.className = eqImport.error ? 'warn-text' : 'muted';
@@ -1605,8 +1901,17 @@ document.addEventListener('keydown', event => {
   const key = `${eqOpen}:${index}`;
   if (nudgeKey !== key) { history.record(clone(config)); nudgeKey = key; }
   const dx = event.key === 'ArrowRight' ? 1 / 600 : event.key === 'ArrowLeft' ? -1 / 600 : 0, dy = event.key === 'ArrowUp' ? -1 / 480 : event.key === 'ArrowDown' ? 1 / 480 : 0;
-  config.outputs[eqOpen].bands[index] = dragEqBand(b, dx, dy, event.metaKey || event.ctrlKey);
-  linkEq(); markDraft(); render();
+  const next = dragEqBand(b, dx, dy, event.metaKey || event.ctrlKey);
+  config.outputs[eqOpen].bands[index] = next;
+  linkEq(); markDraft(); drawEq();
+  const dlg = $('#eq-dialog');
+  const freqInput = dlg.querySelector('[data-f="band.frequency"]');
+  const gainInput = dlg.querySelector('[data-f="band.gainDb"]');
+  const qInput = dlg.querySelector('[data-f="band.q"]');
+  if (freqInput) freqInput.value = next.frequency >= 1000 ? next.frequency.toFixed(0) : next.frequency.toFixed(1);
+  if (gainInput) gainInput.value = dbText(next.gainDb);
+  if (qInput) qInput.value = next.q.toFixed(2);
+  renderBar();
 });
 
 // --------------------------------------------------- the control service
@@ -1615,60 +1920,65 @@ document.addEventListener('keydown', event => {
 // current; the service publishes a cached snapshot, so the poll costs the
 // device the same for one browser or ten.
 
-let pollTimer = null;
+let pollTimer = null, healthBusy = false;
 onAccessProblem(problem => { access = problem; renderChrome(); });
 
 async function pollHealth() {
-  const read = await readHealth();
-  if (read.access) {
-    // Signed out, refused or rate-limited: the service is there, so the page
-    // stays connected on its last snapshot. A later good read clears it.
-    access = read.access; renderChrome(); return;
-  }
-  access = null;
-  const next = read.health, wasConnected = Boolean(health), before = JSON.stringify(health?.profile);
-  health = next;
-  const wasRole = role;
-  role = pageRole(next, role);
-  // The monitor role reads no presets and follows no Apply (role.mjs).
-  const operator = operatorRole(role);
-  if (!wasConnected && next) {
-    if (rebootRequested) { rebootRequested = false; actionLocal = null; toast('The Pi is back.'); }
-    if (operator) { await adoptStore(piStore()); followLivePreset(next); } else render();
-  } else if (wasConnected && !next) {
-    toast(!operator ? 'Lost the device. The Control Room comes back when it answers again.'
-      : shutdownRequested ? 'The device has powered off. When its lights stop, unplug the USB cable, then the network cable.'
-      : rebootRequested ? 'The Pi is rebooting. This page reconnects by itself when it answers again; your draft is still here.'
-      : 'Lost the device. Your draft is still here; presets are back in this browser.');
-    shutdownRequested = false; meterShown = null;
-    await adoptStore(browserStore(storageKey));
-  } else if (role !== wasRole) {
-    // Signed in or out without a reload: what the page reads follows the role.
-    if (operator) { await adoptStore(piStore()); followLivePreset(next); }
-    else { stopApplyPolling(); liveQueue.cancel(); render(); }
-  } else if (next && operator && before !== JSON.stringify(next.profile)) {
-    // The running preset changed (from here or elsewhere): the list of presets may have too.
-    try { await presetStore.refresh(); } catch { /* the next poll tries again */ }
-    followLivePreset(next);
-  }
-  if (next?.apply && !applyPoll && operator) {
-    applyStatus = null; // the snapshot is the truth while nothing of ours is running
-    if (next.apply.inFlight || next.apply.pending) startApplyPolling();
-  }
-  if (!next) { liveQueue.cancel(); liveLastSent = null; sender.cancel(); overlay.clear(); monitor = null; }
-  // The Control Room is drawn only while the device offers it.
-  if (tab === 'control' && !monitorOffered(next) && operator) { tab = 'status'; render(); }
-  if (tab === 'system' && monitorKind(next, 'monitor-limits')) refreshMonitor();
-  // Self-heal: the engine runs something other than what this page last
-  // sent, and nothing is pending or in flight: send the draft again.
-  const foreign = next?.dspLive?.state === 'applied' && liveLastSent && next.dspLive.sha256 !== liveLastSent ? next.dspLive.sha256 : null;
-  liveForeignSeen = foreign && foreign === liveForeignSeen.sha ? {sha: foreign, polls: liveForeignSeen.polls + 1} : {sha: foreign, polls: foreign ? 1 : 0};
-  if (foreign && liveForeignSeen.polls >= 2 && Date.now() - liveLastReceiptAt > 3000 && foreign !== liveAnsweredForeign
-      && !liveQueue.busy && !next.apply?.pending && !next.apply?.inFlight && effectiveLive().state === 'live') {
-    liveAnsweredForeign = foreign; liveLastSent = null;
-    scheduleLive();
-  }
-  renderLive();
+  if (healthBusy) return;
+  healthBusy = true;
+  try {
+    const read = await readHealth();
+    if (read.access) {
+      // Signed out, refused or rate-limited: the service is there, so the page
+      // stays connected on its last snapshot. A later good read clears it.
+      access = read.access; renderChrome(); return;
+    }
+    access = null;
+    const next = read.health, wasConnected = Boolean(health), before = JSON.stringify(health?.profile);
+    health = next;
+    const wasRole = role;
+    role = pageRole(next, role);
+    // The monitor role reads no presets and follows no Apply (role.mjs).
+    const operator = operatorRole(role);
+    if (!wasConnected && next) {
+      if (rebootRequested) { rebootRequested = false; actionLocal = null; toast('The Pi is back.'); }
+      if (operator) { await adoptStore(piStore()); followLivePreset(next); } else render();
+    } else if (wasConnected && !next) {
+      toast(!operator ? 'Lost the device. The Control Room comes back when it answers again.'
+        : shutdownRequested ? 'The device has powered off. When its lights stop, unplug the USB cable, then the network cable.'
+        : rebootRequested ? 'The Pi is rebooting. This page reconnects by itself when it answers again; your draft is still here.'
+        : 'Lost the device. Your draft is still here; presets are back in this browser.');
+      shutdownRequested = false; meterShown = null;
+      await adoptStore(browserStore(storageKey));
+    } else if (role !== wasRole) {
+      // Signed in or out without a reload: what the page reads follows the role.
+      if (operator) { await adoptStore(piStore()); followLivePreset(next); }
+      else { stopApplyPolling(); cancelLiveCompile(); liveQueue.cancel(); render(); }
+    } else if (next && operator && before !== JSON.stringify(next.profile)) {
+      // The running preset changed (from here or elsewhere): the list of presets may have too.
+      try { await presetStore.refresh(); } catch { /* the next poll tries again */ }
+      followLivePreset(next);
+    }
+    if (next?.apply && !applyPoll && operator) {
+      applyStatus = null; // the snapshot is the truth while nothing of ours is running
+      if (next.apply.inFlight || next.apply.pending) startApplyPolling();
+    }
+    if (!next) { cancelLiveCompile(); liveQueue.cancel(); liveLastSent = null; sender.cancel(); overlay.clear(); monitor = null; }
+    // The Control Room is drawn only while the device offers it.
+    if (tab === 'control' && !monitorOffered(next) && operator) { tab = 'status'; render(); }
+    if (tab === 'control' && monitorOffered(next) && !monitor) refreshMonitor();
+    if (tab === 'system' && monitorKind(next, 'monitor-limits')) refreshMonitor();
+    // Self-heal: the engine runs something other than what this page last
+    // sent, and nothing is pending or in flight: send the draft again.
+    const foreign = next?.dspLive?.state === 'applied' && liveLastSent && next.dspLive.sha256 !== liveLastSent ? next.dspLive.sha256 : null;
+    liveForeignSeen = foreign && foreign === liveForeignSeen.sha ? {sha: foreign, polls: liveForeignSeen.polls + 1} : {sha: foreign, polls: foreign ? 1 : 0};
+    if (foreign && liveForeignSeen.polls >= 2 && Date.now() - liveLastReceiptAt > 3000 && foreign !== liveAnsweredForeign
+        && !liveQueue.busy && !next.apply?.pending && !next.apply?.inFlight && effectiveLive().state === 'live') {
+      liveAnsweredForeign = foreign; liveLastSent = null;
+      scheduleLive();
+    }
+    renderLive();
+  } finally { healthBusy = false; }
 }
 
 /** Swap the preset store, keeping the page usable if the new one cannot be read. */
@@ -1684,7 +1994,13 @@ function startPolling() {
   // Pause while the tab is hidden: an idle page should not keep the device busy.
   pollTimer = setInterval(() => { if (!document.hidden) pollHealth(); }, POLL_MS);
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden) pollHealth(); });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    pollHealth();
+    if ((tab === 'control' && monitorOffered(health)) || (tab === 'system' && monitorKind(health, 'monitor-limits'))) refreshMonitor();
+    pollMeters();
+  }
+});
 
 render();
 startPolling();

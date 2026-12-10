@@ -6,9 +6,10 @@ Documentation=file:///home/bdimaio/usb-16x16-work/web-control/README.md
 
 [Path]
 # The web service renames <id>.request into the inbox, a root-owned directory
-# it can create files in and cannot list. PathChanged on the directory fires
-# on that rename; the applier takes every request it finds there.
-PathChanged=/var/spool/usb-aoip/inbox
+# it can create files in and cannot list. PathExistsGlob fires whenever at
+# least one <id>.request is present (ignoring .dsp uploads and .tmp files,
+# and re-arming if another request lands while usb16x16-apply runs).
+PathExistsGlob=/var/spool/usb-aoip/inbox/*.request
 Unit=usb16x16-apply.service
 MakeDirectory=no
 

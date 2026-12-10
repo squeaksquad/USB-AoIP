@@ -44,9 +44,13 @@ RestartSec=5
 # service, so the state is read back rather than lost.
 Nice=15
 IOSchedulingClass=idle
+AllowedCPUs=0
 CPUWeight=20
+CPUQuota=50%
 MemoryMax=192M
 TasksMax=64
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=100
 
 NoNewPrivileges=yes
 PrivateTmp=yes

@@ -1,16 +1,24 @@
 // Processor > Outputs: one row per output (name, level, delay, polarity, EQ,
 // on or off), grouped by speaker set and headphones, with align by distance
 // and the EQ editor, which opens over the page. Saved in the preset.
-import { eqResponse } from './model.mjs';
+import { eqTrigTable, bandCurve } from './model.mjs';
 import { MAX_DELAY_MS } from './align.mjs';
 import { esc, pad, pressed, numField, segmented, dbText, msText, disabledAttr } from './ui.mjs';
 
 export const BAND_COLORS = ['#f39364', '#e6b35c', '#d9d464', '#add875', '#6bdaa3', '#65d5c8', '#68b8eb', '#849af3', '#aa92ec', '#cd8ee0', '#e486b9', '#ed8694', '#c6ac83', '#95b9aa', '#a6add5', '#b6c878'];
 
 /** The EQ curve of one output as points for a 56 x 22 thumbnail, +-12 dB. */
-export function thumbPoints(output, bypassAll) {
-  return Array.from({length: 29}, (_, n) => {
-    const f = 20 * 1000 ** (n / 28), db = Math.max(-12, Math.min(12, eqResponse(output, f, bypassAll)));
+export function thumbPoints(output, bypassAll, rate = 48000) {
+  const table = eqTrigTable(29, rate);
+  const total = new Float64Array(29);
+  if (output.eqEnabled && !bypassAll) {
+    for (const b of output.bands) {
+      const curve = bandCurve(b, table, rate);
+      if (curve) for (let n = 0; n < 29; n += 1) total[n] += curve[n];
+    }
+  }
+  return Array.from(total, (raw, n) => {
+    const db = Math.max(-12, Math.min(12, raw));
     return `${(n * 2).toFixed(0)},${(11 - db * 11 / 12).toFixed(1)}`;
   }).join(' ');
 }
@@ -26,7 +34,7 @@ function row(S, i) {
     ${numField({f: 'out.delayMs', i, value: msText(o.delayMs), label: `Delay of ${name}, in milliseconds`, unit: 'ms'})}
     <button type="button" class="toggle pol" data-act="pol" data-i="${i}" ${pressed(o.invert)} aria-label="Reverse the polarity of ${esc(name)}" title="Polarity">Ø</button>
     <button type="button" class="eq-thumb ${shaped ? 'shaped' : ''}" data-act="eq-open" data-i="${i}" ${pressed(S.eqOpen === i)} aria-label="EQ of ${esc(name)}${shaped ? '' : ', flat'}">
-      <svg aria-hidden="true" width="56" height="22" viewBox="0 0 56 22" preserveAspectRatio="none"><line x1="0" y1="11" x2="56" y2="11"></line><polyline points="${thumbPoints(o, Boolean(S.config.eqBypass))}"></polyline></svg></button>
+      <svg aria-hidden="true" width="56" height="22" viewBox="0 0 56 22" preserveAspectRatio="none"><line x1="0" y1="11" x2="56" y2="11"></line><polyline points="${thumbPoints(o, Boolean(S.config.eqBypass), S.rate)}"></polyline></svg></button>
     <button type="button" class="toggle onoff" data-act="onoff" data-i="${i}" ${pressed(!o.mute)} aria-label="${esc(name)} is ${o.mute ? 'off' : 'on'}">${o.mute ? 'Off' : 'On'}</button>
   </div>`;
 }
@@ -82,7 +90,7 @@ export function eqView(S) {
     ${bypassed ? '<p class="banner note" role="status">All EQ is bypassed. Your bands are kept and return when bypass is switched off.</p>' : ''}
     ${!bypassed && !o.eqEnabled ? '<p class="banner note" role="status">The EQ on this output is off. Its bands are kept.</p>' : ''}
     <div class="eq-body"><div class="eq-graph">
-    <div class="eq-display dense" id="eq-display"><svg id="eq-chart" class="eq-chart" role="img" aria-label="EQ response of ${esc(o.label)}, 20 Hz to 20 kHz"></svg>
+    <div class="eq-display dense" id="eq-display"><svg id="eq-chart" class="eq-chart" role="img" aria-label="EQ response of ${esc(o.label)}, 20 Hz to 20 kHz"><g class="eq-grid"></g><g class="eq-curves"></g></svg>
       <div class="eq-nodes">${o.bands.map((_, n) => `<button type="button" class="eq-node band-${n}" data-eq-node="${n}">${n + 1}</button>`).join('')}</div></div>
     <span class="muted">Drag a point: frequency and gain. Cmd or Ctrl + drag up or down: Q. Arrow keys: fine adjust, with Cmd or Ctrl for Q. Double-click: reset the band.</span>
     <div class="band-chips dense" role="group" aria-label="Bands">${o.bands.map((band, n) => `<button type="button" class="band-chip band-${n} ${band.enabled ? '' : 'band-off'}" data-act="band-pick" data-v="${n}" ${pressed(n === S.band)} aria-label="Band ${n + 1}${band.enabled ? '' : ', off'}">${n + 1}</button>`).join('')}</div></div>

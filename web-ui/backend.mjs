@@ -614,11 +614,11 @@ export function piStore(fetchImpl = globalThis.fetch) {
     },
     async save(name, document) {
       await check(await sendRequest(`/api/presets/${encodeURIComponent(name)}`, {method: 'PUT', body: document}, fetchImpl));
-      await this.refresh();
+      Object.defineProperty(this.cache, name, {value: structuredClone(document), enumerable: true, configurable: true, writable: true});
     },
     async remove(name) {
       await check(await sendRequest(`/api/presets/${encodeURIComponent(name)}`, {method: 'DELETE'}, fetchImpl));
-      await this.refresh();
+      delete this.cache[name];
     },
   };
 }
@@ -668,7 +668,7 @@ const danteStepWords = {
   verifying: 'Waiting for the endpoint to start', settling: 'Settling on one clean start',
   checking: 'Loading the preset through the endpoint\'s loader', installing: 'Installing the preset',
   removing: 'Removing the preset', pushing: 'Handing the coefficients to the endpoint', committing: 'Committing the preview',
-  'host-follow': 'Asking the Mac to follow the rate',
+  'host-follow': 'Asking the host to follow the rate',
 };
 const ACTION_LABELS = {'restart-audio': 'restart audio', 'restart-clock': 'restart clock service', 'ptp-timestamps': 'clock timestamps', bundle: 'support bundle', password: 'page password', reboot: 'reboot',
   'monitor-limits': 'level safety', 'monitor-reference': 'reference level'};
@@ -709,6 +709,19 @@ export function applyLine(status) {
       case 'refused': return `Refused: ${current.error || 'no detail'}`;
       case 'failed': return `Clock timestamps change failed: ${current.error || 'no detail'}`;
       default: return `${applyStepLabel(current.state, current.stack)} (clock timestamps)…`;
+    }
+  }
+  if (current.kind === 'rate') {
+    const rate = current.rate?.to ?? current.request?.rate;
+    const rateLabel = formatRate(rate) || (rate ? `${rate} Hz` : '?');
+    const prev = current.rate?.from;
+    const prevLabel = formatRate(prev) || (prev ? `${prev} Hz` : 'previous');
+    switch (current.state) {
+      case 'done': return `Sample rate set to ${rateLabel}${who} · live since ${current.finishedAt || '?'}.`;
+      case 'rolled-back': return `Could not switch sample rate to ${rateLabel}; rolled back to ${prevLabel}. ${current.error || ''}`.trim();
+      case 'failed': return `Sample rate change to ${rateLabel} failed and the rollback failed too: ${current.error || 'no detail'}. Check the Pi.`;
+      case 'refused': return `Refused: ${current.error || 'no detail'}`;
+      default: return `${applyStepLabel(current.state, current.stack)} (${rateLabel})…`;
     }
   }
   if (isActionReceipt(current)) {
@@ -771,10 +784,15 @@ function loadCompiler(importImpl = path => import(path)) {
  *  `plainShapeKey` is the key of the same artifact without the section (the
  *  same as `shapeKey` when it has none), so liveState can tell an edit that
  *  changes the pipeline from a running preset installed before the section. */
-export async function compileDraft(config, importImpl, {shape = 'fixed', rate = 48000, monitor = false} = {}) {
-  const compiler = await loadCompiler(importImpl);
+function compileArtifact(compiler, config, {shape = 'fixed', rate = 48000, monitor = false} = {}) {
   const result = compiler.compile(config, compiler.fileDevices('in.raw', 'out.raw', 'S32_LE', 1024, rate), {shape, monitor});
   const artifact = compiler.bridgeArtifact(result, {presetName: config.name});
+  return {result, artifact};
+}
+
+export async function compileDraft(config, importImpl, {shape = 'fixed', rate = 48000, monitor = false} = {}) {
+  const compiler = await loadCompiler(importImpl);
+  const {result, artifact} = compileArtifact(compiler, config, {shape, rate, monitor});
   const delay = compiler.delayLatency(config, rate);
   // Coefficient rows only: five numbers, of which the first is not an index.
   const sections = (artifact.match(/^-?\d*\.?\d+(e[-+]?\d+)? -?\S+ -?\S+ -?\S+ -?\S+$/gm) || [])
@@ -822,8 +840,11 @@ export function runningRate(health) {
  *  offered ones, so a rate offered later finds every saved preset ready. */
 export async function compileOtherRates(config, importImpl, {shape = 'fixed', except = 48000, monitor = false} = {}) {
   const compiler = await loadCompiler(importImpl);
-  const byRate = await compileDraftRates(config, importImpl, {shape, monitor, rates: compiler.DANTE_RATES.filter(rate => rate !== except)});
-  return Object.fromEntries(Object.entries(byRate).map(([rate, compiled]) => [rate, compiled.artifact]));
+  const rates = compiler.DANTE_RATES.filter(rate => rate !== except);
+  if (!rates.length) throw new Error('No rate to compile at');
+  const out = {};
+  for (const rate of rates) out[rate] = compileArtifact(compiler, config, {shape, rate, monitor}).artifact;
+  return out;
 }
 
 /** The confirm text for a compiled draft: what will run and what the compiler warns about. */

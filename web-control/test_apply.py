@@ -645,7 +645,7 @@ class SystemRunner(ShutdownRunner):
             return 0, ""
         if argv[:2] == ["systemctl", "is-active"]:
             self.calls.append(argv)
-            return 3, "inactive"
+            return 3, "\n".join(["inactive"] * max(1, len(argv) - 2))
         if argv[0] == "journalctl" or os.path.basename(argv[0]) == "modinfo":
             self.calls.append(argv)
             return (0, f"{argv[2]}: a line\n{argv[2]}: another") if argv[0] == "journalctl" else (1, "not found")

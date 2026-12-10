@@ -22,6 +22,12 @@ SyslogIdentifier=usb16x16-apply
 # while the bridge is starting.
 Nice=10
 IOSchedulingClass=idle
+AllowedCPUs=0
+CPUSchedulingPolicy=batch
+CPUWeight=10
+CPUQuota=50%
+MemoryMax=256M
+TasksMax=32
 # Root, because it rewrites the audio service's configuration and restarts it.
 # It needs nothing of anyone's home directory, no new privileges and no
 # kernel modules.

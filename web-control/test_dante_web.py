@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 
@@ -336,7 +337,7 @@ class DanteWebTests(unittest.TestCase):
         for key in ("ok", "generated", "service", "host", "audio", "stack", "mode", "meters", "dsp", "owner",
                     "apply", "dspLive"):
             self.assertIn(key, snapshot)
-        self.assertEqual(snapshot["service"]["version"], "1.11.0")
+        self.assertEqual(snapshot["service"]["version"], "1.12.0")
 
     def test_the_dante_dsp_answer_runs_no_engine_probe(self):
         collector = self.web.Collector(self.root, self.root)
@@ -349,6 +350,71 @@ class DanteWebTests(unittest.TestCase):
     def test_log_units(self):
         self.assertIn("usb16x16-dante.service", self.web.DANTE_LOG_UNITS["all"])
         self.assertNotIn("usb16x16-aes67.service", sum(self.web.DANTE_LOG_UNITS.values(), []))
+
+    def test_interface_has_phc_sysfs_first_and_cached(self):
+        sysfs = self.root / "sysfs"
+        (sysfs / "eth0" / "ptp" / "ptp0").mkdir(parents=True)
+        (sysfs / "eth0" / "ifindex").write_text("2\n")
+        (sysfs / "eth1").mkdir(parents=True)
+        (sysfs / "eth1" / "ifindex").write_text("3\n")
+        self.web.NET_SYSFS = sysfs
+        calls = []
+        self.web.run = lambda argv, timeout=4.0: (calls.append(argv), "PTP Hardware Clock: 0\n")[1]
+
+        # Sysfs ptp0 found without calling ethtool.
+        self.assertTrue(self.web.interface_has_phc("eth0"))
+        self.assertEqual(calls, [])
+
+        # Missing sysfs falls back to ethtool and caches result per (iface, ifindex).
+        with mock.patch.object(self.web.os, "access", return_value=True):
+            self.assertTrue(self.web.interface_has_phc("eth1"))
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(self.web.interface_has_phc("eth1"))
+            self.assertEqual(len(calls), 1, "cached within 120s TTL")
+
+            # New ifindex invalidates the cache.
+            (sysfs / "eth1" / "ifindex").write_text("4\n")
+            self.assertTrue(self.web.interface_has_phc("eth1"))
+            self.assertEqual(len(calls), 2)
+
+    def test_collect_owner_throttles_journalctl_once_fresh(self):
+        collector = self.web.Collector(self.root, self.root)
+        calls = []
+        fresh_stamp = f"{time.time() - 5:.6f}"
+        fresh_journal = f"{fresh_stamp} audio-dev usb16x16-dante[1]: OWNER t=10.0 gap_us_max=100\n"
+
+        def fake_run(argv, timeout=8.0):
+            calls.append(argv)
+            return "" if len(calls) == 1 else fresh_journal
+
+        self.web.run = fake_run
+        # First poll returns empty -> stays unthrottled (10s).
+        self.assertFalse(collector.collect_owner()["owner"]["present"])
+        self.assertFalse(collector._owner_seen_fresh)
+        # Second poll sees fresh OWNER line -> flips to throttled (30s).
+        self.assertTrue(collector.collect_owner()["owner"]["present"])
+        self.assertTrue(collector._owner_seen_fresh)
+        self.assertEqual(len(calls), 2)
+        # Third poll within 30s does not spawn journalctl.
+        self.assertTrue(collector.collect_owner()["owner"]["present"])
+        self.assertEqual(len(calls), 2)
+
+    def test_port_state_and_dante_profiles_caches(self):
+        port_path = self.root / "port-state"
+        port_path.write_text("state=Slave port=1 leader=001dc1fffe0a0b0c0001\n")
+        with mock.patch.object(self.web, "read_text", wraps=self.web.read_text) as rt:
+            self.assertEqual(self.web.read_port_state(port_path)[:2], ("Slave", "001dc1fffe0a0b0c0001"))
+            self.assertEqual(self.web.read_port_state(port_path)[:2], ("Slave", "001dc1fffe0a0b0c0001"))
+            self.assertEqual(rt.call_count, 1)
+
+        (self.root / "dsp" / "dante-room-a.dsp").write_text(ARTIFACT)
+        conf = self.conf()
+        with mock.patch.object(self.web, "artifact_title", wraps=self.web.artifact_title) as at:
+            sel1, rows1 = self.web.dante_profiles(conf)
+            sel2, rows2 = self.web.dante_profiles(conf)
+            self.assertEqual((sel1, len(rows1)), ("direct", 2))
+            self.assertEqual((sel2, len(rows2)), ("direct", 2))
+            self.assertEqual(at.call_count, 1, "dante_profiles cached when dir and conf unchanged")
 
 
 if __name__ == "__main__":

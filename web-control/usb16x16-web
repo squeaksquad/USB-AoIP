@@ -65,6 +65,7 @@ import argparse
 import base64
 import calendar
 import getpass
+import gzip
 import hashlib
 import hmac
 import html
@@ -77,6 +78,7 @@ import signal
 import socket
 import ssl
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -88,7 +90,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse, parse_qs
 
-VERSION = "1.11.0"
+VERSION = "1.12.0"
 
 RUN_DIR = Path(os.environ.get("USB16X16_RUN_DIR", "/run/usb16x16"))
 DAEMON_API = os.environ.get("USB16X16_DAEMON_API", "http://127.0.0.1:8080")
@@ -226,6 +228,13 @@ METERS_FILE = RUN_DIR / "meters"   # the bridge's level snapshot (--meter-file)
 METERS_FRESH_S = 1.0   # older than this and the tap is reported unavailable
 SLOW_INTERVAL = 5.0    # systemctl, sysfs, vcgencmd
 DAEMON_INTERVAL = 10.0  # aes67-daemon HTTP API
+THROTTLED_INTERVAL = 30.0
+OWNER_THROTTLE_S = 30.0
+PHC_CACHE_TTL_S = 120.0
+THERMAL_PATH = Path(os.environ.get("USB16X16_THERMAL_PATH", "/sys/class/thermal/thermal_zone0/temp"))
+NET_SYSFS = Path(os.environ.get("USB16X16_NET_SYSFS", "/sys/class/net"))
+MAX_CONCURRENT_CONNECTIONS = 24
+SERVER_REQUEST_QUEUE_SIZE = 32
 
 # The same rule the preset route uses: the shipped draft's name carries a middle dot.
 PRESET_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._·-]{0,63}$")
@@ -387,7 +396,8 @@ def parse_meters(text: str) -> dict | None:
     }
 
 
-_meters_cache: dict = {"mtime": None, "body": None}
+_meters_cache: dict = {"key": None, "body": None}
+_meters_json_cache: dict = {"key": None, "bytes": None}
 _meters_lock = threading.Lock()
 # stage -> (sequence last seen, when it was first seen at that value). The owner
 # rewrites its file twenty times a second whether or not audio is moving, and a
@@ -416,26 +426,42 @@ def settle_taps(taps: dict, now: float) -> tuple[dict, list[str]]:
     return settled, sorted(idle)
 
 
+def _read_meters_state(now: float | None = None) -> tuple[bool, bool, Path, object, dict | None, list[str], float]:
+    """Read and parse the meter snapshot if its stat identity changed."""
+    now = time.time() if now is None else now
+    dante = stack() == "dante"
+    meters_file = DANTE_RUN_DIR / "meters.txt" if dante else METERS_FILE
+    try:
+        info = meters_file.stat()
+    except OSError:
+        return dante, False, meters_file, None, None, [], 0.0
+    age = now - info.st_mtime
+    key = (str(meters_file), info.st_mtime_ns, info.st_size, info.st_ino)
+    with _meters_lock:
+        if _meters_cache["key"] != key:
+            parsed = parse_meters(read_text(meters_file, 16384) or "")
+            _meters_cache["key"] = key
+            _meters_cache["body"] = parsed
+        body = _meters_cache["body"]
+    if body is None or age > METERS_FRESH_S:
+        return dante, True, meters_file, info, body, [], age
+    idle: list[str] = []
+    if dante:
+        with _meters_lock:
+            taps, idle = settle_taps(body["taps"], now)
+        body = {**body, "taps": taps, "idleStages": idle}
+    return dante, True, meters_file, info, body, idle, age
+
+
 def read_meters(now: float | None = None) -> dict:
     """The latest meter snapshot, parsed once per file version. A missing or
     stale file (the bridge stopped, or runs untapped) reads as unavailable;
     the reason says which."""
-    now = time.time() if now is None else now
-    dante = stack() == "dante"
-    meters_file = DANTE_RUN_DIR / "meters.txt" if dante else METERS_FILE
+    dante, exists, _, _, body, _, age = _read_meters_state(now)
     engine = words()["engine"]
-    try:
-        stat = meters_file.stat()
-    except OSError:
+    if not exists:
         return {"ok": True, "available": False,
                 "reason": f"No meter snapshot: the {engine} is not running or runs with METERS=0."}
-    age = now - stat.st_mtime
-    with _meters_lock:
-        if _meters_cache["mtime"] != stat.st_mtime:
-            parsed = parse_meters(read_text(meters_file, 16384) or "")
-            _meters_cache["mtime"] = stat.st_mtime
-            _meters_cache["body"] = parsed
-        body = _meters_cache["body"]
     if body is None:
         return {"ok": True, "available": False, "reason": "The meter snapshot could not be parsed."}
     if age > METERS_FRESH_S:
@@ -443,13 +469,39 @@ def read_meters(now: float | None = None) -> dict:
                 "reason": f"The meter snapshot is {age:.0f} s old: the {engine} has stopped publishing, "
                           "or no audio is moving through it." if dante else
                           f"The meter snapshot is {age:.0f} s old: the bridge has stopped publishing."}
-    if dante:
-        with _meters_lock:
-            taps, idle = settle_taps(body["taps"], now)
-        body = {**body, "taps": taps, "idleStages": idle}
     return {"ok": True, "available": True, "ageSeconds": round(age, 2),
             "source": "owner-tap" if dante else "bridge-tap",
             "windowMs": round((body.get("windowFrames") or 0) / 48.0, 1), **body}
+
+
+def read_meters_json(now: float | None = None) -> bytes:
+    """Compact JSON bytes for /api/meters, cached per (path, dante, stat, idle_stages)."""
+    dante, exists, meters_file, info, body, idle, age = _read_meters_state(now)
+    if not exists or body is None or age > METERS_FRESH_S:
+        engine = words()["engine"]
+        if not exists:
+            payload = {"ok": True, "available": False,
+                       "reason": f"No meter snapshot: the {engine} is not running or runs with METERS=0."}
+        elif body is None:
+            payload = {"ok": True, "available": False, "reason": "The meter snapshot could not be parsed."}
+        else:
+            payload = {"ok": True, "available": False, "ageSeconds": round(age, 1),
+                       "reason": f"The meter snapshot is {age:.0f} s old: the {engine} has stopped publishing, "
+                                 "or no audio is moving through it." if dante else
+                                 f"The meter snapshot is {age:.0f} s old: the bridge has stopped publishing."}
+        return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    json_key = (str(meters_file), dante, info.st_mtime_ns, info.st_size, info.st_ino, tuple(idle))
+    with _meters_lock:
+        if _meters_json_cache["key"] == json_key and _meters_json_cache["bytes"] is not None:
+            return _meters_json_cache["bytes"]
+    payload = {"ok": True, "available": True, "ageSeconds": round(age, 2),
+               "source": "owner-tap" if dante else "bridge-tap",
+               "windowMs": round((body.get("windowFrames") or 0) / 48.0, 1), **body}
+    encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    with _meters_lock:
+        _meters_json_cache["key"] = json_key
+        _meters_json_cache["bytes"] = encoded
+    return encoded
 
 
 def parse_conf(text: str) -> dict[str, str]:
@@ -505,12 +557,32 @@ def parse_iso(text) -> float | None:
         return None
 
 
+_RE_IP_INET = re.compile(r"\binet\s+([0-9.]+)/")
+_RE_OWNER_LINE = re.compile(r"^([0-9]+\.[0-9]+) \S+ \S+: (OWNER|USB|DSP|METER) (.*)$")
+_RE_IFACE_NAME = re.compile(r"[A-Za-z0-9_.-]{1,15}")
+_RE_PHC_ETOOL = re.compile(r"(?m)^(PTP Hardware Clock|Hardware timestamp provider index):\s*[0-9]+\s*$")
+_RE_PORT_LEADER = re.compile(r"[0-9a-f]{0,40}")
+_RE_DSPLIVE_FIELD = re.compile(r'(\w+)=("([^"]*)"|\S+)')
+_RE_TEMP_NUM = re.compile(r"([0-9.]+)")
+_RE_THERMAL_INT = re.compile(r"-?[0-9]{1,7}")
+_RE_GZIP_ACCEPT = re.compile(r"\bgzip\b(?!\s*;\s*q=0(?:\.0+)?\b)")
+
+
 def interface_address(name: str) -> str | None:
     """The IPv4 address of an interface, read without extra dependencies."""
+    if sys.platform.startswith("linux") and name and len(name) <= 15:
+        try:
+            import fcntl
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                ifreq = struct.pack("256s", name.encode("ascii"))
+                res = fcntl.ioctl(sock.fileno(), 0x8915, ifreq)  # SIOCGIFADDR
+                return socket.inet_ntoa(res[20:24])
+        except (OSError, UnicodeEncodeError, ImportError):
+            pass
     output = run(["ip", "-o", "-4", "addr", "show", "dev", name])
     if not output:
         return None
-    match = re.search(r"\binet\s+([0-9.]+)/", output)
+    match = _RE_IP_INET.search(output)
     return match.group(1) if match else None
 
 
@@ -535,11 +607,36 @@ def artifact_title(path: Path) -> str:
     return ""
 
 
+_dante_profiles_cache: dict = {"key": None, "value": None}
+_dante_profiles_lock = threading.Lock()
+
+
 def dante_profiles(conf: dict[str, str]) -> tuple[str, list[dict]]:
     """What the Dante applier switches between: direct, and every installed
     dante-<slug>.dsp. The same row shape as conf_profiles, so the page's
     panel is one panel."""
     preset = conf.get("DSP_PRESET") or ""
+    dsp_live = conf.get("DSP_LIVE")
+    dsp_sha = conf.get("DSP_SHA256")
+    try:
+        dir_info = os.stat(DSP_DIR)
+        dir_key = (dir_info.st_mtime_ns, dir_info.st_ino)
+    except OSError:
+        dir_key = None
+    try:
+        conf_info = os.stat(DANTE_CONF)
+        conf_key = (str(DANTE_CONF), conf_info.st_mtime_ns, conf_info.st_size, conf_info.st_ino)
+    except OSError:
+        conf_key = (str(DANTE_CONF), None)
+    cache_key = (str(DSP_DIR), dir_key, conf_key, preset, dsp_live, dsp_sha)
+    with _dante_profiles_lock:
+        if _dante_profiles_cache["key"] == cache_key and _dante_profiles_cache["value"] is not None:
+            cached_sel, cached_rows = _dante_profiles_cache["value"]
+            return cached_sel, [
+                {**r, "rates": list(r["rates"])} if "rates" in r else dict(r)
+                for r in cached_rows
+            ]
+
     # At a rate other than 48 kHz the running file is dante-<slug>@<rate>.dsp.
     selected = re.sub(r"@\d+$", "", Path(preset).name.removesuffix(".dsp")) if preset else DANTE_DIRECT
     rows = [{
@@ -565,15 +662,21 @@ def dante_profiles(conf: dict[str, str]) -> tuple[str, list[dict]]:
             "measured": "", "cover": "", "dspPreset": str(path), "user": True,
             # A preset always starts with live following on; for the running
             # one, what the configuration actually says.
-            "dspLive": conf.get("DSP_LIVE") == "1" if live else True,
+            "dspLive": dsp_live == "1" if live else True,
             # The rates this preset has an artifact for (SAMPLE_RATE_DESIGN.md, step 4d).
             "rates": [rate for rate in (44100, 48000, 88200, 96000, 176400, 192000)
                       if (path if rate == 48000 else path.with_name(f"{name}@{rate}.dsp")).is_file()],
-            "dspSha256": conf.get("DSP_SHA256") if live else None,
+            "dspSha256": dsp_sha if live else None,
             # The running preset's shape is its running file's: off 48 kHz that is
             # the @<rate> artifact, whose shape names its rate.
             "dspShape": installed_shape(preset if live and preset else str(path)),
         })
+    with _dante_profiles_lock:
+        _dante_profiles_cache["key"] = cache_key
+        _dante_profiles_cache["value"] = (
+            selected,
+            [{**r, "rates": list(r["rates"])} if "rates" in r else dict(r) for r in rows],
+        )
     return selected, rows
 
 
@@ -583,7 +686,7 @@ def parse_owner_lines(text: str, now: float | None = None) -> dict:
     now = time.time() if now is None else now
     latest: dict = {}
     for raw in text.splitlines():
-        match = re.match(r"^([0-9]+\.[0-9]+) \S+ \S+: (OWNER|USB|DSP|METER) (.*)$", raw)
+        match = _RE_OWNER_LINE.match(raw)
         if match:
             latest[match.group(2)] = (float(match.group(1)), parse_bridge_line(match.group(3)))
     if "OWNER" not in latest:
@@ -665,23 +768,45 @@ def parse_statime_timestamps(text: str | None) -> tuple[str | None, str | None]:
     return iface, mode
 
 
+_phc_cache: dict[tuple[str, str, str], tuple[float, bool]] = {}
+_phc_lock = threading.Lock()
+
+
 def interface_has_phc(iface: str | None) -> bool:
     """Whether `iface` exposes an IEEE 1588 PTP hardware clock (read-only)."""
-    if not iface or not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", iface):
+    if not iface or not _RE_IFACE_NAME.fullmatch(iface):
         return False
-    for program in ETHTOOL_PATHS:
-        if program.startswith("/") and not os.access(program, os.X_OK):
-            continue
-        out = run([program, "-T", iface], timeout=3.0)
-        if out is not None:
-            return bool(re.search(r"(?m)^(PTP Hardware Clock|Hardware timestamp provider index):\s*[0-9]+\s*$", out))
-    for base in (Path(f"/sys/class/net/{iface}/ptp"), Path(f"/sys/class/net/{iface}/device/ptp")):
+    ifindex = (read_text(NET_SYSFS / iface / "ifindex", 32) or "").strip()
+    cache_key = (str(NET_SYSFS), iface, ifindex)
+    now_mono = time.monotonic()
+    with _phc_lock:
+        hit = _phc_cache.get(cache_key)
+        if hit is not None and (now_mono - hit[0]) < PHC_CACHE_TTL_S:
+            return hit[1]
+    found: bool | None = None
+    for base in (NET_SYSFS / iface / "ptp", NET_SYSFS / iface / "device" / "ptp"):
         try:
             if any(p.name.startswith("ptp") for p in base.iterdir()):
-                return True
+                found = True
+                break
         except OSError:
             pass
-    return False
+    if found is None:
+        found = False
+        for program in ETHTOOL_PATHS:
+            if program.startswith("/") and not os.access(program, os.X_OK):
+                continue
+            out = run([program, "-T", iface], timeout=3.0)
+            if out is not None:
+                found = bool(_RE_PHC_ETOOL.search(out))
+                break
+    with _phc_lock:
+        _phc_cache[cache_key] = (now_mono, found)
+    return found
+
+
+_port_state_cache: dict[str, tuple[tuple[int, int, int], tuple[str, str] | None]] = {}
+_port_state_lock = threading.Lock()
 
 
 def read_port_state(path: Path) -> tuple[str, str, float] | None:
@@ -690,20 +815,34 @@ def read_port_state(path: Path) -> tuple[str, str, float] | None:
     "state=Slave port=1 leader=001dc1fffe0a0b0c0001"; None when there is no
     such file or it does not parse."""
     try:
-        age = time.time() - path.stat().st_mtime
+        info = path.stat()
     except OSError:
         return None
-    text = read_text(path, 512)
-    if text is None:
+    stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
+    path_key = str(path)
+    with _port_state_lock:
+        hit = _port_state_cache.get(path_key)
+    if hit is not None and hit[0] == stamp:
+        parsed = hit[1]
+    else:
+        text = read_text(path, 512)
+        if text is None:
+            parsed = None
+        else:
+            fields = dict(part.split("=", 1) for part in text.split() if "=" in part)
+            state = fields.get("state", "")
+            leader = fields.get("leader", "")
+            if state not in ("Slave", "Master", "Listening", "Passive", "Faulty"):
+                parsed = None
+            else:
+                if not _RE_PORT_LEADER.fullmatch(leader):
+                    leader = ""
+                parsed = (state, leader)
+        with _port_state_lock:
+            _port_state_cache[path_key] = (stamp, parsed)
+    if parsed is None:
         return None
-    fields = dict(part.split("=", 1) for part in text.split() if "=" in part)
-    state = fields.get("state", "")
-    leader = fields.get("leader", "")
-    if state not in ("Slave", "Master", "Listening", "Passive", "Faulty"):
-        return None
-    if not re.fullmatch(r"[0-9a-f]{0,40}", leader):
-        leader = ""
-    return state, leader, max(0.0, age)
+    return parsed[0], parsed[1], max(0.0, time.time() - info.st_mtime)
 
 
 def clock_state(statime: str | None, loglevel: str | None,
@@ -775,6 +914,14 @@ class Collector:
         self._daemon: dict = {}
         self._started = time.time()
         self._dsp: dict = {"available": False, "reason": "not yet probed"}
+        self._host: str = socket.gethostname()
+        self._throttled_at: float | None = None
+        self._throttled_cache: tuple[str, bool | None] | None = None
+        self._owner_fetched_at: float | None = None
+        self._owner_seen_fresh: bool = False
+        self._owner_text: str = ""
+        self._health_cache_snap = None
+        self._health_cache_bytes: dict[tuple[str, bool], bytes] = {}
 
     # ---- tiers
 
@@ -849,15 +996,15 @@ class Collector:
         dante = stack() == "dante"
         units = DANTE_UNITS if dante else UNITS
         names = list(units.values())
-        active = (run(["systemctl", "is-active", *names]) or "").split()
+        active = (run(["systemctl", "is-active", *names, APPLY_UNIT]) or "").split()
         # systemctl prints one line per unit, in order, even when some are dead.
         state["services"] = {
             key: {"unit": unit, "state": active[index] if index < len(active) else "unknown"}
             for index, (key, unit) in enumerate(units.items())
         }
 
-        carrier = read_text(Path(f"/sys/class/net/{AOIP_INTERFACE}/carrier"), 16)
-        speed = read_text(Path(f"/sys/class/net/{AOIP_INTERFACE}/speed"), 16)
+        carrier = read_text(NET_SYSFS / AOIP_INTERFACE / "carrier", 16)
+        speed = read_text(NET_SYSFS / AOIP_INTERFACE / "speed", 16)
         state["network"] = {
             "interface": AOIP_INTERFACE,
             "carrier": (carrier or "").strip() == "1",
@@ -909,7 +1056,7 @@ class Collector:
                 state["profile"] = {"selected": conf.get("PROFILE") or None, "profiles": conf_profiles(conf)}
             else:
                 state["profile"] = {"selected": None, "profiles": [], "reason": f"{AES67_CONF} unreadable"}
-        applier = (run(["systemctl", "is-active", APPLY_UNIT]) or "unknown").strip()
+        applier = active[len(names)] if len(active) > len(names) else "unknown"
         inbox_problem = inbox_unwritable()
         reason = None
         if applier != "active":
@@ -931,19 +1078,32 @@ class Collector:
         }
 
         system: dict = {}
-        temp = run(["vcgencmd", "measure_temp"], timeout=3.0)
-        if temp:
-            match = re.search(r"([0-9.]+)", temp)
-            if match:
-                system["tempC"] = float(match.group(1))
-        throttled = run(["vcgencmd", "get_throttled"], timeout=3.0)
-        if throttled and "=" in throttled:
-            code = throttled.strip().split("=", 1)[1]
+        temp_sys = read_text(THERMAL_PATH, 64)
+        if temp_sys and _RE_THERMAL_INT.fullmatch(temp_sys.strip()):
+            system["tempC"] = int(temp_sys.strip()) / 1000.0
+        else:
+            temp = run(["vcgencmd", "measure_temp"], timeout=3.0)
+            if temp:
+                match = _RE_TEMP_NUM.search(temp)
+                if match:
+                    system["tempC"] = float(match.group(1))
+        now_mono = time.monotonic()
+        if self._throttled_at is None or (now_mono - self._throttled_at) >= THROTTLED_INTERVAL:
+            throttled = run(["vcgencmd", "get_throttled"], timeout=3.0)
+            self._throttled_at = now_mono
+            if throttled and "=" in throttled:
+                code = throttled.strip().split("=", 1)[1]
+                try:
+                    self._throttled_cache = (code, bool(int(code, 16) & 0x7))
+                except ValueError:
+                    self._throttled_cache = (code, None)
+            else:
+                self._throttled_cache = None
+        if self._throttled_cache is not None:
+            code, now_flag = self._throttled_cache
             system["throttled"] = code
-            try:
-                system["throttledNow"] = bool(int(code, 16) & 0x7)
-            except ValueError:
-                pass
+            if now_flag is not None:
+                system["throttledNow"] = now_flag
         try:
             system["load"] = list(os.getloadavg())[:3]
         except OSError:
@@ -998,8 +1158,20 @@ class Collector:
     def collect_owner(self) -> dict:
         """The Dante tier: the owner's last telemetry lines. There is no
         daemon to ask and no stream table; routing lives in Dante Controller."""
-        text = run(["journalctl", "-u", DANTE_UNIT, "-n", "80", "--no-pager", "-o", "short-unix"], timeout=8.0)
-        return {"owner": parse_owner_lines(text or "")}
+        now_mono = time.monotonic()
+        if (self._owner_seen_fresh and self._owner_fetched_at is not None
+                and (now_mono - self._owner_fetched_at) < OWNER_THROTTLE_S):
+            parsed = parse_owner_lines(self._owner_text)
+            if parsed.get("present") and parsed.get("ageSeconds") is not None and parsed["ageSeconds"] < OWNER_LINE_FRESH_S:
+                return {"owner": parsed}
+        text = run(["journalctl", "-u", DANTE_UNIT, "-n", "80", "--no-pager", "-o", "short-unix"], timeout=8.0) or ""
+        parsed = parse_owner_lines(text)
+        self._owner_fetched_at = now_mono
+        self._owner_text = text
+        self._owner_seen_fresh = bool(
+            parsed.get("present") and parsed.get("ageSeconds") is not None and parsed["ageSeconds"] < OWNER_LINE_FRESH_S
+        )
+        return {"owner": parsed}
 
     def collect_dsp(self) -> dict:
         """What the DSP processor mode would need, and what is actually there.
@@ -1052,7 +1224,7 @@ class Collector:
             "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "service": {"name": "usb16x16-web", "version": VERSION,
                         "uptimeSeconds": int(time.time() - self._started)},
-            "host": socket.gethostname(),
+            "host": self._host,
             "audio": {"sampleRate": self._daemon.get("daemon", {}).get("sampleRate", 48000),
                       "inputs": 16, "outputs": 16},
             "stack": "aes67",
@@ -1094,7 +1266,7 @@ class Collector:
             "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "service": {"name": "usb16x16-web", "version": VERSION,
                         "uptimeSeconds": int(time.time() - self._started)},
-            "host": socket.gethostname(),
+            "host": self._host,
             "audio": {"sampleRate": rate if isinstance(rate, int) else 48000, "inputs": 16, "outputs": 16},
             "stack": "dante",
             "device": {"name": DEFAULT_DEVICE_NAME},
@@ -1140,6 +1312,23 @@ class Collector:
         with self._lock:
             return self._snapshot
 
+    def snapshot_json(self, role: str, open_monitor: bool) -> bytes:
+        with self._lock:
+            snap = self._snapshot
+            if snap is not self._health_cache_snap:
+                self._health_cache_snap = snap
+                self._health_cache_bytes = {}
+            key = (role, open_monitor)
+            cached = self._health_cache_bytes.get(key)
+            if cached is not None:
+                return cached
+        body = json.dumps({**snap, "access": {"role": role, "openMonitor": open_monitor}},
+                          separators=(",", ":")).encode("utf-8")
+        with self._lock:
+            if self._health_cache_snap is snap:
+                self._health_cache_bytes[key] = body
+        return body
+
     def stop(self) -> None:
         self._stop.set()
 
@@ -1181,14 +1370,17 @@ def monitor_control(dante: bool, services: dict, apply_available: bool) -> dict:
     control.apply.actions). The limits do not need the owner running.
     `engine`: whether this unit's engine knows the artifact's monitor section
     (monitor_engine); the page compiles the section only when it is true."""
-    engine = monitor_engine(dante)
     if not dante:
+        engine = False
         available, reason = False, "The monitor is the Dante endpoint's; this unit runs the AES67 stack."
-    elif (services.get("dante") or {}).get("state") != "active":
-        available, reason = False, f"The Dante service is {(services.get('dante') or {}).get('state') or 'unknown'}."
     else:
         status, reason = read_monitor_status()
-        available = status is not None
+        engine = status is not None or owner_knows_monitor()
+        dante_state = (services.get("dante") or {}).get("state")
+        if dante_state != "active":
+            available, reason = False, f"The Dante service is {dante_state or 'unknown'}."
+        else:
+            available = status is not None
     return {"available": available, "reason": "" if available else reason, "endpoint": "/api/monitor",
             "kinds": list(MONITOR_KINDS) if apply_available and dante else [], "engine": engine}
 
@@ -1297,20 +1489,43 @@ def read_support_bundle(ident: str) -> bytes | None:
         os.close(fd)
 
 
+_apply_state_cache: dict = {"key": None, "current": None, "updated": None}
+_apply_state_lock = threading.Lock()
+
+
 def apply_state() -> dict:
     """What the privileged applier last wrote, plus whether a request waits.
     current.json is passed through whole, so a receipt's kind, its bundle
     ({"file", "bytes"}) and the user of a password change reach the page."""
     state: dict = {"current": None, "pending": False, "inFlight": False}
-    text = read_text(APPLY_STATE / "current.json", 1 << 18)
-    if text:
-        try:
-            current = json.loads(text)
-        except ValueError:
-            current = None
-        if isinstance(current, dict):
+    current_path = APPLY_STATE / "current.json"
+    try:
+        info = os.stat(current_path)
+    except OSError:
+        info = None
+    if info is not None:
+        key = (str(current_path), info.st_mtime_ns, info.st_size, info.st_ino)
+        with _apply_state_lock:
+            if _apply_state_cache["key"] == key:
+                current = _apply_state_cache["current"]
+                updated = _apply_state_cache["updated"]
+            else:
+                current = None
+                updated = None
+                text = read_text(current_path, 1 << 18)
+                if text:
+                    try:
+                        parsed = json.loads(text)
+                    except ValueError:
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        current = parsed
+                        updated = parse_iso(current.get("updatedAt"))
+                _apply_state_cache["key"] = key
+                _apply_state_cache["current"] = current
+                _apply_state_cache["updated"] = updated
+        if current is not None:
             state["current"] = current
-            updated = parse_iso(current.get("updatedAt"))
             fresh = updated is not None and (time.time() - updated) < APPLY_STALE_SECONDS
             state["inFlight"] = current.get("state") not in APPLY_TERMINAL and fresh
     with _last_request_lock:
@@ -1615,28 +1830,45 @@ def installed_shape(path: str) -> str | None:
     return key
 
 
+_live_status_cache: dict = {"key": None, "fields": None}
+_live_status_lock = threading.Lock()
+
+
 def read_live_status(now: float | None = None) -> dict:
     """The bridge's one-line answer to the last live file, under RUN_DIR:
     DSPLIVE gen= sha256= state=applied|refused|ignored|idle reason="" t_us=."""
     dante = stack() == "dante"
     path = (DANTE_RUN_DIR if dante else RUN_DIR) / "dsp-live.status"
-    text = read_text(path, 4096)
-    if not text or not text.startswith("DSPLIVE "):
-        return {"available": False,
-                "reason": "the Dante endpoint follows no live file (no preset is running)" if dante else
-                          "the bridge has no live file (the profile does not set DSP_LIVE=1)"}
-    fields: dict = {}
-    for match in re.finditer(r'(\w+)=("([^"]*)"|\S+)', text[len("DSPLIVE "):]):
-        fields[match.group(1)] = match.group(3) if match.group(3) is not None else match.group(2)
+    missing = {"available": False,
+               "reason": "the Dante endpoint follows no live file (no preset is running)" if dante else
+                         "the bridge has no live file (the profile does not set DSP_LIVE=1)"}
     try:
-        age = (now if now is not None else time.time()) - path.stat().st_mtime
+        info = os.stat(path)
     except OSError:
-        age = None
+        return missing
+    key = (str(path), info.st_mtime_ns, info.st_size, info.st_ino)
+    with _live_status_lock:
+        if _live_status_cache["key"] == key:
+            fields = _live_status_cache["fields"]
+        else:
+            text = read_text(path, 4096)
+            if not text or not text.startswith("DSPLIVE "):
+                fields = None
+            else:
+                parsed: dict = {}
+                for match in _RE_DSPLIVE_FIELD.finditer(text[len("DSPLIVE "):]):
+                    parsed[match.group(1)] = match.group(3) if match.group(3) is not None else match.group(2)
+                fields = parsed
+            _live_status_cache["key"] = key
+            _live_status_cache["fields"] = fields
+    if fields is None:
+        return missing
+    age = (now if now is not None else time.time()) - info.st_mtime
     gen = fields.get("gen")
     return {"available": True, "gen": int(gen) if gen and gen.isdigit() else None,
             "sha256": None if fields.get("sha256") in (None, "none") else fields.get("sha256"),
             "state": fields.get("state"), "reason": fields.get("reason", ""),
-            "ageSeconds": None if age is None else round(age, 1)}
+            "ageSeconds": round(age, 1)}
 
 
 def preset_slug(name: str) -> str:
@@ -1767,6 +1999,39 @@ MONITOR_FOLD_RESERVED = "off"
 MONITOR_SET_FIELDS = ("levelDb", "trimDb", "dim", "mute", "fold")
 MONITOR_PATCH_KEYS = frozenset(("set", "sets", *MONITOR_SET_FIELDS, "active", "dimDb", "subs", "solo", "outMute", "clearSolo"))
 
+_RE_DB = re.compile(_DB)
+_RE_MONITOR_STATE_HEAD = re.compile(r"MONITOR-STATE v=1 seq=([0-9]{1,18})")
+_RE_MONITOR_ACTIVE = re.compile(rf"active=(all|{_ID})")
+_RE_MONITOR_DIM_DB = re.compile(rf"dim_db=({_DB})")
+_RE_MONITOR_SUBS = re.compile(r"subs=(on|off)")
+_RE_MONITOR_STATE_SET = re.compile(
+    rf"set id=({_ID}) level_db=({_DB}) trim_db=({_DB}) dim=([01]) mute=([01]) fold=({_FOLD})"
+)
+_RE_MONITOR_SOLO = re.compile(rf"solo=({_FLAGS})")
+_RE_MONITOR_MUTE = re.compile(rf"mute=({_FLAGS})")
+_RE_MONITOR_LIMITS_PATTERNS = (
+    re.compile(r"MONITOR-LIMITS v=1"),
+    re.compile(rf"max_db=({_DB})"),
+    re.compile(r"start=(last|reference|fixed)"),
+    re.compile(rf"start_db=({_DB})"),
+    re.compile(r"lock=([01])"),
+)
+_RE_MONITOR_LIMITS_REF = re.compile(rf'ref id=({_ID}) level_db=({_DB}) note="({_TEXT}{{0,64}})"')
+_RE_MONITOR_STATUS_HEAD = re.compile(
+    rf'MONITOR v=1 gen=([0-9]{{1,18}}) seq=([0-9]{{1,18}}|none) state=(idle|start|applied|refused) '
+    rf'reason="({_TEXT}{{0,128}})" t_us=([0-9]{{1,20}})'
+)
+_RE_MONITOR_STATUS_DIMS = re.compile(rf"dim_db=({_DB}) subs=(on|off)")
+_RE_MONITOR_STATUS_SET = re.compile(
+    rf"set id=({_ID}) kind=(speakers|headphones) level_db=({_DB}) trim_db=({_DB}) dim=([01]) mute=([01]) "
+    rf"fold=({_FOLD}) folds=({_FOLD}(?:,{_FOLD}){{0,7}}) gain_db=({_DB}|-inf)"
+)
+_RE_MONITOR_STATUS_OUT = re.compile(
+    rf'out n=([0-9]{{1,2}}) set=({_ID}) role=(speaker|sub) label="({_TEXT}{{0,64}})"'
+)
+_RE_MONITOR_SOLO_MUTE = re.compile(rf"solo=({_FLAGS}) mute=({_FLAGS})")
+_RE_MONITOR_END = re.compile(r"end")
+
 
 class MonitorRefusal(Exception):
     """A request the monitor routes refuse: the HTTP status and why."""
@@ -1777,7 +2042,7 @@ class MonitorRefusal(Exception):
 
 
 def monitor_db(text: str, low: float, high: float) -> float:
-    if not re.fullmatch(_DB, text):
+    if not _RE_DB.fullmatch(text):
         raise ValueError(f"{text[:16]!r} is not a number with one decimal")
     value = float(text) + 0.0
     if not low <= value <= high:
@@ -1872,24 +2137,23 @@ def parse_monitor_state(text: str) -> tuple[int, dict]:
     lines = monitor_lines(text)
     at = 0
 
-    def line(pattern: str, what: str):
+    def line(pattern: re.Pattern, what: str):
         nonlocal at
         if at >= len(lines):
             raise ValueError(f"missing the {what} line")
-        match = re.fullmatch(pattern, lines[at])
+        match = pattern.fullmatch(lines[at])
         if match is None:
             raise ValueError(f"line {at + 1} is not the {what} line")
         at += 1
         return match
 
-    seq = int(line(r"MONITOR-STATE v=1 seq=([0-9]{1,18})", "header").group(1))
-    active = line(rf"active=(all|{_ID})", "active").group(1)
+    seq = int(line(_RE_MONITOR_STATE_HEAD, "header").group(1))
+    active = line(_RE_MONITOR_ACTIVE, "active").group(1)
     state = empty_monitor_state()
-    state["dimDb"] = monitor_db(line(rf"dim_db=({_DB})", "dim_db").group(1), *MONITOR_DIM)
-    state["subs"] = line(r"subs=(on|off)", "subs").group(1) == "on"
-    set_line = rf"set id=({_ID}) level_db=({_DB}) trim_db=({_DB}) dim=([01]) mute=([01]) fold=({_FOLD})"
+    state["dimDb"] = monitor_db(line(_RE_MONITOR_DIM_DB, "dim_db").group(1), *MONITOR_DIM)
+    state["subs"] = line(_RE_MONITOR_SUBS, "subs").group(1) == "on"
     while at < len(lines) and lines[at].startswith("set "):
-        match = line(set_line, "set")
+        match = line(_RE_MONITOR_STATE_SET, "set")
         ident = match.group(1)
         if ident in state["sets"]:
             raise ValueError(f"set {ident} is listed twice")
@@ -1902,9 +2166,9 @@ def parse_monitor_state(text: str) -> tuple[int, dict]:
     if active != "all" and active not in state["sets"]:
         raise ValueError(f"the active set {active} is not listed")
     state["active"] = active
-    state["solo"] = monitor_flags(line(rf"solo=({_FLAGS})", "solo").group(1))
-    state["outMute"] = monitor_flags(line(rf"mute=({_FLAGS})", "mute").group(1))
-    line("end", "end")
+    state["solo"] = monitor_flags(line(_RE_MONITOR_SOLO, "solo").group(1))
+    state["outMute"] = monitor_flags(line(_RE_MONITOR_MUTE, "mute").group(1))
+    line(_RE_MONITOR_END, "end")
     if at != len(lines):
         raise ValueError("lines after end")
     return seq, state
@@ -1930,18 +2194,16 @@ def parse_monitor_limits(text: str) -> dict:
     lines = monitor_lines(text)
     if len(lines) < 6:
         raise ValueError("too few lines")
-    patterns = (r"MONITOR-LIMITS v=1", rf"max_db=({_DB})", r"start=(last|reference|fixed)", rf"start_db=({_DB})",
-                r"lock=([01])")
     found = []
-    for index, pattern in enumerate(patterns):
-        match = re.fullmatch(pattern, lines[index])
+    for index, pattern in enumerate(_RE_MONITOR_LIMITS_PATTERNS):
+        match = pattern.fullmatch(lines[index])
         if match is None:
             raise ValueError(f"line {index + 1} is not what MONITOR-LIMITS has there")
         found.append(match)
     limits = {"maxDb": monitor_db(found[1].group(1), *MONITOR_MAX), "start": found[2].group(1),
               "startDb": monitor_db(found[3].group(1), *MONITOR_LEVEL), "lock": found[4].group(1) == "1", "refs": {}}
     for index, text_line in enumerate(lines[5:-1], start=6):
-        match = re.fullmatch(rf'ref id=({_ID}) level_db=({_DB}) note="({_TEXT}{{0,64}})"', text_line)
+        match = _RE_MONITOR_LIMITS_REF.fullmatch(text_line)
         if match is None:
             raise ValueError(f"line {index} is not a ref line")
         if match.group(1) in limits["refs"]:
@@ -1956,17 +2218,41 @@ def parse_monitor_limits(text: str) -> dict:
     return limits
 
 
+_monitor_limits_cache: dict = {"key": None, "limits": None}
+_monitor_limits_lock = threading.Lock()
+
+
+def _copy_monitor_limits(limits: dict) -> dict:
+    return {**limits, "refs": {k: dict(v) for k, v in limits["refs"].items()}}
+
+
 def read_monitor_limits() -> dict:
     """root's limits, with `file`: absent, present or invalid (an invalid
     file reads as the defaults, as it does for the owner)."""
+    path = APPLY_STATE / MONITOR_LIMITS
     try:
-        limits = parse_monitor_limits(read_monitor_file(APPLY_STATE / MONITOR_LIMITS, MONITOR_FILE_MAX))
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return {**default_monitor_limits(), "file": "absent"}
+    except OSError:
+        return {**default_monitor_limits(), "file": "invalid"}
+    if not stat.S_ISREG(info.st_mode):
+        return {**default_monitor_limits(), "file": "invalid"}
+    key = (str(path), info.st_mtime_ns, info.st_size, info.st_ino)
+    with _monitor_limits_lock:
+        if _monitor_limits_cache["key"] == key and _monitor_limits_cache["limits"] is not None:
+            return _copy_monitor_limits(_monitor_limits_cache["limits"])
+    try:
+        limits = parse_monitor_limits(read_monitor_file(path, MONITOR_FILE_MAX))
         limits["file"] = "present"
     except FileNotFoundError:
-        limits = {**default_monitor_limits(), "file": "absent"}
+        return {**default_monitor_limits(), "file": "absent"}
     except (OSError, ValueError):
         limits = {**default_monitor_limits(), "file": "invalid"}
-    return limits
+    with _monitor_limits_lock:
+        _monitor_limits_cache["key"] = key
+        _monitor_limits_cache["limits"] = limits
+    return _copy_monitor_limits(limits)
 
 
 def parse_monitor_status(text: str) -> dict:
@@ -1975,29 +2261,26 @@ def parse_monitor_status(text: str) -> dict:
     lines = monitor_lines(text)
     at = 0
 
-    def line(pattern: str, what: str):
+    def line(pattern: re.Pattern, what: str):
         nonlocal at
         if at >= len(lines):
             raise ValueError(f"missing the {what} line")
-        match = re.fullmatch(pattern, lines[at])
+        match = pattern.fullmatch(lines[at])
         if match is None:
             raise ValueError(f"line {at + 1} is not the {what} line")
         at += 1
         return match
 
-    head = line(r"MONITOR v=1 gen=([0-9]{1,18}) seq=([0-9]{1,18}|none) state=(idle|start|applied|refused) "
-                rf'reason="({_TEXT}{{0,128}})" t_us=([0-9]{{1,20}})', "header")
-    active = line(rf"active=(all|{_ID})", "active").group(1)
-    dims = line(rf"dim_db=({_DB}) subs=(on|off)", "dim_db")
+    head = line(_RE_MONITOR_STATUS_HEAD, "header")
+    active = line(_RE_MONITOR_ACTIVE, "active").group(1)
+    dims = line(_RE_MONITOR_STATUS_DIMS, "dim_db")
     status = {"gen": int(head.group(1)), "seq": None if head.group(2) == "none" else int(head.group(2)),
               "state": head.group(3), "reason": head.group(4), "tUs": int(head.group(5)), "active": active,
               "dimDb": monitor_db(dims.group(1), *MONITOR_DIM), "subs": dims.group(2) == "on",
               "sets": [], "outputs": []}
-    set_line = (rf"set id=({_ID}) kind=(speakers|headphones) level_db=({_DB}) trim_db=({_DB}) dim=([01]) mute=([01]) "
-                rf"fold=({_FOLD}) folds=({_FOLD}(?:,{_FOLD}){{0,7}}) gain_db=({_DB}|-inf)")
     ids = set()
     while at < len(lines) and lines[at].startswith("set "):
-        match = line(set_line, "set")
+        match = line(_RE_MONITOR_STATUS_SET, "set")
         # `off` is the compiler's reserved fold (MONITOR-FILES.md): never one to
         # listen in, so never offered, even from an owner that listed it.
         ident, folds = match.group(1), [f for f in match.group(8).split(",") if f != MONITOR_FOLD_RESERVED]
@@ -2019,15 +2302,15 @@ def parse_monitor_status(text: str) -> dict:
         raise ValueError(f"the active set {active} is not listed")
     pairs = set()
     while at < len(lines) and lines[at].startswith("out "):
-        match = line(rf'out n=([0-9]{{1,2}}) set=({_ID}) role=(speaker|sub) label="({_TEXT}{{0,64}})"', "out")
+        match = line(_RE_MONITOR_STATUS_OUT, "out")
         number, owner_set = int(match.group(1)), match.group(2)
         if number > 15 or owner_set not in ids or (number, owner_set) in pairs or len(pairs) >= 64:
             raise ValueError(f"line {at}: output {number} of {owner_set} is out of range, unknown or repeated")
         pairs.add((number, owner_set))
         status["outputs"].append({"n": number, "set": owner_set, "role": match.group(3), "label": match.group(4)})
-    arrays = line(rf"solo=({_FLAGS}) mute=({_FLAGS})", "solo")
+    arrays = line(_RE_MONITOR_SOLO_MUTE, "solo")
     status["solo"], status["outMute"] = monitor_flags(arrays.group(1)), monitor_flags(arrays.group(2))
-    line("end", "end")
+    line(_RE_MONITOR_END, "end")
     if at != len(lines):
         raise ValueError("lines after end")
     return status
@@ -2044,7 +2327,7 @@ def read_monitor_status() -> tuple[dict | None, str]:
         info = os.stat(MONITOR_STATUS)
     except OSError:
         return None, "The Dante endpoint has written no monitor status: its preset has no monitor block, or it is not running."
-    identity = (info.st_mtime_ns, info.st_size, info.st_ino)
+    identity = (str(MONITOR_STATUS), info.st_mtime_ns, info.st_size, info.st_ino)
     with _monitor_status_lock:
         if _monitor_status_cache["identity"] != identity:
             try:
@@ -2177,6 +2460,17 @@ def monitor_patch(body, status: dict) -> dict:
     return patch
 
 
+def _copy_monitor_state(state: dict) -> dict:
+    return {
+        "active": state["active"],
+        "dimDb": state["dimDb"],
+        "subs": state["subs"],
+        "sets": {k: dict(v) for k, v in state["sets"].items()},
+        "solo": list(state["solo"]),
+        "outMute": list(state["outMute"]),
+    }
+
+
 class MonitorStore:
     """The state the page asks for, in memory and in the state file.
 
@@ -2196,6 +2490,7 @@ class MonitorStore:
         self.keep_path = state_dir / MONITOR_FILE
         self.clock = clock
         self._lock = threading.Lock()
+        self._wake = threading.Event()
         self.state = empty_monitor_state()
         self.seq = 0
         self.run_written = False    # a valid run file is ours: never adopt the owner's start again
@@ -2226,7 +2521,7 @@ class MonitorStore:
         call. Caller holds the lock."""
         if self.run_written or not status or status["state"] != "start":
             return
-        state = json.loads(json.dumps(self.state))
+        state = _copy_monitor_state(self.state)
         for row in status["sets"]:
             state["sets"][row["id"]] = {key: row[key] for key in MONITOR_SET_FIELDS}
         state["active"] = status["active"]
@@ -2241,18 +2536,19 @@ class MonitorStore:
             return
         self.state, self.seq, self.run_written = state, seq, True
         self.dirty, self.last_change = True, self.clock()
+        self._wake.set()
 
     def view(self, status: dict | None) -> tuple[dict, int]:
         with self._lock:
             self.adopt(status)
-            return json.loads(json.dumps(self.state)), self.seq
+            return _copy_monitor_state(self.state), self.seq
 
     @staticmethod
     def seeded(state: dict, status: dict) -> dict:
         """A copy of `state` holding every set of the running preset (a new
         one at the owner's values), and at most MONITOR_SETS_MAX sets: the
         remembered ones of other presets go first, oldest first."""
-        state = json.loads(json.dumps(state))
+        state = _copy_monitor_state(state)
         running = [row["id"] for row in status["sets"]]
         for row in status["sets"]:
             if row["id"] not in state["sets"]:
@@ -2283,11 +2579,14 @@ class MonitorStore:
             for key in ("active", "dimDb", "subs", "solo", "outMute"):
                 if key in patch:
                     state[key] = patch[key]
+            if self.run_written and state == self.state:
+                return _copy_monitor_state(self.state), self.seq
             seq = self.seq + 1
             write_monitor_file(self.run_path, render_monitor_state(seq, state).encode("ascii"))
             self.state, self.seq, self.run_written = state, seq, True
             self.dirty, self.last_change = True, self.clock()
-            return json.loads(json.dumps(state)), seq
+            self._wake.set()
+            return _copy_monitor_state(state), seq
 
     def remembered_text(self) -> bytes:
         return render_monitor_state(self.seq, {**self.state, "solo": [False] * 16}).encode("ascii")
@@ -2316,20 +2615,55 @@ class MonitorStore:
         return True
 
     def run(self, stop: threading.Event, period: float = 0.5, status=None) -> None:
-        """Every period: the remembered copy (tick) and, while no run file is
-        ours, the owner's start adopted from `status()` (the owner's status
-        when the monitor is available, else None), so the run file is written
-        after a boot even if no page asks."""
-        while not stop.wait(period):
-            if status is not None and not self.run_written:
-                try:
-                    current = status()
-                except Exception as error:     # a look that fails is tried again next period
-                    print(f"monitor: could not read the owner's status: {error}", file=sys.stderr, flush=True)
-                    current = None
+        """Adopt the owner's start from `status()` while no run file is ours
+        (polling at `period`), then sleep event-driven on `self._wake` until a
+        knob move arrives and persist after MONITOR_PERSIST_S debounce."""
+        orig_set = getattr(stop, "set", None)
+        hooked = False
+        if callable(orig_set):
+            def _stop_and_wake() -> None:
+                orig_set()
+                self._wake.set()
+            try:
+                stop.set = _stop_and_wake
+                hooked = True
+            except AttributeError:
+                hooked = False
+        try:
+            while not stop.is_set():
+                self._wake.clear()
+                if stop.is_set():
+                    break
                 with self._lock:
-                    self.adopt(current)
-            self.tick()
+                    run_written = self.run_written
+                    dirty = self.dirty
+                    last_change = self.last_change
+                if not run_written:
+                    if stop.wait(period):
+                        break
+                    if status is not None and not self.run_written:
+                        try:
+                            current = status()
+                        except Exception as error:     # a look that fails is tried again next period
+                            print(f"monitor: could not read the owner's status: {error}", file=sys.stderr, flush=True)
+                            current = None
+                        with self._lock:
+                            self.adopt(current)
+                    self.tick()
+                elif dirty:
+                    remaining = max(0.0, MONITOR_PERSIST_S - (self.clock() - last_change))
+                    if remaining > 0.0:
+                        if stop.wait(remaining):
+                            break
+                    self.tick()
+                else:
+                    self._wake.wait(None if hooked else 1.0)
+        finally:
+            if hooked:
+                try:
+                    stop.set = orig_set
+                except AttributeError:
+                    pass
 
 
 # ------------------------------------------------------------------ presets
@@ -2676,6 +3010,10 @@ class Handler(BaseHTTPRequestHandler):
         happens here, in this connection's own thread, under the timeout.
         A failed handshake is a closed connection, not a traceback."""
         self.handshake_failed = False
+        try:
+            self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         if isinstance(self.request, ssl.SSLSocket):
             try:
                 self.request.settimeout(self.timeout)
@@ -2703,12 +3041,27 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Strict-Transport-Security", HSTS)
         super().end_headers()
 
-    def log_message(self, fmt: str, *args) -> None:  # quieter journal
-        if self.command != "GET" or not self.path.startswith("/api/health"):
-            sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+    _QUIET_ROUTES = frozenset((
+        ("GET", "/api/meters"),
+        ("HEAD", "/api/meters"),
+        ("GET", "/api/monitor"),
+        ("HEAD", "/api/monitor"),
+        ("POST", "/api/monitor"),
+        ("GET", "/api/apply/status"),
+        ("HEAD", "/api/apply/status"),
+    ))
 
-    def send_json(self, payload, status: int = 200) -> None:
-        body = json.dumps(payload).encode("utf-8")
+    def log_message(self, fmt: str, *args) -> None:  # quieter journal
+        cmd = getattr(self, "command", None)
+        route = urlparse(getattr(self, "path", "") or "").path
+        if cmd == "GET" and route == "/api/health":
+            return
+        if fmt == '"%s" %s %s' and len(args) == 3 and str(args[1]) in ("200", "304"):
+            if (cmd, route) in self._QUIET_ROUTES:
+                return
+        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+    def send_json_bytes(self, body: bytes, status: int = 200) -> None:
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -2716,6 +3069,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+    def send_json(self, payload, status: int = 200) -> None:
+        self.send_json_bytes(json.dumps(payload, separators=(",", ":")).encode("utf-8"), status)
 
     def send_error_json(self, status: int, message: str) -> None:
         self.send_json({"ok": False, "error": message}, status)
@@ -2901,12 +3257,11 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
         elif route == "/api/health":
             # The shared snapshot is not touched: the access block is this request's.
-            self.send_json({**self.collector.snapshot(),
-                            "access": {"role": self.role, "openMonitor": self.open_monitor}})
+            self.send_json_bytes(self.collector.snapshot_json(self.role, self.open_monitor))
         elif route == "/api/meters":
             # Fresh on every request, parsed once per file version: the page
             # polls this at up to 10 Hz and the file is two kilobytes on tmpfs.
-            self.send_json(read_meters())
+            self.send_json_bytes(read_meters_json())
         elif route == "/api/monitor":
             # Fresh on every request, as /api/meters: a stat of the owner's
             # status file, parsed again only when it changed.
@@ -3681,21 +4036,88 @@ class Handler(BaseHTTPRequestHandler):
             return
         if target.is_dir():
             target = target / "index.html"
-        if not target.is_file():
+        try:
+            st = target.stat()
+        except OSError:
             self.send_error_json(HTTPStatus.NOT_FOUND, "Not found")
             return
-        try:
-            body = target.read_bytes()
-        except OSError:
-            self.send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "Could not read file")
+        if not stat.S_ISREG(st.st_mode):
+            self.send_error_json(HTTPStatus.NOT_FOUND, "Not found")
             return
+        cache_key = (str(target), st.st_mtime_ns, st.st_size)
+        with _static_lock:
+            cached = _static_cache.get(cache_key)
+        if cached is None:
+            try:
+                raw = target.read_bytes()
+            except OSError:
+                self.send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "Could not read file")
+                return
+            etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+            gz = gzip.compress(raw, compresslevel=6) if len(raw) >= 256 else None
+            if gz is not None and len(gz) >= len(raw):
+                gz = None
+            cached = (raw, gz, etag)
+            with _static_lock:
+                if len(_static_cache) > 128:
+                    _static_cache.clear()
+                _static_cache[cache_key] = cached
+        raw, gz, etag = cached
+        inm = self.headers.get("If-None-Match")
+        if inm:
+            tags = [t.strip() for t in inm.split(",")]
+            if "*" in tags or etag in tags or f"W/{etag}" in tags:
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                self.send_header("ETag", etag)
+                self.send_header("Vary", "Accept-Encoding")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                return
+        accept_enc = (self.headers.get("Accept-Encoding") or "").lower()
+        use_gzip = gz is not None and bool(_RE_GZIP_ACCEPT.search(accept_enc))
+        body = gz if use_gzip else raw
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", MIME.get(target.suffix, "application/octet-stream"))
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("ETag", etag)
+        self.send_header("Vary", "Accept-Encoding")
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+
+_static_cache: dict[tuple[str, int, int], tuple[bytes, bytes | None, str]] = {}
+_static_lock = threading.Lock()
+
+
+class BoundedHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with a larger listen backlog and bounded concurrency."""
+
+    request_queue_size = SERVER_REQUEST_QUEUE_SIZE
+    daemon_threads = True
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True) -> None:
+        self._conn_sem = threading.BoundedSemaphore(MAX_CONCURRENT_CONNECTIONS)
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate)
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+    def process_request(self, request, client_address) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._conn_sem.release()
+            raise
 
 
 # --------------------------------------------------------------------- main
@@ -3721,7 +4143,7 @@ def tls_context(cert: str, key: str) -> ssl.SSLContext:
 def make_server(bind: str, port: int, context: ssl.SSLContext | None = None) -> ThreadingHTTPServer:
     """The HTTP(S) server. With a context, accepted connections are wrapped
     without a handshake; Handler.setup performs it in the connection's thread."""
-    server = ThreadingHTTPServer((bind, port), Handler)
+    server = BoundedHTTPServer((bind, port), Handler)
     server.daemon_threads = True
     if context is not None:
         server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)

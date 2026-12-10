@@ -312,7 +312,7 @@ class HealthActionsTests(unittest.TestCase):
         conf = root / "aes67.conf"
         conf.write_text("PROFILE=dsp-direct\nPROFILE_DSP_DIRECT_STATUS=accepted\nPROFILE_DSP_DIRECT_TARGET=48\n")
         self.web = base.load(self.spool, conf)
-        self.web.run = lambda argv, timeout=4.0: "active"
+        self.web.run = lambda argv, timeout=4.0: "\n".join(["active"] * max(1, len(argv) - 2))
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -346,11 +346,11 @@ class HealthActionsTests(unittest.TestCase):
         self.assertEqual(self.actions("aes67", auth=False)["actions"], ["restart-audio", "bundle", "reboot", "shutdown"])
 
     def test_empty_when_apply_is_unavailable(self):
-        self.web.run = lambda argv, timeout=4.0: "inactive"
+        self.web.run = lambda argv, timeout=4.0: "\n".join(["inactive"] * max(1, len(argv) - 2))
         apply = self.actions("dante")
         self.assertFalse(apply["available"])
         self.assertEqual(apply["actions"], [])
-        self.web.run = lambda argv, timeout=4.0: "active"
+        self.web.run = lambda argv, timeout=4.0: "\n".join(["active"] * max(1, len(argv) - 2))
         os.rmdir(self.spool / "inbox")
         apply = self.actions("aes67")
         self.assertFalse(apply["available"])

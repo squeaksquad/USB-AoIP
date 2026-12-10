@@ -28,7 +28,7 @@ function card(c) {
       <span class="cr-trim-name"><i class="dot${s.playing ? ' on' : ''}" aria-hidden="true"></i><strong>${esc(s.label)}</strong><span class="muted">plays at ${esc(s.plays)}</span></span>
       <span class="muted">Trim</span>
       <button type="button" class="step" ${cr('trim-step', s.id, -1)} aria-label="Lower the ${esc(s.label)} trim by 0.5 dB">−</button>
-      <input type="text" inputmode="decimal" class="cr-num" data-m="trim" data-v="${esc(s.id)}" value="${esc(dbWords(s.trim))}" aria-label="${esc(s.label)} trim in dB, from −12 to +12">
+      <input type="text" inputmode="text" class="cr-num" data-m="trim" data-v="${esc(s.id)}" value="${esc(dbWords(s.trim))}" aria-label="${esc(s.label)} trim in dB, from −12 to +12">
       <button type="button" class="step" ${cr('trim-step', s.id, 1)} aria-label="Raise the ${esc(s.label)} trim by 0.5 dB">+</button></div>`).join('')}</div>`;
   const folds = !c.showFolds ? '' : `<div class="cr-folds" role="group" aria-label="Listen as"><span class="muted">Listen as</span>${c.folds.map(f => `<button type="button" ${cr('fold', k, f.fold)} ${pressed(f.on)} aria-label="Listen as ${esc(f.label)}">${esc(f.label)}</button>`).join('')}</div>`;
   const subs = !c.subs ? '' : `<button type="button" class="cr-subs${c.subs.on ? '' : ' off'}" ${cr('subs')} ${pressed(c.subs.on)}
@@ -38,7 +38,7 @@ function card(c) {
     ? `<span class="muted">Reference ${esc(dbWords(c.ref))}${c.note ? ` · ${esc(c.note)}` : ''}.</span>`
     : c.locked
     ? `<span class="muted">Reference ${esc(dbWords(c.ref))}${c.note ? ` · ${esc(c.note)}` : ''}. The reference is locked on the System tab.</span>`
-    : `<span class="muted">Reference</span><input type="text" inputmode="decimal" class="cr-num cr-ref" data-m="ref" data-v="${esc(k)}" value="${esc(dbWords(c.ref))}" aria-label="${esc(t)} reference level in dB" ${disabledAttr(c.busy)}>
+    : `<span class="muted">Reference</span><input type="text" inputmode="text" class="cr-num cr-ref" data-m="ref" data-v="${esc(k)}" value="${esc(dbWords(c.ref))}" aria-label="${esc(t)} reference level in dB" ${disabledAttr(c.busy)}>
       <input type="text" class="cr-note" data-m="note" data-v="${esc(k)}" value="${esc(c.note)}" maxlength="64" placeholder="What it measures, e.g. 79 dB SPL" aria-label="What the ${esc(t)} reference measures" ${disabledAttr(c.busy)}>`;
   const refRow = c.refOpen || subs ? `<div class="cr-refrow">${subs}${refFields}</div>` : '';
   return `<section class="cr-card kind-${esc(c.kind)}${c.wide ? ' wide' : ''}" id="cr-card-${esc(k)}" aria-label="${esc(t)} level">
@@ -50,18 +50,20 @@ function card(c) {
     <div class="cr-controls dense">
       <div class="cr-head"><strong class="cr-title">${esc(t)}</strong>
         <button type="button" class="cr-state${c.tone ? ` tone-${c.tone}` : ''}" ${cr('ref-toggle', k)} aria-expanded="${c.refOpen}" aria-label="Reference settings for ${esc(t)}: ${esc(c.state)}" title="Reference settings">${esc(c.state)}</button></div>
-      <input type="text" inputmode="decimal" class="cr-level" data-m="level" data-v="${esc(k)}" value="${esc(dbWords(c.level))}" aria-label="${esc(t)} level in dB, from −60 to ${esc(dbWords(c.maxDb))}">
+      <input type="text" inputmode="text" class="cr-level" data-m="level" data-v="${esc(k)}" value="${esc(dbWords(c.level))}" aria-label="${esc(t)} level in dB, from −60 to ${esc(dbWords(c.maxDb))}">
       <div class="cr-buttons">
         <button type="button" ${cr('step', k, -1)} aria-label="Lower ${esc(t)} by 1 dB">−</button>
         <button type="button" ${cr('step', k, 1)} aria-label="Raise ${esc(t)} by 1 dB">+</button>
         <button type="button" class="cr-dim" ${cr('dim', k)} ${pressed(c.dim)}>Dim</button>
         <button type="button" class="cr-mute" ${cr('mute', k)} ${pressed(c.mute)}>Mute</button>
+      </div>
+      <div class="cr-ref-buttons">
         <button type="button" ${cr('to-ref', k)} aria-label="Go to the reference level, ${esc(dbWords(c.ref))}" title="Go to the reference level, ${esc(dbWords(c.ref))}">Ref</button>
         ${c.locked || !c.canStore ? '' : `<button type="button" class="cr-set" ${cr('set-ref', k)} aria-label="Store ${esc(dbWords(c.level))} as the reference for ${esc(t)}" title="Store ${esc(dbWords(c.level))} as the reference for ${esc(t)}" ${disabledAttr(c.busy)}>Set</button>`}
       </div>
     </div>
     <div class="cr-side">
-      <span class="cr-peak" role="status"><span>Hearing the computer</span><span id="crp-${esc(k)}">${esc(c.peakText)}</span></span>
+      <span class="cr-peak"><span>Hearing the computer</span><span id="crp-${esc(k)}">${esc(c.peakText)}</span></span>
       ${bank(c)}
     </div>
     ${trims}${folds}${refRow}

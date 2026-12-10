@@ -10,7 +10,7 @@ Description=USB 16x16: performance CPU governor for the AES67 bridge (Phase 6 le
 # writing sysfs itself, so there is one place the lever lives. Stopping
 # the unit puts ondemand back, which is the rollback.
 ConditionPathExists=/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor
-Before=usb16x16-aes67.service
+Before=usb16x16-dante.service usb16x16-statime.service usb16x16-aes67.service
 
 [Service]
 Type=oneshot

@@ -15,6 +15,7 @@ ExecStart=/usr/local/sbin/usb16x16-wlan-guard
 Restart=always
 RestartSec=10
 Nice=10
+CPUAffinity=0
 
 [Install]
 WantedBy=multi-user.target

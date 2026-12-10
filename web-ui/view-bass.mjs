@@ -25,11 +25,11 @@ export function bassView(S) {
   const rows = sources.map(i => {
     const v = c.inputs[i], lfe = i === c.lfe.input;
     return `<div class="bass-row ${lfe ? 'is-lfe' : ''}" role="row"><strong role="rowheader">${pad(i)} ${esc(v.label)}${lfe ? ' <span class="tag">LFE</span>' : ''}</strong>
-      ${lfe ? `<span class="muted span-2">Low-pass ${c.lfe.lowpassHz} Hz, ${c.lfe.slope} dB/oct</span>` : `
-      <span class="hp-cell"><button type="button" class="toggle" data-act="bass-hp" data-v="${i}" ${pressed(v.crossover)} ${on ? '' : 'disabled'} aria-label="High-pass on ${esc(v.label)}">${v.crossover ? 'On' : 'Off'}</button>
+      ${lfe ? `<span class="muted span-2" role="cell">Low-pass ${c.lfe.lowpassHz} Hz, ${c.lfe.slope} dB/oct</span>` : `
+      <span class="hp-cell" role="cell"><button type="button" class="toggle" data-act="bass-hp" data-v="${i}" ${pressed(v.crossover)} ${on ? '' : 'disabled'} aria-label="High-pass on ${esc(v.label)}">${v.crossover ? 'On' : 'Off'}</button>
         ${numField({f: 'in.highpassHz', i, value: v.highpassHz, label: `High-pass of ${v.label}, in Hz`, unit: 'Hz', off: !on || !v.crossover})}</span>
-      ${numField({f: 'in.lowpassHz', i, value: v.lowpassHz, label: `Bass low-pass of ${v.label}, in Hz`, unit: 'Hz', off: !on})}`}
-      ${subs.map(({o, i: j}) => `<input type="text" inputmode="decimal" class="send" data-f="send" data-i="${i},${j}" data-k="send:${i},${j}" value="${dbText(c.sends[i][j])}" ${!lfe && !on ? 'disabled' : ''} aria-label="${esc(v.label)} to ${esc(o.label)}, in dB, or off">`).join('')}</div>`;
+      <span role="cell">${numField({f: 'in.lowpassHz', i, value: v.lowpassHz, label: `Bass low-pass of ${v.label}, in Hz`, unit: 'Hz', off: !on})}</span>`}
+      ${subs.map(({o, i: j}) => `<span role="cell"><input type="text" inputmode="text" class="send" data-f="send" data-i="${i},${j}" data-k="send:${i},${j}" value="${dbText(c.sends[i][j])}" ${!lfe && !on ? 'disabled' : ''} aria-label="${esc(v.label)} to ${esc(o.label)}, in dB, or off"></span>`).join('')}</div>`;
   }).join('');
   const note = S.polarity;
   // Added speaker sets: where their bass goes (model v3's subwoofer choice).

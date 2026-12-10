@@ -172,10 +172,12 @@ test('piStore lists, reads, writes and deletes over the API', async () => {
   const store = piStore(fetchImpl);
   await store.refresh();
   assert.deepEqual(Object.keys(store.cache), ['Room A']);
+  const readsAfterRefresh = calls.filter(c => c.startsWith('GET ')).length;
   await store.save('Room B', {version: 2});
   assert.deepEqual(Object.keys(store.cache).sort(), ['Room A', 'Room B']);
   await store.remove('Room A');
   assert.deepEqual(Object.keys(store.cache), ['Room B']);
+  assert.equal(calls.filter(c => c.startsWith('GET ')).length, readsAfterRefresh, 'save and remove update local cache without re-fetching');
   assert.ok(calls.some(c => c === 'PUT /api/presets/Room%20B'), 'names are URL-encoded');
 });
 
@@ -619,6 +621,13 @@ test('Dante: apply steps and receipts are worded for the endpoint', () => {
     assert.doesNotMatch(applyStepLabel(step, 'dante'), forbidden, step);
   }
   assert.equal(applyLine({current: {stack: 'dante', kind: 'profile', state: 'starting', profile: 'dante-room-a'}}), 'Starting the Dante service (dante-room-a)…');
+  assert.equal(applyStepLabel('host-follow', 'dante'), 'Asking the host to follow the rate');
+  assert.doesNotMatch(applyStepLabel('host-follow', 'dante'), /\bMac\b/);
+  assert.equal(applyLine({current: {kind: 'rate', stack: 'dante', state: 'host-follow', rate: {from: 48000, to: 96000}}}), 'Asking the host to follow the rate (96 kHz)…');
+  assert.equal(applyLine({current: {kind: 'rate', state: 'done', finishedAt: 'T', rate: {from: 48000, to: 44100}, request: {requestedBy: 'bryan'}}}), 'Sample rate set to 44.1 kHz by bryan · live since T.');
+  assert.equal(applyLine({current: {kind: 'rate', state: 'rolled-back', rate: {from: 48000, to: 96000}, error: 'timeout'}}), 'Could not switch sample rate to 96 kHz; rolled back to 48 kHz. timeout');
+  assert.equal(applyLine({current: {kind: 'rate', state: 'failed', request: {rate: 96000}, error: 'both'}}), 'Sample rate change to 96 kHz failed and the rollback failed too: both. Check the Pi.');
+  assert.equal(applyLine({current: {kind: 'rate', state: 'refused', error: 'rate locked'}}), 'Refused: rate locked');
 });
 
 test('Dante: the DSP row says ready or running, never under development', () => {

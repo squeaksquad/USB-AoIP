@@ -70,11 +70,11 @@ export function safetyPanel(S) {
       <span role="status" class="action-note${sf.note ? ` tone-${esc(sf.note.tone)}` : ''}">${esc(sf.note?.text || '')}</span></div>
     <div class="safety-grid">
       <label class="stack">Loudest the knobs can go
-        <input type="text" inputmode="decimal" class="safety-num" data-m="sf-max" value="${esc(dbWords(l.maxDb))}" aria-label="Loudest the knobs can go, in dB, from −30 to 0" ${disabledAttr(off)}>
+        <input type="text" inputmode="text" class="safety-num" data-m="sf-max" value="${esc(dbWords(l.maxDb))}" aria-label="Loudest the knobs can go, in dB, from −30 to 0" ${disabledAttr(off)}>
         <span class="muted">${esc(sf.notes.maxNote)}</span></label>
       <div class="stack" role="group" aria-label="Level after power-up">Level when the device powers up
         <div class="toolbar">${START_RULES.map(([v, label]) => `<button type="button" data-act="sf-start" data-v="${v}" ${pressed(l.start === v)} ${disabledAttr(off)}>${esc(label)}</button>`).join('')}
-          ${l.start === 'fixed' ? `<input type="text" inputmode="decimal" class="safety-num" data-m="sf-start-db" value="${esc(dbWords(l.startDb))}" aria-label="Fixed level after power-up, in dB" ${disabledAttr(off)}>` : ''}</div>
+          ${l.start === 'fixed' ? `<input type="text" inputmode="text" class="safety-num" data-m="sf-start-db" value="${esc(dbWords(l.startDb))}" aria-label="Fixed level after power-up, in dB" ${disabledAttr(off)}>` : ''}</div>
         <span class="muted">${esc(sf.notes.startNote)}</span></div>
       <div class="stack">Reference level
         <button type="button" class="toggle safety-lock" data-act="sf-lock" ${pressed(l.lock)} ${disabledAttr(off)}>${l.lock ? 'Locked' : 'Not locked'}</button>

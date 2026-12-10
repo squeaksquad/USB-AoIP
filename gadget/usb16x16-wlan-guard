@@ -26,6 +26,12 @@
 #   - when RELOAD_AFTER such attempts in a row fail, it reloads the Wi-Fi
 #     driver (what cleared the wedged firmware on 2026-11-22) and tries again,
 #     at most once per RELOAD_GAP seconds.
+#   - when a driver reload fails to restore connectivity on the next bad cycle
+#     and the interface's NetworkManager profile pins 5 GHz (802-11-wireless.band=a),
+#     it escalates once per BAND_TOGGLE_COOLDOWN seconds by temporarily switching
+#     to 2.4 GHz (band=bg), connecting to clear stuck AP steering/station state
+#     (2026-12-10 ASSOC-REJECT status_code=16), then always restoring band=a
+#     and reconnecting.
 #
 # Management only: nothing here touches eth0, the Dante stack or the gadget.
 # It does nothing while Wi-Fi is switched off (`nmcli radio wifi off`). To
@@ -35,7 +41,8 @@
 # Options (for the test): --ticks N ends after N passes. Environment:
 # USB16X16_WLAN_IF, USB16X16_WLAN_GUARD_INTERVAL (0 also skips every wait),
 # USB16X16_WLAN_GUARD_SYS (the sysfs root), USB16X16_WLAN_GUARD_STUBS (a
-# directory of stand-in commands put first on PATH).
+# directory of stand-in commands put first on PATH), RELOAD_GAP (default 600),
+# BAND_TOGGLE_COOLDOWN (default 1800, 0 disables), BAND_TOGGLE_SETTLE (default 5).
 set -u
 PATH=${USB16X16_WLAN_GUARD_STUBS:+$USB16X16_WLAN_GUARD_STUBS:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -44,7 +51,9 @@ INTERVAL=${USB16X16_WLAN_GUARD_INTERVAL:-20}
 SYS=${USB16X16_WLAN_GUARD_SYS:-/sys}
 FAILS=3            # unhealthy passes in a row before a reconnect
 RELOAD_AFTER=2     # failed reconnects in a row before a driver reload
-RELOAD_GAP=600     # seconds between driver reloads
+RELOAD_GAP=${RELOAD_GAP:-600}                  # seconds between driver reloads
+BAND_TOGGLE_COOLDOWN=${BAND_TOGGLE_COOLDOWN:-1800} # seconds between band-toggle escalations (0 disables)
+BAND_TOGGLE_SETTLE=${BAND_TOGGLE_SETTLE:-5}        # seconds to settle on 2.4 GHz before restoring 5 GHz
 
 ticks=0
 [ "${1:-}" = --ticks ] && ticks=${2:?--ticks needs a number}
@@ -87,6 +96,90 @@ healthy() {
 
 reconnect() { nmcli -w 45 device connect "$IF" >/dev/null 2>&1; }
 
+nm_conn_field() {
+  local conn=$1 field=$2
+  nmcli -t -f "$field" connection show "$conn" 2>/dev/null | sed -n "s/^${field//./\\.}:\\(.*\\)/\\1/p" | head -n1
+}
+
+# Print the NM connection name for $IF if its 802-11-wireless.band is 'a'.
+find_band_a_conn() {
+  local active band line dev rest type name iface
+  local bound_count=0 bound_a_count=0 bound_cand=''
+  local unbound_a_count=0 unbound_cand=''
+
+  active=$(nmcli -t -f GENERAL.CONNECTION device show "$IF" 2>/dev/null | sed -n 's/^GENERAL\.CONNECTION://p' | head -n1)
+  if [ -n "$active" ] && [ "$active" != "--" ]; then
+    band=$(nm_conn_field "$active" 802-11-wireless.band)
+    [ "$band" = a ] || return 1
+    printf '%s\n' "$active"
+    return 0
+  fi
+
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    dev=${line##*:}
+    rest=${line%:*}
+    type=${rest##*:}
+    name=${rest%:*}
+    name=${name//\\:/:}
+    [ "$type" = 802-11-wireless ] || continue
+    if [ -n "$dev" ] && [ "$dev" != "--" ] && [ "$dev" != "$IF" ]; then
+      continue
+    fi
+    iface=$(nm_conn_field "$name" connection.interface-name)
+    if [ -n "$iface" ] && [ "$iface" != "--" ] && [ "$iface" != "$IF" ]; then
+      continue
+    fi
+    band=$(nm_conn_field "$name" 802-11-wireless.band)
+    if [ "$iface" = "$IF" ]; then
+      bound_count=$((bound_count + 1))
+      if [ "$band" = a ]; then
+        bound_a_count=$((bound_a_count + 1))
+        bound_cand=$name
+      fi
+    elif [ "$band" = a ]; then
+      unbound_a_count=$((unbound_a_count + 1))
+      unbound_cand=$name
+    fi
+  done < <(nmcli -t -f NAME,TYPE,DEVICE connection show 2>/dev/null)
+
+  if [ "$bound_count" -gt 0 ]; then
+    [ "$bound_a_count" -eq 1 ] && [ "$bound_count" -eq 1 ] || return 1
+    printf '%s\n' "$bound_cand"
+    return 0
+  fi
+  if [ "$unbound_a_count" -eq 1 ]; then
+    printf '%s\n' "$unbound_cand"
+    return 0
+  fi
+  return 1
+}
+
+band_toggle_ready() {
+  [ "${BAND_TOGGLE_COOLDOWN:-0}" -gt 0 ] 2>/dev/null || return 1
+  [ $((SECONDS - last_band_toggle)) -ge "$BAND_TOGGLE_COOLDOWN" ]
+}
+
+band_toggle_recovery() {
+  local conn=$1
+  log "band-toggle recovery on '$conn': temporarily switching to 2.4 GHz (band=bg)"
+  if nmcli connection modify "$conn" 802-11-wireless.band bg >/dev/null 2>&1; then
+    if nmcli -w 30 connection up "$conn" >/dev/null 2>&1; then
+      log "band-toggle recovery on '$conn': 2.4 GHz connected; settling ${BAND_TOGGLE_SETTLE}s"
+      [ "$BAND_TOGGLE_SETTLE" = 0 ] || nap "$BAND_TOGGLE_SETTLE"
+    else
+      log "band-toggle recovery on '$conn': 2.4 GHz connect failed"
+    fi
+  else
+    log "band-toggle recovery on '$conn': failed to set band=bg"
+  fi
+  log "band-toggle recovery on '$conn': restoring 5 GHz (band=a)"
+  nmcli connection modify "$conn" 802-11-wireless.band a >/dev/null 2>&1 ||
+    log "band-toggle recovery on '$conn': failed to restore band=a"
+  nmcli -w 45 connection up "$conn" >/dev/null 2>&1 ||
+    log "band-toggle recovery on '$conn': 5 GHz reconnect failed"
+}
+
 reload_driver() {
   local h i
   log "reloading the driver ($HOLDERS$MODULE)"
@@ -104,7 +197,9 @@ reload_driver() {
 
 fails=0
 tries=0
+reloaded=0
 last_reload=-$RELOAD_GAP
+last_band_toggle=-$BAND_TOGGLE_COOLDOWN
 n=0
 learn_driver
 log "watching $IF every ${INTERVAL}s (driver $MODULE)"
@@ -123,15 +218,28 @@ while :; do
     esac
     if healthy; then
       [ $fails -lt $FAILS ] || log "$IF is back"
-      fails=0; tries=0
+      fails=0; tries=0; reloaded=0
       learn_driver
     else
       fails=$((fails + 1))
       if [ $fails -ge $FAILS ]; then
+        if [ $reloaded -eq 1 ]; then
+          reloaded=0
+          if band_toggle_ready && conn=$(find_band_a_conn); then
+            last_band_toggle=$SECONDS
+            tries=$((tries + 1))
+            log "$IF still down after driver reload ($fails passes): escalating to band-toggle"
+            band_toggle_recovery "$conn"
+            [ "$ticks" = 0 ] || [ $n -lt "$ticks" ] || break
+            nap "$INTERVAL"
+            continue
+          fi
+        fi
         if [ $tries -ge $RELOAD_AFTER ] && [ $((SECONDS - last_reload)) -ge $RELOAD_GAP ]; then
           last_reload=$SECONDS
           tries=0
           reload_driver
+          reloaded=1
         fi
         tries=$((tries + 1))
         log "$IF has no working link ($fails passes): reconnecting (attempt $tries)"

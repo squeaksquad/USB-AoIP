@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
@@ -91,6 +92,8 @@ class FakeRunner:
     def run(self, argv, timeout=60.0, env=None):
         self.calls.append(argv)
         if argv[:3] == ["systemctl", "show", "-p"]:
+            if argv[3] == "ActiveState,InvocationID":
+                return 0, f"{self.unit}\ninv{self.invocation}"
             return 0, self.unit if argv[3] == "ActiveState" else f"inv{self.invocation}"
         if argv[:2] == ["systemctl", "reset-failed"]:
             return 0, ""
@@ -1058,7 +1061,7 @@ class SystemRunner(FakeRunner):
             return 0, ""
         if argv[:2] == ["systemctl", "is-active"]:
             self.calls.append(argv)
-            return 0, "active"
+            return 0, "\n".join(["active"] * max(1, len(argv) - 2))
         if argv[0] == "journalctl" and "-n" in argv:
             self.calls.append(argv)
             return 0, "\n".join(f"2026-11-17T00:00:{i:02d}+0000 pi {argv[2]}[1]: line {i}" for i in range(self.journal_lines))
@@ -1524,6 +1527,193 @@ class FakeRunnerNoConf:
     def sleep(self, seconds): self.clock += seconds
     def run(self, argv, timeout=60.0, env=None):
         return 0, "active"
+
+
+class Phase1ApplierTests(unittest.TestCase):
+    """Phase 1 applier optimizations: preset_row, memoization, identity cache, fsync, batching, receipt pruning."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.env = Env(self.directory.name)
+        self.saved_dsp_dir = apply_module.DSP_DIR
+        self.saved_owner = apply_module.DANTE_OWNER
+        self.saved_start = apply_module.DANTE_START
+        self.saved_offline = apply_module.OFFLINE_RUNNER
+        apply_module.DSP_DIR = self.env.dsp_dir
+        self.offline = Path(self.directory.name) / "offline"
+        self.offline.write_text("")
+        apply_module.OFFLINE_RUNNER = str(self.offline)
+        self.owner_bin = Path(self.directory.name) / "owner"
+        self.owner_bin.write_bytes(b"owner-bin-v1\n" + apply_module.MONITOR_LOADER_MARK)
+        self.start_bin = Path(self.directory.name) / "start"
+        self.start_bin.write_text("#!/bin/sh\n")
+        apply_module.DANTE_OWNER = self.owner_bin
+        apply_module.DANTE_START = str(self.start_bin)
+        self.runner = FakeRunner(self.env)
+
+    def tearDown(self):
+        apply_module.DSP_DIR = self.saved_dsp_dir
+        apply_module.DANTE_OWNER = self.saved_owner
+        apply_module.DANTE_START = self.saved_start
+        apply_module.OFFLINE_RUNNER = self.saved_offline
+        self.directory.cleanup()
+
+    def make(self, state_dir=None):
+        return apply_module.DanteApplier(
+            inbox=self.env.inbox, state_dir=state_dir or self.env.state, conf_path=self.env.conf,
+            run_dir=self.env.run_dir, runner=self.runner, start_timeout=20, settle=2, poll=1,
+        )
+
+    def test_live_poll_interval_and_detect_stack_env(self):
+        self.assertEqual(apply_module.LIVE_POLL_S, 0.05)
+
+        class NeverRun:
+            def run(self, argv, timeout=10):
+                raise AssertionError(f"unexpected subprocess: {argv}")
+
+        with mock.patch.dict(os.environ, {"USB16X16_STACK": "dante"}):
+            self.assertEqual(apply_module.detect_stack(NeverRun()), "dante")
+        with mock.patch.dict(os.environ, {"USB16X16_STACK": "aes67"}):
+            self.assertEqual(apply_module.detect_stack(NeverRun()), "aes67")
+
+    def test_preset_row_and_live_target_skip_table_and_other_presets(self):
+        room = self.env.install("room", artifact())
+        other = self.env.install("other", artifact(name="Other"))
+        self.env.conf.write_text(apply_module.render_owner_conf("1", room, sha(artifact())))
+        applier = self.make()
+        applier.ensure_state()
+
+        self.assertEqual(applier.preset_row("direct"),
+                         {"name": "direct", "dspPreset": None, "dspSha256": None, "dspLive": False})
+        self.assertIsNone(applier.preset_row("dante-missing"))
+        self.assertIsNone(applier.preset_row("invalid!name"))
+
+        hashed_paths = []
+        orig_sha = apply_module.sha256_of
+        with mock.patch.object(apply_module, "sha256_of",
+                               side_effect=lambda p: (hashed_paths.append(p), orig_sha(p))[1]), \
+                mock.patch.object(applier, "table", side_effect=AssertionError("table() must not be called")):
+            row = applier.live_target({"expectedProfile": "dante-room"}, applier.conf())
+        self.assertEqual(row["name"], "dante-room")
+        self.assertIn(room, hashed_paths)
+        self.assertNotIn(other, hashed_paths)
+
+    def test_binary_knows_monitor_is_memoized(self):
+        apply_module._BINARY_MONITOR_CACHE.clear()
+        with mock.patch("builtins.open", wraps=open) as mocked_open:
+            self.assertTrue(apply_module.binary_knows_monitor(self.owner_bin))
+            self.assertTrue(apply_module.binary_knows_monitor(self.owner_bin))
+            self.assertEqual(mocked_open.call_count, 1)
+
+            # Updating the binary invalidates the memoized result.
+            info = self.owner_bin.stat()
+            self.owner_bin.write_bytes(b"old-owner-without-mark")
+            os.utime(self.owner_bin, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000))
+            self.assertFalse(apply_module.binary_knows_monitor(self.owner_bin))
+            self.assertEqual(mocked_open.call_count, 2)
+
+    def test_identity_cache_reuses_hash_invalidates_and_ignores_corrupt_or_unwritable(self):
+        applier = self.make()
+        applier.ensure_state()
+        hashed = []
+        orig_sha = apply_module.sha256_of
+        with mock.patch.object(apply_module, "sha256_of",
+                               side_effect=lambda p: (hashed.append(p), orig_sha(p))[1]):
+            id1 = applier.identity()
+            self.assertEqual(id1["ownerSha256"], sha(self.owner_bin.read_bytes()))
+            self.assertTrue((self.env.state / "identity-cache.json").is_file())
+            self.assertEqual(hashed.count(self.owner_bin), 1)
+
+            # Second applier reads from identity-cache.json without re-hashing DANTE_OWNER.
+            id2 = self.make().identity()
+            self.assertEqual(id2, id1)
+            self.assertEqual(hashed.count(self.owner_bin), 1)
+
+            # Modified binary invalidates cache entry.
+            info = self.owner_bin.stat()
+            self.owner_bin.write_bytes(b"owner-bin-v2-modified")
+            os.utime(self.owner_bin, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000))
+            id3 = self.make().identity()
+            self.assertEqual(id3["ownerSha256"], sha(b"owner-bin-v2-modified"))
+            self.assertEqual(hashed.count(self.owner_bin), 2)
+
+        # Corrupt cache file is gracefully ignored.
+        (self.env.state / "identity-cache.json").write_text("{corrupt json")
+        id4 = self.make().identity()
+        self.assertEqual(id4["ownerSha256"], sha(b"owner-bin-v2-modified"))
+
+        # Unwritable/missing state_dir is gracefully ignored.
+        missing_state = Path(self.directory.name) / "nonexistent-state"
+        id5 = self.make(state_dir=missing_state).identity()
+        self.assertEqual(id5["ownerSha256"], sha(b"owner-bin-v2-modified"))
+
+    def test_step_skips_fsync_while_finish_fsyncs(self):
+        applier = self.make()
+        applier.ensure_state()
+        applier.state = {"id": "00000001", "steps": []}
+        fsync_calls = []
+        with mock.patch.object(apply_module.os, "fsync", side_effect=lambda fd: fsync_calls.append(fd)):
+            applier.step("validating", "intermediate")
+            self.assertEqual(len(fsync_calls), 0, "step() skips fsync")
+            applier.finish("done")
+            self.assertEqual(len(fsync_calls), 2, "finish() fsyncs current.json and receipt")
+
+    def test_verify_batches_unit_status_and_reuses_final_log(self):
+        applier = self.make()
+        applier.ensure_state()
+        applier.state = {"id": "00000002", "steps": []}
+        self.runner.unit = "active"
+        self.runner.invocation = 1
+        self.runner.log = self.env.start_lines("direct", netstart=True)
+        self.runner.calls.clear()
+        reason = applier.verify({"name": "direct", "dspPreset": None})
+        self.assertIsNone(reason)
+        show_calls = [c for c in self.runner.calls if c[:2] == ["systemctl", "show"]]
+        self.assertTrue(show_calls)
+        for call in show_calls:
+            self.assertEqual(call, ["systemctl", "show", "-p", "ActiveState,InvocationID", "--value", apply_module.DANTE_UNIT])
+        # verify() did 1 initial check_owner + 2 settle check_owners = 3 journalctl calls (no 4th redundant call).
+        journal_calls = [c for c in self.runner.calls if c[0] == "journalctl"]
+        self.assertEqual(len(journal_calls), 3)
+        self.assertTrue(applier.state["startLines"]["direct"])
+
+    def test_collect_bundle_batches_systemctl_is_active(self):
+        applier = self.make()
+        applier.ensure_state()
+        sys_runner = SystemRunner(self.env)
+        applier.runner = sys_runner
+        doc = applier.collect_bundle(None)
+        is_active_calls = [c for c in sys_runner.calls if c[:2] == ["systemctl", "is-active"]]
+        self.assertEqual(len(is_active_calls), 1)
+        self.assertEqual(tuple(is_active_calls[0][2:]), applier.bundle_units())
+        self.assertEqual(set(doc["units"]), set(applier.bundle_units()))
+
+    def test_prune_receipts_keeps_at_least_100_and_prunes_older_than_24h(self):
+        applier = self.make()
+        applier.ensure_state()
+        now = 1_700_000_000.0
+        # Create 110 receipts: newest 105 within 24h? Wait: create 105 old (>24h) + 5 recent (<24h) = 110 total.
+        # Keep newest 100 (the 5 recent + 95 newest old), prune the 10 oldest (>24h and outside top 100).
+        for i in range(110):
+            p = applier.receipt_dir / f"{i:08x}.json"
+            p.write_text("{}")
+            age = 10.0 if i >= 105 else (90000.0 + (105 - i))
+            os.utime(p, (now - age, now - age))
+        removed = applier.prune_receipts(now=now)
+        self.assertEqual(len(removed), 10)
+        remaining = list(applier.receipt_dir.iterdir())
+        self.assertEqual(len(remaining), 100)
+        for i in range(10):
+            self.assertFalse((applier.receipt_dir / f"{i:08x}.json").exists())
+        for i in range(10, 110):
+            self.assertTrue((applier.receipt_dir / f"{i:08x}.json").exists())
+
+        # Also check sweep_inbox invokes prune_receipts.
+        old_extra = applier.receipt_dir / "00000000.json"
+        old_extra.write_text("{}")
+        os.utime(old_extra, (now - 100000.0, now - 100000.0))
+        applier.sweep_inbox(now=now)
+        self.assertFalse(old_extra.exists())
 
 
 if __name__ == "__main__":

@@ -318,3 +318,35 @@ test('Bass management and Outputs say where an added set\'s bass goes', () => {
   assert.match(outputsView(state(twoSets())), /2 speakers, shares the main sub/);
   assert.match(chooserView(state(twoSets(), {chooser: {mode: 'layout', layoutId: 'stereo', name: '', error: ''}, chooserNotes: ['Nearfield shares the main subwoofer; with no subwoofer in Stereo (2.0) it plays full range.']})), /Nearfield shares the main subwoofer; with no subwoofer/);
 });
+
+test('Phase 2 accessibility & inputmode: no role=status on .cr-peak, role=cell in bass table, inputmode=text on dB fields', () => {
+  const cr = crHtml(monitorTwoSets(false), {refOpen: {main: true}});
+  assert.doesNotMatch(cr, /class="cr-peak"[^>]*role="status"/);
+  assert.match(cr, /class="cr-ref-buttons"[\s\S]*data-cr="to-ref;/);
+  assert.match(cr, /<input[^>]*inputmode="text"[^>]*data-m="trim"/);
+  assert.match(cr, /<input[^>]*inputmode="text"[^>]*data-m="ref"/);
+  assert.match(cr, /<input[^>]*inputmode="text"[^>]*data-m="level"/);
+
+  const sf = safetyPanel({connected: true, safety: {limits: {...monitor714().limits, start: 'fixed'}, notes: safetyNotes(monitor714().limits), note: null, busy: false}});
+  assert.match(sf, /<input[^>]*inputmode="text"[^>]*data-m="sf-max"/);
+  assert.match(sf, /<input[^>]*inputmode="text"[^>]*data-m="sf-start-db"/);
+
+  const bass = bassView(state());
+  assert.match(bass, /role="cell"/);
+  assert.match(bass, /<input[^>]*inputmode="text"[^>]*data-f="send"/);
+  assert.match(bass, /<input[^>]*inputmode="text"[^>]*data-f="lfe\.trimDb"/);
+  assert.match(bass, /<input[^>]*inputmode="text"[^>]*data-f="headroom"/);
+  assert.match(bass, /<input[^>]*inputmode="decimal"[^>]*data-f="in\.highpassHz"/);
+  assert.match(bass, /<input[^>]*inputmode="decimal"[^>]*data-f="bass\.xover"/);
+
+  const outs = outputsView(state(phones(), {align: {open: true, unit: 'm', text: ['3'], preview: {delays: [0], limited: [], farthest: 3}, error: '', note: ''}}));
+  assert.match(outs, /<input[^>]*inputmode="text"[^>]*data-f="out\.gainDb"/);
+  assert.match(outs, /<input[^>]*inputmode="decimal"[^>]*data-f="out\.delayMs"/);
+  assert.match(outs, /<input[^>]*inputmode="decimal"[^>]*data-align="0"/);
+
+  const eq = eqView(state(createConfig(), {eqOpen: 0, band: 0}));
+  assert.match(eq, /<g class="eq-grid"><\/g><g class="eq-curves"><\/g>/);
+  assert.match(eq, /<input[^>]*inputmode="decimal"[^>]*data-f="band\.frequency"/);
+  assert.match(eq, /<input[^>]*inputmode="text"[^>]*data-f="band\.gainDb"/);
+  assert.match(eq, /<input[^>]*inputmode="decimal"[^>]*data-f="band\.q"/);
+});

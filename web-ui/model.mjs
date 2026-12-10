@@ -233,27 +233,71 @@ export function migrateV1Preset(legacy) {
 }
 
 // W3C Audio EQ Cookbook: peaking and shelving biquads with Q parameterization.
-export function bandResponse(b, frequency) {
-  if (!b.enabled) return 0;
-  const A = 10 ** (b.gainDb / 40), w = 2 * Math.PI * b.frequency / 48000;
-  const c = Math.cos(w), alpha = Math.sin(w) / (2 * b.q), t = 2 * Math.sqrt(A) * alpha;
-  let B, D;
-  if (b.type === 'lowShelf') {
-    B = [A*((A+1)-(A-1)*c+t), 2*A*((A-1)-(A+1)*c), A*((A+1)-(A-1)*c-t)];
-    D = [(A+1)+(A-1)*c+t, -2*((A-1)+(A+1)*c), (A+1)+(A-1)*c-t];
-  } else if (b.type === 'highShelf') {
-    B = [A*((A+1)+(A-1)*c+t), -2*A*((A-1)+(A+1)*c), A*((A+1)+(A-1)*c-t)];
-    D = [(A+1)-(A-1)*c+t, 2*((A-1)-(A+1)*c), (A+1)-(A-1)*c-t];
-  } else {
-    B = [1+alpha*A, -2*c, 1-alpha*A]; D = [1+alpha/A, -2*c, 1-alpha/A];
-  }
-  const x = 2 * Math.PI * frequency / 48000;
-  const power = a => (a[0]+a[1]*Math.cos(x)+a[2]*Math.cos(2*x))**2 + (a[1]*Math.sin(x)+a[2]*Math.sin(2*x))**2;
-  return 10 * Math.log10(power(B) / power(D));
+const eqTables = new Map();
+
+/** Precomputed trig table {f, cos1, cos2, sin1, sin2} for log-spaced 20 Hz..20 kHz. */
+export function eqTrigTable(count = 201, rate = 48000) {
+  const key = `${count}@${rate}`;
+  let table = eqTables.get(key);
+  if (table) return table;
+  const k = 2 * Math.PI / rate;
+  table = Array.from({length: count}, (_, i) => {
+    const f = 20 * 1000 ** (i / (count - 1));
+    const x = k * f;
+    return {f, cos1: Math.cos(x), cos2: Math.cos(2 * x), sin1: Math.sin(x), sin2: Math.sin(2 * x)};
+  });
+  eqTables.set(key, table);
+  return table;
 }
 
-export function eqResponse(output, frequency, bypassAll = false) {
-  return output.eqEnabled && !bypassAll ? output.bands.reduce((sum, b) => sum + bandResponse(b, frequency), 0) : 0;
+/** Biquad {B, D} polynomials for one shaping band at `rate`, or null when flat/off. */
+export function bandCoeffs(b, rate = 48000) {
+  if (!b.enabled || b.gainDb === 0) return null;
+  const A = 10 ** (b.gainDb / 40), w = 2 * Math.PI * b.frequency / rate;
+  const c = Math.cos(w), alpha = Math.sin(w) / (2 * b.q), t = 2 * Math.sqrt(A) * alpha;
+  if (b.type === 'lowShelf') {
+    return {
+      B: [A * ((A + 1) - (A - 1) * c + t), 2 * A * ((A - 1) - (A + 1) * c), A * ((A + 1) - (A - 1) * c - t)],
+      D: [(A + 1) + (A - 1) * c + t, -2 * ((A - 1) + (A + 1) * c), (A + 1) + (A - 1) * c - t],
+    };
+  }
+  if (b.type === 'highShelf') {
+    return {
+      B: [A * ((A + 1) + (A - 1) * c + t), -2 * A * ((A - 1) + (A + 1) * c), A * ((A + 1) + (A - 1) * c - t)],
+      D: [(A + 1) - (A - 1) * c + t, 2 * ((A - 1) - (A + 1) * c), (A + 1) - (A - 1) * c - t],
+    };
+  }
+  return {B: [1 + alpha * A, -2 * c, 1 - alpha * A], D: [1 + alpha / A, -2 * c, 1 - alpha / A]};
+}
+
+/** Magnitude response (dB) of one band across a precomputed trig table, or null when flat/off. */
+export function bandCurve(b, table, rate = 48000) {
+  const coeffs = bandCoeffs(b, rate);
+  if (!coeffs) return null;
+  const [b0, b1, b2] = coeffs.B, [d0, d1, d2] = coeffs.D;
+  const out = new Float64Array(table.length);
+  for (let i = 0; i < table.length; i += 1) {
+    const {cos1, cos2, sin1, sin2} = table[i];
+    const pb = (b0 + b1 * cos1 + b2 * cos2) ** 2 + (b1 * sin1 + b2 * sin2) ** 2;
+    const pd = (d0 + d1 * cos1 + d2 * cos2) ** 2 + (d1 * sin1 + d2 * sin2) ** 2;
+    out[i] = 10 * Math.log10(pb / pd);
+  }
+  return out;
+}
+
+export function bandResponse(b, frequency, rate = 48000) {
+  const coeffs = bandCoeffs(b, rate);
+  if (!coeffs) return 0;
+  const {B, D} = coeffs;
+  const x = 2 * Math.PI * frequency / rate;
+  const cos1 = Math.cos(x), cos2 = Math.cos(2 * x), sin1 = Math.sin(x), sin2 = Math.sin(2 * x);
+  const pb = (B[0] + B[1] * cos1 + B[2] * cos2) ** 2 + (B[1] * sin1 + B[2] * sin2) ** 2;
+  const pd = (D[0] + D[1] * cos1 + D[2] * cos2) ** 2 + (D[1] * sin1 + D[2] * sin2) ** 2;
+  return 10 * Math.log10(pb / pd);
+}
+
+export function eqResponse(output, frequency, bypassAll = false, rate = 48000) {
+  return output.eqEnabled && !bypassAll ? output.bands.reduce((sum, b) => sum + bandResponse(b, frequency, rate), 0) : 0;
 }
 
 /**

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createConfig, validateConfig, parsePreset, readPreset, setOutputRole, bandResponse, eqResponse, subSumBoundDb, speakerSetBass } from './model.mjs';
+import { createConfig, validateConfig, parsePreset, readPreset, setOutputRole, bandResponse, eqResponse, eqTrigTable, bandCurve, subSumBoundDb, speakerSetBass } from './model.mjs';
 
 test('example has 16 outputs including two independent subs, and 256 PEQ bands',()=>{
   const c = validateConfig(createConfig());
@@ -36,6 +36,24 @@ test('PEQ magnitude agrees with analytic bell gain and inverse-filter cancellati
   assert.ok(Math.abs(bandResponse({...b,type:'highShelf'},23999)-9)<.001);
   const o=createConfig().outputs[0];for(const f of [20,1000,20000])assert.equal(eqResponse(o,f),0);
   o.bands[0]=b;o.eqEnabled=false;assert.equal(eqResponse(o,1000),0);
+});
+test('bandResponse, eqResponse and bandCurve support sample rates other than 48 kHz', () => {
+  const b = {enabled: true, type: 'highShelf', frequency: 12000, gainDb: 6, q: 0.707};
+  // At 96 kHz, 20 kHz is well below Nyquist (48 kHz), unlike at 48 kHz (Nyquist 24 kHz).
+  const at48 = bandResponse(b, 20000, 48000);
+  const at96 = bandResponse(b, 20000, 96000);
+  assert.notEqual(at48, at96);
+  const o = createConfig().outputs[0];
+  o.bands[0] = b;
+  assert.ok(Math.abs(eqResponse(o, 20000, false, 96000) - at96) < 1e-12);
+  assert.equal(eqResponse(o, 20000, true, 96000), 0);
+  const table = eqTrigTable(201, 96000);
+  const curve = bandCurve(b, table, 96000);
+  assert.equal(curve.length, 201);
+  for (let i = 0; i < table.length; i += 20) {
+    assert.ok(Math.abs(curve[i] - bandResponse(b, table[i].f, 96000)) < 1e-12);
+  }
+  assert.equal(bandCurve({...b, gainDb: 0}, table, 96000), null);
 });
 test('sub summing accounts for coherent gain, LFE trim, and bass bypass',()=>{
   const c=createConfig();c.sends.forEach(row=>row.fill(null));c.headroomDb=0;c.sends[0][3]=0;c.sends[1][3]=0;

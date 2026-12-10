@@ -887,5 +887,83 @@ class ModinfoTests(unittest.TestCase):
         self.assertEqual(hashes["usb_f_uac2_error"], "/lib/modules/hidden/usb_f_uac2.ko could not be read")
 
 
+class Phase1MonitorTests(MonitorServerCase):
+    """Phase 1 monitor optimizations: log filtering, no-op POST skip, event-driven run(), limits cache."""
+
+    def test_monitor_access_log_silences_200_and_logs_errors(self):
+        self.web.Handler.log_message = self._orig_log_message
+        self.assertEqual(self.call("GET", "/api/monitor")[0], 200)
+        self.assertEqual(self.post({"set": "mains", "levelDb": -25.0})[0], 200)
+        self.assertEqual(sys.stderr.getvalue(), "", "routine 200s on GET/POST /api/monitor are silent")
+
+        self.assertEqual(self.post({"set": "mains", "levelDb": 12.0})[0], 400)
+        self.assertEqual(self.post({"set": "unknown", "levelDb": -10.0})[0], 409)
+        logged = sys.stderr.getvalue()
+        self.assertEqual(logged.count("/api/monitor"), 2, logged)
+
+    def test_noop_post_skips_write_and_seq_bump_once_run_written(self):
+        (self.state / "monitor-limits").write_text(
+            "MONITOR-LIMITS v=1\nmax_db=-10.0\nstart=last\nstart_db=-30.0\nlock=0\nend\n"
+        )
+        # First POST writes run file and sets seq=1, run_written=True.
+        s1, a1 = self.post({"set": "mains", "levelDb": -10.0})
+        self.assertEqual((s1, a1["seq"]), (200, 1))
+        self.web.Handler.monitor.dirty = False
+
+        # Dragging past max_db (-5.0 clamps to -10.0) is a no-op -> no write, no seq bump, not dirty.
+        with mock.patch.object(self.web, "write_monitor_file", wraps=self.web.write_monitor_file) as wf:
+            s2, a2 = self.post({"set": "mains", "levelDb": -5.0})
+            self.assertEqual((s2, a2["seq"]), (200, 1))
+            self.assertEqual(wf.call_count, 0)
+            self.assertFalse(self.web.Handler.monitor.dirty)
+
+            # Clear solo when already clear is also a no-op.
+            s3, a3 = self.post({"clearSolo": True})
+            self.assertEqual((s3, a3["seq"]), (200, 1))
+            self.assertEqual(wf.call_count, 0)
+
+    def test_monitor_store_event_driven_run_and_debounce(self):
+        import threading
+        status = self.web.parse_monitor_status(status_text())
+        self.web.MONITOR_PERSIST_S = 0.05
+        store = self.web.MonitorStore(self.run_dir, self.keep_dir, clock=time.monotonic)
+        store.change({"set": "mains", "levelDb": -18.0}, status, 0.0)
+        store.flush()
+        self.assertFalse(store.dirty)
+
+        stop = threading.Event()
+        looks = []
+        t = threading.Thread(target=store.run, args=(stop, 0.05, lambda: looks.append(1) or status), daemon=True)
+        t.start()
+        try:
+            time.sleep(0.1)
+            self.assertEqual(looks, [], "when run_written is True, run() does not poll status()")
+            # Trigger a change and confirm event wake persists after MONITOR_PERSIST_S debounce.
+            store.change({"set": "mains", "levelDb": -22.0}, status, 0.0)
+            deadline = time.monotonic() + 1.0
+            while store.dirty and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(store.dirty, "event wake persisted remembered copy after debounce")
+        finally:
+            stop.set()
+            t.join(timeout=1.0)
+            self.assertFalse(t.is_alive(), "run() exited promptly on stop.set()")
+
+    def test_limits_cache_and_single_status_read_in_monitor_control(self):
+        limits_path = self.state / "monitor-limits"
+        limits_path.write_text("MONITOR-LIMITS v=1\nmax_db=-6.0\nstart=last\nstart_db=-30.0\nlock=0\nend\n")
+        with mock.patch.object(self.web, "read_monitor_file", wraps=self.web.read_monitor_file) as rf:
+            l1 = self.web.read_monitor_limits()
+            l2 = self.web.read_monitor_limits()
+            self.assertEqual(l1["maxDb"], -6.0)
+            self.assertEqual(l2["maxDb"], -6.0)
+            self.assertEqual(rf.call_count, 1)
+
+        with mock.patch.object(self.web, "read_monitor_status", wraps=self.web.read_monitor_status) as rs:
+            ctrl = self.web.monitor_control(True, {"dante": {"state": "active"}}, True)
+            self.assertTrue(ctrl["available"])
+            self.assertEqual(rs.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

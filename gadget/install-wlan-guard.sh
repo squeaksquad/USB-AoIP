@@ -13,8 +13,12 @@
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
-guard_new=89ec54846b91b6110ce032c66ec0e824b66fbb2e40c3e6f8237bdbb06d8938ba
-unit_new=d1cd33d6e246f2a7bc3ed8e0810bd2f8a5ee64284c77f7f6f7b58873b863bf9d
+# The guard with the band-toggle escalation and the unit pinned to CPU 0
+# (2026-12-10). `install` writes over whatever guard is there, so a unit on
+# the first pair (guard 89ec5484, unit d1cd33d6, 2026-11-24) is updated in
+# place; to return to that pair, run that revision's installer.
+guard_new=ace3467393556d39748d21839f7511c09436eadf5e240d0690e1ee01781c7ce6
+unit_new=999ec249ac92464e9bfa86778a7e3df1442d321ddc5216aa007da41a0d1a4f03
 guard=/usr/local/sbin/usb16x16-wlan-guard
 unit=/etc/systemd/system/usb16x16-wlan-guard.service
 ifname=wlan0

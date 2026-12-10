@@ -43,7 +43,7 @@ function headphoneDetail(S, bus) {
       ${pair ? `<label class="stack">Left<select data-f="set.pair" data-i="${esc(bus.id)},0">${options(inputs, bus.inputPair?.[0] ?? 0)}</select></label>
         <label class="stack">Right<select data-f="set.pair" data-i="${esc(bus.id)},1">${options(inputs, bus.inputPair?.[1] ?? 1)}</select></label>` : ''}</div>
     <span class="muted">${pair ? 'Each ear takes one computer channel, before any bass management.' : 'Each computer channel can go to the left ear, the right ear, or both, before any bass management. Type a level in dB, or off.'}</span>
-    ${pair ? '' : `<div class="mix-grid dense">${c.inputs.map((v, i) => `<div class="mix-row"><strong>${pad(i)} ${esc(v.label)}</strong>${[0, 1].map(ear => `<span class="ear" aria-hidden="true">${ear ? 'R' : 'L'}</span><input type="text" inputmode="decimal" data-f="mix" data-i="${esc(bus.id)},${i},${ear}" data-k="mix:${esc(bus.id)},${i},${ear}" value="${dbText(bus.downmixMatrix?.[i]?.[ear] ?? null)}" aria-label="${esc(v.label)} to the ${ear ? 'right' : 'left'} ear, in dB, or off">`).join('')}</div>`).join('')}</div>`}
+    ${pair ? '' : `<div class="mix-grid dense">${c.inputs.map((v, i) => `<div class="mix-row"><strong>${pad(i)} ${esc(v.label)}</strong>${[0, 1].map(ear => `<span class="ear" aria-hidden="true">${ear ? 'R' : 'L'}</span><input type="text" inputmode="text" data-f="mix" data-i="${esc(bus.id)},${i},${ear}" data-k="mix:${esc(bus.id)},${i},${ear}" value="${dbText(bus.downmixMatrix?.[i]?.[ear] ?? null)}" aria-label="${esc(v.label)} to the ${ear ? 'right' : 'left'} ear, in dB, or off">`).join('')}</div>`).join('')}</div>`}
   </div>`;
 }
 
