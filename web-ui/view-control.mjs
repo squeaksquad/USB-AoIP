@@ -84,8 +84,8 @@ function sourcesGrid(C) {
         <button type="button" class="cr-sum" ${cr('sum', col.id)} ${pressed(col.sum)} ${disabledAttr(Boolean(col.following))} aria-label="Sum sources in ${esc(col.label)}" title="${col.sum ? 'Every picked source plays, added together. Click to play one at a time.' : 'One source plays at a time. Click to add sources together.'}">Sum</button></span>
       <span class="cr-src-sum${col.hot ? ' hot' : ''}${col.silent ? ' silent' : ''}" id="crh-${esc(col.id)}" title="${col.silent ? 'Nothing is picked: this set is silent.' : 'The most the picked sources can add up to, before the level knob'}">${col.silent ? 'Silent' : col.several || col.hot ? `Sum ${esc(col.sumText)}` : esc(col.sumText)}</span></div>`).join('');
   const rows = S.rows.map(row => `<div class="cr-src-row" id="crs-row-${esc(row.id)}" role="row">
-      <div class="cr-src-name" role="rowheader"><strong>${esc(row.label)}</strong><span class="tag from-${esc(row.from)}">${esc(row.badge)}</span>
-        <span class="mini-meter" id="crsm-${esc(row.id)}" aria-hidden="true"><i></i><b></b></span><span class="cr-src-peak muted" id="crsp-${esc(row.id)}">No signal</span></div>
+      <div class="cr-src-name" role="rowheader"><span class="cr-src-label"><strong>${esc(row.label)}</strong><span class="tag from-${esc(row.from)}">${esc(row.badge)}</span></span>
+        <span class="cr-src-meter"><span class="mini-meter" id="crsm-${esc(row.id)}" aria-hidden="true"><i></i><b></b></span><span class="cr-src-peak muted" id="crsp-${esc(row.id)}">No signal</span></span></div>
       <div class="cr-src-trim" role="cell"><button type="button" class="step" ${cr('src-trim-step', row.id, -1)} aria-label="Lower the ${esc(row.label)} trim by 0.5 dB">−</button>
         <input type="text" inputmode="text" class="cr-num" data-m="src-trim" data-v="${esc(row.id)}" value="${esc(dbWords(row.trim))}" aria-label="${esc(row.label)} trim in dB, from −24 to ${esc(dbWords(S.srcMaxDb))}">
         <button type="button" class="step" ${cr('src-trim-step', row.id, 1)} aria-label="Raise the ${esc(row.label)} trim by 0.5 dB">+</button></div>
