@@ -1680,7 +1680,8 @@ def monitor_control(dante: bool, services: dict, apply_available: bool) -> dict:
             available = status is not None
     # `sources`: the engine loads version 2 of the section (the Control
     # Room's sources); the page compiles version 2 only when it is true.
-    sources = bool(dante and engine and owner_knows_sources())
+    # A version 2 status says so too, whatever the binary.
+    sources = bool(dante and engine and (owner_knows_sources() or monitor_status_version(status) == 2))
     return {"available": available, "reason": "" if available else reason, "endpoint": "/api/monitor",
             "kinds": list(MONITOR_KINDS) if apply_available and dante else [], "engine": engine,
             "sources": sources}
@@ -2421,8 +2422,10 @@ MONITOR_FILE = "state"
 MONITOR_STATUS = DANTE_RUN_DIR / "monitor.status"
 MONITOR_LIMITS = "monitor-limits"          # under APPLY_STATE
 MONITOR_KINDS = ("monitor-limits", "monitor-reference")
-MONITOR_FILE_MAX = 8192
-MONITOR_STATUS_MAX = 16384
+# A reader of both versions uses the larger cap for either (MONITOR-FILES.md, "Size").
+MONITOR_FILE_MAX = 32768                   # state, run file and remembered copy
+MONITOR_LIMITS_MAX = 8192
+MONITOR_STATUS_MAX = 32768
 MONITOR_BODY_MAX = 4096
 MONITOR_SETS_MAX = 16
 MONITOR_PERSIST_S = 2.0                    # the remembered copy: this long after the last change
@@ -2442,16 +2445,31 @@ MONITOR_START_RULES = ("last", "reference", "fixed")
 MONITOR_REF_DEFAULT = -10.0
 MONITOR_FOLD_RESERVED = "off"
 MONITOR_SET_FIELDS = ("levelDb", "trimDb", "dim", "mute", "fold")
-MONITOR_PATCH_KEYS = frozenset(("set", "sets", *MONITOR_SET_FIELDS, "active", "dimDb", "subs", "solo", "outMute", "clearSolo"))
+# Version 2 (the Control Room's sources): per set sum and follow and what it
+# selects; per source a trim. Sent only while the owner's status is version 2.
+MONITOR_SRC_TRIM = (-24.0, 12.0)
+MONITOR_CUE = (-60.0, 12.0)
+MONITOR_SRC_MAX = (0.0, 12.0)
+MONITOR_SRC_MAX_DEFAULT = 12.0
+MONITOR_SOURCES_MAX = 12
+MONITOR_SET_V2_FIELDS = ("sum", "follow", "source", "select", "cueDb")
+MONITOR_V2_KEYS = (*MONITOR_SET_V2_FIELDS, "srcTrimDb")
+MONITOR_PATCH_KEYS = frozenset(("set", "sets", *MONITOR_SET_FIELDS, "active", "dimDb", "subs", "solo", "outMute", "clearSolo",
+                                *MONITOR_V2_KEYS))
 
 _RE_DB = re.compile(_DB)
-_RE_MONITOR_STATE_HEAD = re.compile(r"MONITOR-STATE v=1 seq=([0-9]{1,18})")
+_RE_MONITOR_STATE_HEAD = re.compile(r"MONITOR-STATE v=([12]) seq=([0-9]{1,18})")
 _RE_MONITOR_ACTIVE = re.compile(rf"active=(all|{_ID})")
 _RE_MONITOR_DIM_DB = re.compile(rf"dim_db=({_DB})")
 _RE_MONITOR_SUBS = re.compile(r"subs=(on|off)")
 _RE_MONITOR_STATE_SET = re.compile(
     rf"set id=({_ID}) level_db=({_DB}) trim_db=({_DB}) dim=([01]) mute=([01]) fold=({_FOLD})"
 )
+_RE_MONITOR_STATE_SET_V2 = re.compile(
+    rf"set id=({_ID}) level_db=({_DB}) trim_db=({_DB}) dim=([01]) mute=([01]) fold=({_FOLD}) sum=([01]) follow=([01])"
+)
+_RE_MONITOR_STATE_SRC = re.compile(rf"src id=({_ID}) trim_db=({_DB})")
+_RE_MONITOR_SEL = re.compile(rf"sel set=({_ID}) src=({_ID}) cue_db=({_DB})")
 _RE_MONITOR_SOLO = re.compile(rf"solo=({_FLAGS})")
 _RE_MONITOR_MUTE = re.compile(rf"mute=({_FLAGS})")
 _RE_MONITOR_LIMITS_PATTERNS = (
@@ -2463,13 +2481,19 @@ _RE_MONITOR_LIMITS_PATTERNS = (
 )
 _RE_MONITOR_LIMITS_REF = re.compile(rf'ref id=({_ID}) level_db=({_DB}) note="({_TEXT}{{0,64}})"')
 _RE_MONITOR_STATUS_HEAD = re.compile(
-    rf'MONITOR v=1 gen=([0-9]{{1,18}}) seq=([0-9]{{1,18}}|none) state=(idle|start|applied|refused) '
+    rf'MONITOR v=([12]) gen=([0-9]{{1,18}}) seq=([0-9]{{1,18}}|none) state=(idle|start|applied|refused) '
     rf'reason="({_TEXT}{{0,128}})" t_us=([0-9]{{1,20}})'
 )
 _RE_MONITOR_STATUS_DIMS = re.compile(rf"dim_db=({_DB}) subs=(on|off)")
+_RE_MONITOR_STATUS_DIMS_V2 = re.compile(rf"dim_db=({_DB}) subs=(on|off) net=(active|idle)")
 _RE_MONITOR_STATUS_SET = re.compile(
     rf"set id=({_ID}) kind=(speakers|headphones) level_db=({_DB}) trim_db=({_DB}) dim=([01]) mute=([01]) "
     rf"fold=({_FOLD}) folds=({_FOLD}(?:,{_FOLD}){{0,7}}) gain_db=({_DB}|-inf)"
+)
+_RE_MONITOR_STATUS_SET_V2_TAIL = re.compile(rf" sum=([01]) follow=([01]) sum_db=({_DB}|-inf)")
+_RE_MONITOR_STATUS_SRC = re.compile(
+    rf'src id=({_ID}) from=(usb|dante) first=([0-9]{{1,2}}) width=([0-9]{{1,2}}) label="({_TEXT}{{0,64}})" '
+    rf"trim_db=({_DB}) offer=(all|{_ID}(?:,{_ID}){{0,7}})"
 )
 _RE_MONITOR_STATUS_OUT = re.compile(
     rf'out n=([0-9]{{1,2}}) set=({_ID}) role=(speaker|sub) label="({_TEXT}{{0,64}})"'
@@ -2592,13 +2616,15 @@ def parse_monitor_state(text: str) -> tuple[int, dict]:
         at += 1
         return match
 
-    seq = int(line(_RE_MONITOR_STATE_HEAD, "header").group(1))
+    head = line(_RE_MONITOR_STATE_HEAD, "header")
+    v2 = head.group(1) == "2"
+    seq = int(head.group(2))
     active = line(_RE_MONITOR_ACTIVE, "active").group(1)
     state = empty_monitor_state()
     state["dimDb"] = monitor_db(line(_RE_MONITOR_DIM_DB, "dim_db").group(1), *MONITOR_DIM)
     state["subs"] = line(_RE_MONITOR_SUBS, "subs").group(1) == "on"
     while at < len(lines) and lines[at].startswith("set "):
-        match = line(_RE_MONITOR_STATE_SET, "set")
+        match = line(_RE_MONITOR_STATE_SET_V2 if v2 else _RE_MONITOR_STATE_SET, "set")
         ident = match.group(1)
         if ident in state["sets"]:
             raise ValueError(f"set {ident} is listed twice")
@@ -2608,9 +2634,34 @@ def parse_monitor_state(text: str) -> tuple[int, dict]:
                                 "trimDb": monitor_db(match.group(3), *MONITOR_TRIM),
                                 "dim": match.group(4) == "1", "mute": match.group(5) == "1",
                                 "fold": match.group(6)}
+        if v2:
+            state["sets"][ident].update(sum=match.group(7) == "1", follow=match.group(8) == "1")
     if active != "all" and active not in state["sets"]:
         raise ValueError(f"the active set {active} is not listed")
     state["active"] = active
+    if v2:
+        # Version 2: the sources' trims, then the selections, sorted by set
+        # line and, within a set, by source line; every set line has a
+        # (possibly empty) selection.
+        state["sources"], state["sel"] = {}, {ident: {} for ident in state["sets"]}
+        while at < len(lines) and lines[at].startswith("src "):
+            match = line(_RE_MONITOR_STATE_SRC, "src")
+            if match.group(1) in state["sources"]:
+                raise ValueError(f"src {match.group(1)} is listed twice")
+            if len(state["sources"]) >= MONITOR_SOURCES_MAX:
+                raise ValueError(f"more than {MONITOR_SOURCES_MAX} sources")
+            state["sources"][match.group(1)] = {"trimDb": monitor_db(match.group(2), *MONITOR_SRC_TRIM)}
+        set_order, src_order, last = list(state["sets"]), list(state["sources"]), None
+        while at < len(lines) and lines[at].startswith("sel "):
+            match = line(_RE_MONITOR_SEL, "sel")
+            ident, src = match.group(1), match.group(2)
+            if ident not in state["sets"] or src not in state["sources"]:
+                raise ValueError(f"line {at}: a selection of an unlisted set or source")
+            key = (set_order.index(ident), src_order.index(src))
+            if last is not None and key <= last:
+                raise ValueError(f"line {at}: selections out of order or repeated")
+            last = key
+            state["sel"][ident][src] = monitor_db(match.group(3), *MONITOR_CUE)
     state["solo"] = monitor_flags(line(_RE_MONITOR_SOLO, "solo").group(1))
     state["outMute"] = monitor_flags(line(_RE_MONITOR_MUTE, "mute").group(1))
     line(_RE_MONITOR_END, "end")
@@ -2619,35 +2670,66 @@ def parse_monitor_state(text: str) -> tuple[int, dict]:
     return seq, state
 
 
-def render_monitor_state(seq: int, state: dict) -> str:
-    lines = [f"MONITOR-STATE v=1 seq={seq}", f"active={state['active']}", f"dim_db={monitor_fmt(state['dimDb'])}",
-             f"subs={'on' if state['subs'] else 'off'}"]
+def monitor_state_version(state: dict) -> int:
+    """2 for a state that carries what version 2 adds (sources), else 1."""
+    return 2 if "sources" in state else 1
+
+
+def render_monitor_state(seq: int, state: dict, version: int | None = None) -> str:
+    """The state file. `version` defaults to the state's own; version 1 of a
+    version 2 state leaves out the src and sel lines, sum and follow
+    (MONITOR-FILES.md, "Versions 1 and 2 side by side")."""
+    v2 = (monitor_state_version(state) if version is None else version) == 2
+    lines = [f"MONITOR-STATE v={2 if v2 else 1} seq={seq}", f"active={state['active']}",
+             f"dim_db={monitor_fmt(state['dimDb'])}", f"subs={'on' if state['subs'] else 'off'}"]
     for ident, values in state["sets"].items():
-        lines.append(f"set id={ident} level_db={monitor_fmt(values['levelDb'])} trim_db={monitor_fmt(values['trimDb'])} "
-                     f"dim={int(values['dim'])} mute={int(values['mute'])} fold={values['fold']}")
+        text = (f"set id={ident} level_db={monitor_fmt(values['levelDb'])} trim_db={monitor_fmt(values['trimDb'])} "
+                f"dim={int(values['dim'])} mute={int(values['mute'])} fold={values['fold']}")
+        if v2:
+            text += f" sum={int(bool(values.get('sum')))} follow={int(bool(values.get('follow')))}"
+        lines.append(text)
+    if v2:
+        sources = state.get("sources") or {}
+        lines += [f"src id={ident} trim_db={monitor_fmt(values['trimDb'])}" for ident, values in sources.items()]
+        selections = state.get("sel") or {}
+        for ident in state["sets"]:
+            chosen = selections.get(ident) or {}
+            lines += [f"sel set={ident} src={src} cue_db={monitor_fmt(chosen[src])}" for src in sources if src in chosen]
     lines += [f"solo={monitor_flag_text(state['solo'])}", f"mute={monitor_flag_text(state['outMute'])}", "end"]
     return "\n".join(lines) + "\n"
 
 
 def default_monitor_limits() -> dict:
-    return {"maxDb": 0.0, "start": "last", "startDb": -30.0, "lock": False, "refs": {}}
+    """What an absent or invalid file means. srcMaxDb is version 2's (12.0,
+    also for a version 1 file, read_monitor_limits)."""
+    return {"maxDb": 0.0, "start": "last", "startDb": -30.0, "lock": False, "refs": {}, "srcMaxDb": MONITOR_SRC_MAX_DEFAULT}
 
 
 def parse_monitor_limits(text: str) -> dict:
     """The limits file (MONITOR-FILES.md (b)); ValueError when it breaks a
     rule. start_db and the references come back clamped to max_db."""
     lines = monitor_lines(text)
+    # Version 2 has src_max_db after max_db; the file's srcMaxDb is there only then.
+    v2 = bool(lines) and lines[0] == "MONITOR-LIMITS v=2"
+    if v2:
+        lines = [lines[0].replace("v=2", "v=1")] + lines[1:]
+        src_max_line = lines.pop(2) if len(lines) > 2 else ""
     if len(lines) < 6:
         raise ValueError("too few lines")
     found = []
     for index, pattern in enumerate(_RE_MONITOR_LIMITS_PATTERNS):
         match = pattern.fullmatch(lines[index])
         if match is None:
-            raise ValueError(f"line {index + 1} is not what MONITOR-LIMITS has there")
+            raise ValueError(f"line {index + 1 + (index >= 2 and v2)} is not what MONITOR-LIMITS has there")
         found.append(match)
     limits = {"maxDb": monitor_db(found[1].group(1), *MONITOR_MAX), "start": found[2].group(1),
               "startDb": monitor_db(found[3].group(1), *MONITOR_LEVEL), "lock": found[4].group(1) == "1", "refs": {}}
-    for index, text_line in enumerate(lines[5:-1], start=6):
+    if v2:
+        match = re.fullmatch(rf"src_max_db=({_DB})", src_max_line)
+        if match is None:
+            raise ValueError("line 3 is not what MONITOR-LIMITS v=2 has there (src_max_db)")
+        limits["srcMaxDb"] = monitor_db(match.group(1), *MONITOR_SRC_MAX)
+    for index, text_line in enumerate(lines[5:-1], start=6 + v2):
         match = _RE_MONITOR_LIMITS_REF.fullmatch(text_line)
         if match is None:
             raise ValueError(f"line {index} is not a ref line")
@@ -2688,7 +2770,8 @@ def read_monitor_limits() -> dict:
         if _monitor_limits_cache["key"] == key and _monitor_limits_cache["limits"] is not None:
             return _copy_monitor_limits(_monitor_limits_cache["limits"])
     try:
-        limits = parse_monitor_limits(read_monitor_file(path, MONITOR_FILE_MAX))
+        limits = parse_monitor_limits(read_monitor_file(path, MONITOR_LIMITS_MAX))
+        limits.setdefault("srcMaxDb", MONITOR_SRC_MAX_DEFAULT)
         limits["file"] = "present"
     except FileNotFoundError:
         return {**default_monitor_limits(), "file": "absent"}
@@ -2717,14 +2800,25 @@ def parse_monitor_status(text: str) -> dict:
         return match
 
     head = line(_RE_MONITOR_STATUS_HEAD, "header")
+    v2 = head.group(1) == "2"
     active = line(_RE_MONITOR_ACTIVE, "active").group(1)
-    dims = line(_RE_MONITOR_STATUS_DIMS, "dim_db")
-    status = {"gen": int(head.group(1)), "seq": None if head.group(2) == "none" else int(head.group(2)),
-              "state": head.group(3), "reason": head.group(4), "tUs": int(head.group(5)), "active": active,
+    dims = line(_RE_MONITOR_STATUS_DIMS_V2 if v2 else _RE_MONITOR_STATUS_DIMS, "dim_db")
+    status = {"version": 2 if v2 else 1, "gen": int(head.group(2)),
+              "seq": None if head.group(3) == "none" else int(head.group(3)),
+              "state": head.group(4), "reason": head.group(5), "tUs": int(head.group(6)), "active": active,
               "dimDb": monitor_db(dims.group(1), *MONITOR_DIM), "subs": dims.group(2) == "on",
               "sets": [], "outputs": []}
+    if v2:
+        status.update(netActive=dims.group(3) == "active", sources=[], sel={})
     ids = set()
     while at < len(lines) and lines[at].startswith("set "):
+        tail = None
+        if v2:
+            # Version 2's three fields end the set line; the rest is version 1's.
+            found = _RE_MONITOR_STATUS_SET_V2_TAIL.search(lines[at])
+            if found is None or found.end() != len(lines[at]):
+                raise ValueError(f"line {at + 1} is not the set line")
+            tail, lines[at] = found, lines[at][:found.start()]
         match = line(_RE_MONITOR_STATUS_SET, "set")
         # `off` is the compiler's reserved fold (MONITOR-FILES.md): never one to
         # listen in, so never offered, even from an owner that listed it.
@@ -2743,8 +2837,37 @@ def parse_monitor_status(text: str) -> dict:
                                "dim": match.group(5) == "1", "mute": match.group(6) == "1",
                                "fold": match.group(7), "folds": folds,
                                "gainDb": None if gain == "-inf" else float(gain) + 0.0})
+        if tail is not None:
+            if tail.group(2) == "1" and match.group(2) != "headphones":
+                raise ValueError(f"set {ident}: follow on a speakers set")
+            bound = tail.group(3)
+            status["sets"][-1].update(sum=tail.group(1) == "1", follow=tail.group(2) == "1",
+                                      sumDb=None if bound == "-inf" else monitor_db(bound, -999.9, 999.9))
     if active != "all" and active not in ids:
         raise ValueError(f"the active set {active} is not listed")
+    if v2:
+        order = [row["id"] for row in status["sets"]]
+        offers: dict = {}
+        while at < len(lines) and lines[at].startswith("src "):
+            match = line(_RE_MONITOR_STATUS_SRC, "src")
+            ident, first, width = match.group(1), int(match.group(3)), int(match.group(4))
+            offer = order if match.group(7) == "all" else match.group(7).split(",")
+            if (ident in offers or len(offers) >= MONITOR_SOURCES_MAX or not 1 <= width <= 32 or first + width > 32
+                    or len(set(offer)) != len(offer) or any(o not in ids for o in offer)):
+                raise ValueError(f"line {at}: source {ident} is repeated, out of range or offered to an unknown set")
+            offers[ident] = set(offer)
+            status["sources"].append({"id": ident, "from": match.group(2), "first": first, "width": width,
+                                      "label": match.group(5), "trimDb": monitor_db(match.group(6), *MONITOR_SRC_TRIM),
+                                      "offer": list(offer)})
+        count = 0
+        while at < len(lines) and lines[at].startswith("sel "):
+            match = line(_RE_MONITOR_SEL, "sel")
+            ident, src = match.group(1), match.group(2)
+            chosen = status["sel"].setdefault(ident, {})
+            if ident not in ids or src not in offers or ident not in offers[src] or src in chosen or count >= 96:
+                raise ValueError(f"line {at}: a selection of an unknown or unoffered pair, or repeated")
+            chosen[src] = monitor_db(match.group(3), *MONITOR_CUE)
+            count += 1
     pairs = set()
     while at < len(lines) and lines[at].startswith("out "):
         match = line(_RE_MONITOR_STATUS_OUT, "out")
@@ -2797,18 +2920,35 @@ def monitor_available(snapshot: dict) -> tuple[dict | None, str]:
 
 
 def monitor_effective(status: dict) -> dict:
-    return {"gen": status["gen"], "seq": status["seq"], "state": status["state"], "reason": status["reason"],
-            "tUs": status["tUs"], "active": status["active"], "dimDb": status["dimDb"], "subs": status["subs"],
-            "sets": {s["id"]: {k: s[k] for k in ("kind", "levelDb", "trimDb", "dim", "mute", "fold", "gainDb")}
-                     for s in status["sets"]},
-            "solo": status["solo"], "outMute": status["outMute"]}
+    """What the owner has in force. A version 2 status adds per set sum,
+    follow and sumDb (None for -inf), each source's trimDb in force
+    (`sources`, id to dB), the selections in force (`sel`, set id to source
+    id to cue dB) and netActive."""
+    v2 = status.get("version") == 2
+    set_keys = ("kind", "levelDb", "trimDb", "dim", "mute", "fold", "gainDb") + (("sum", "follow", "sumDb") if v2 else ())
+    effective = {"gen": status["gen"], "seq": status["seq"], "state": status["state"], "reason": status["reason"],
+                 "tUs": status["tUs"], "active": status["active"], "dimDb": status["dimDb"], "subs": status["subs"],
+                 "sets": {s["id"]: {k: s[k] for k in set_keys} for s in status["sets"]},
+                 "solo": status["solo"], "outMute": status["outMute"]}
+    if v2:
+        effective.update(netActive=status["netActive"],
+                         sources={src["id"]: src["trimDb"] for src in status["sources"]},
+                         sel={row["id"]: dict(status["sel"].get(row["id"], {})) for row in status["sets"]})
+    return effective
 
 
 def monitor_topology(status: dict) -> dict:
-    return {"sets": [{"id": s["id"], "kind": s["kind"], "folds": s["folds"],
-                      "outputs": [{"n": o["n"], "role": o["role"], "label": o["label"]}
-                                  for o in status["outputs"] if o["set"] == s["id"]]}
-                     for s in status["sets"]]}
+    """The running preset's shape. A version 2 status adds `sources`, in the
+    preset's order: id, from (usb or dante), first and width (channels on
+    that side, from 0), label, and offer (the set ids that may select it)."""
+    topology = {"sets": [{"id": s["id"], "kind": s["kind"], "folds": s["folds"],
+                          "outputs": [{"n": o["n"], "role": o["role"], "label": o["label"]}
+                                      for o in status["outputs"] if o["set"] == s["id"]]}
+                         for s in status["sets"]]}
+    if status.get("version") == 2:
+        topology["sources"] = [{k: (list(src[k]) if k == "offer" else src[k])
+                                for k in ("id", "from", "first", "width", "label", "offer")} for src in status["sources"]]
+    return topology
 
 
 def monitor_number(body: dict, key: str, low: float, high: float) -> float:
@@ -2838,8 +2978,11 @@ def monitor_patch(body, status: dict) -> dict:
     if unknown:
         raise MonitorRefusal(HTTPStatus.BAD_REQUEST, f"unknown key {unknown[0]!r}")
     patch: dict = {}
-    fields = [key for key in MONITOR_SET_FIELDS if key in body]
+    fields = [key for key in (*MONITOR_SET_FIELDS, *MONITOR_SET_V2_FIELDS) if key in body]
     sets = {s["id"]: s for s in status["sets"]}
+    v2_keys = [key for key in MONITOR_V2_KEYS if key in body]
+    if v2_keys and status.get("version") != 2:
+        raise MonitorRefusal(HTTPStatus.CONFLICT, f"{v2_keys[0]}: the running endpoint does not know sources")
     if "set" in body and "sets" in body:
         raise MonitorRefusal(HTTPStatus.BAD_REQUEST, "set and sets together: send one")
     if "sets" in body:
@@ -2850,14 +2993,16 @@ def monitor_patch(body, status: dict) -> dict:
                 or len(set(idents)) != len(idents)):
             raise MonitorRefusal(HTTPStatus.BAD_REQUEST, f"sets must be 1 to {MONITOR_SETS_MAX} distinct set ids")
         if not fields:
-            raise MonitorRefusal(HTTPStatus.BAD_REQUEST, f"sets needs one of {', '.join(MONITOR_SET_FIELDS)}")
+            raise MonitorRefusal(HTTPStatus.BAD_REQUEST,
+                                 f"sets needs one of {', '.join((*MONITOR_SET_FIELDS, *MONITOR_SET_V2_FIELDS))}")
         patch["sets"] = list(idents)
     if "set" in body:
         ident = body["set"]
         if not isinstance(ident, str) or not MONITOR_SET_ID.fullmatch(ident):
             raise MonitorRefusal(HTTPStatus.BAD_REQUEST, "set must be a set id")
         if not fields:
-            raise MonitorRefusal(HTTPStatus.BAD_REQUEST, f"set needs one of {', '.join(MONITOR_SET_FIELDS)}")
+            raise MonitorRefusal(HTTPStatus.BAD_REQUEST,
+                                 f"set needs one of {', '.join((*MONITOR_SET_FIELDS, *MONITOR_SET_V2_FIELDS))}")
         patch["sets"] = [ident]
     if "sets" in patch:
         if "levelDb" in body:
@@ -2871,6 +3016,19 @@ def monitor_patch(body, status: dict) -> dict:
             if not isinstance(body["fold"], str) or not MONITOR_FOLD.fullmatch(body["fold"]):
                 raise MonitorRefusal(HTTPStatus.BAD_REQUEST, "fold must be a fold name")
             patch["fold"] = body["fold"]
+        for key in ("sum", "follow"):
+            if key in body:
+                patch[key] = monitor_bool(body, key)
+        if "source" in body and "select" in body:
+            raise MonitorRefusal(HTTPStatus.BAD_REQUEST, "source and select together: send one")
+        if "source" in body:
+            if not isinstance(body["source"], str) or not MONITOR_SET_ID.fullmatch(body["source"]):
+                raise MonitorRefusal(HTTPStatus.BAD_REQUEST, "source must be a source id")
+            patch["source"] = body["source"]
+        if "select" in body:
+            patch["select"] = monitor_map(body, "select", lambda value: isinstance(value, bool), "true or false")
+        if "cueDb" in body:
+            patch["cueDb"] = monitor_number_map(body, "cueDb", *MONITOR_CUE)
     elif fields:
         raise MonitorRefusal(HTTPStatus.BAD_REQUEST, f"{fields[0]} needs set or sets")
     if "active" in body:
@@ -2880,6 +3038,8 @@ def monitor_patch(body, status: dict) -> dict:
         patch["active"] = active
     if "dimDb" in body:
         patch["dimDb"] = monitor_number(body, "dimDb", *MONITOR_DIM)
+    if "srcTrimDb" in body:
+        patch["srcTrimDb"] = monitor_number_map(body, "srcTrimDb", *MONITOR_SRC_TRIM)
     if "subs" in body:
         patch["subs"] = monitor_bool(body, "subs")
     for key in ("solo", "outMute"):
@@ -2902,11 +3062,42 @@ def monitor_patch(body, status: dict) -> dict:
             raise MonitorRefusal(HTTPStatus.CONFLICT, f"Set {ident} offers no fold {patch['fold']}")
     if patch.get("active") not in (None, "all") and patch["active"] not in sets:
         raise MonitorRefusal(HTTPStatus.CONFLICT, f"The running preset has no monitor set {patch['active']}; reload")
+    if v2_keys:
+        offers = {src["id"]: set(src["offer"]) for src in status["sources"]}
+        for src in patch.get("srcTrimDb", {}):
+            if src not in offers:
+                raise MonitorRefusal(HTTPStatus.CONFLICT, f"The running preset has no source {src}; reload")
+        for ident in patch.get("sets", []):
+            if patch.get("follow") and sets[ident]["kind"] != "headphones":
+                raise MonitorRefusal(HTTPStatus.CONFLICT, f"Set {ident} is a speakers set; follow is for headphones")
+            asked = ([patch["source"]] if "source" in patch else []) + [src for src, on in patch.get("select", {}).items() if on]
+            for src in asked + list(patch.get("cueDb", {})):
+                if src not in offers:
+                    raise MonitorRefusal(HTTPStatus.CONFLICT, f"The running preset has no source {src}; reload")
+            for src in asked:
+                if ident not in offers[src]:
+                    raise MonitorRefusal(HTTPStatus.CONFLICT, f"Set {ident} is not offered source {src}")
     return patch
 
 
+def monitor_map(body: dict, key: str, valid, what: str) -> dict:
+    """A JSON object of source id to value: 1 to MONITOR_SOURCES_MAX entries."""
+    value = body[key]
+    if (not isinstance(value, dict) or not 1 <= len(value) <= MONITOR_SOURCES_MAX
+            or not all(isinstance(k, str) and MONITOR_SET_ID.fullmatch(k) for k in value)):
+        raise MonitorRefusal(HTTPStatus.BAD_REQUEST, f"{key} must map 1 to {MONITOR_SOURCES_MAX} source ids to {what}")
+    if not all(valid(v) for v in value.values()):
+        raise MonitorRefusal(HTTPStatus.BAD_REQUEST, f"{key} must map source ids to {what}")
+    return dict(value)
+
+
+def monitor_number_map(body: dict, key: str, low: float, high: float) -> dict:
+    value = monitor_map(body, key, lambda v: True, f"numbers from {low:g} to {high:g}")
+    return {src: monitor_number({key: v}, key, low, high) for src, v in value.items()}
+
+
 def _copy_monitor_state(state: dict) -> dict:
-    return {
+    copy = {
         "active": state["active"],
         "dimDb": state["dimDb"],
         "subs": state["subs"],
@@ -2914,6 +3105,72 @@ def _copy_monitor_state(state: dict) -> dict:
         "solo": list(state["solo"]),
         "outMute": list(state["outMute"]),
     }
+    if "sources" in state:
+        copy["sources"] = {k: dict(v) for k, v in state["sources"].items()}
+        copy["sel"] = {k: dict(v) for k, v in (state.get("sel") or {}).items()}
+    return copy
+
+
+def monitor_state_v1(state: dict) -> dict:
+    """A copy of `state` as version 1 has it: no sources, selections, sum or follow."""
+    copy = _copy_monitor_state(state)
+    copy.pop("sources", None)
+    copy.pop("sel", None)
+    for row in copy["sets"].values():
+        row.pop("sum", None)
+        row.pop("follow", None)
+    return copy
+
+
+def monitor_status_version(status: dict | None) -> int:
+    return 2 if status and status.get("version") == 2 else 1
+
+
+def seed_monitor_sources(state: dict, status: dict) -> dict:
+    """A copy of `state` as version 2 against a version 2 status
+    (MONITOR-FILES.md (a), "What plays" and "Versions 1 and 2 side by
+    side"). A version 1 state is upgraded as the owner reads one: sum 0,
+    follow 1 on headphones, the source usb selected on every set line. Then:
+    every source of the running preset has a trim (one new to the state at
+    the trim the owner has in force; the preset's first, in its order, then
+    the remembered ones, at most MONITOR_SOURCES_MAX); every
+    set of the running preset has sum and follow (follow 0 on speakers); a
+    set met for the first time selects its first offered source, and so does
+    one whose every selection is of a source the running preset no longer
+    offers it. A set with an empty selection stays silent: the page asked
+    for that. Selections of a source or set no longer kept are dropped."""
+    state = _copy_monitor_state(state)
+    kinds = {row["id"]: row["kind"] for row in status["sets"]}
+    running = [src["id"] for src in status["sources"]]
+    offers = {src["id"]: set(src["offer"]) for src in status["sources"]}
+    trims = {src["id"]: src["trimDb"] for src in status["sources"]}
+    if "sources" not in state:
+        for ident, row in state["sets"].items():
+            row.setdefault("sum", False)
+            row.setdefault("follow", kinds.get(ident) == "headphones")
+        state["sources"] = {src: {"trimDb": trims[src]} for src in running}
+        state["sel"] = {ident: ({"usb": 0.0} if "usb" in running else {}) for ident in state["sets"]}
+    remembered = [src for src in state["sources"] if src not in running]
+    keep = running + remembered[max(0, len(running) + len(remembered) - MONITOR_SOURCES_MAX):]
+    state["sources"] = {src: dict(state["sources"].get(src) or {"trimDb": trims.get(src, 0.0)}) for src in keep}
+    selections = state.get("sel") or {}
+    state["sel"] = {}
+    for ident, row in state["sets"].items():
+        row.setdefault("sum", False)
+        row.setdefault("follow", kinds.get(ident) == "headphones")
+        if kinds.get(ident) == "speakers":
+            row["follow"] = False
+        chosen = selections.get(ident)
+        chosen = None if chosen is None else {src: cue for src, cue in chosen.items() if src in state["sources"]}
+        if ident in kinds:
+            playable = [src for src in (chosen or {}) if ident in offers.get(src, ())]
+            if chosen is None or (chosen and not playable):
+                first = next((src for src in running if ident in offers[src]), None)
+                chosen = dict(chosen or {})
+                if first is not None:
+                    chosen[first] = chosen.get(first, 0.0)
+        state["sel"][ident] = chosen or {}
+    return state
 
 
 class MonitorStore:
@@ -2941,6 +3198,10 @@ class MonitorStore:
         self.run_written = False    # a valid run file is ours: never adopt the owner's start again
         self.dirty = False          # a change the remembered copy lacks
         self.last_change = 0.0      # clock() of the last change
+        # The version the files are written in: the last status's (1 until
+        # one says MONITOR v=2), and the version of the run file now there.
+        self.version = 1
+        self.run_version = 0
         self.load()
 
     def load(self) -> None:
@@ -2955,6 +3216,7 @@ class MonitorStore:
             if not is_run:
                 state["solo"] = [False] * 16
             self.seq, self.state, self.run_written = seq, state, is_run
+            self.run_version = monitor_state_version(state) if is_run else 0
             return
 
     def adopt(self, status: dict | None) -> None:
@@ -2973,7 +3235,7 @@ class MonitorStore:
         state = self.seeded(state, status)
         seq = self.seq + 1
         try:
-            write_monitor_file(self.run_path, render_monitor_state(seq, state).encode("ascii"))
+            self.write_run(seq, state)
         except OSError as error:
             print(f"monitor: could not write {self.run_path} after adopting the owner's start: {error}",
                   file=sys.stderr, flush=True)
@@ -2983,58 +3245,123 @@ class MonitorStore:
         self.dirty, self.last_change = True, self.clock()
         self._wake.set()
 
+    def follow_version(self, status: dict | None) -> None:
+        """The version to write is the last valid status's (no status: keep
+        the last one known). A run file of ours in the other version is
+        written again in this one (seq one more): after an owner rollback a
+        version 1 owner would refuse a version 2 file. Caller holds the lock."""
+        if status is None:
+            return
+        self.version = monitor_status_version(status)
+        if not self.run_written or self.run_version in (0, self.version):
+            return
+        state = self.seeded(self.state, status)
+        try:
+            self.write_run(self.seq + 1, state)
+        except OSError as error:
+            print(f"monitor: could not rewrite {self.run_path} as version {self.version}: {error}",
+                  file=sys.stderr, flush=True)
+            return
+        self.state, self.seq = state, self.seq + 1
+        self.dirty, self.last_change = True, self.clock()
+        self._wake.set()
+
+    def write_run(self, seq: int, state: dict) -> None:
+        write_monitor_file(self.run_path, render_monitor_state(seq, state, self.version).encode("ascii"))
+        self.run_version = self.version
+
     def view(self, status: dict | None) -> tuple[dict, int]:
+        """The state the page asked for, as the running owner's version has it
+        (version 1 keeps what this process knows of sources to itself)."""
         with self._lock:
+            self.follow_version(status)
             self.adopt(status)
-            return _copy_monitor_state(self.state), self.seq
+            # A version 2 owner's sources are seeded for the page to see (not written until a change).
+            state = self.seeded(self.state, status) if monitor_status_version(status) == 2 else self.state
+            return (_copy_monitor_state(state) if self.version == 2 else monitor_state_v1(state)), self.seq
 
     @staticmethod
     def seeded(state: dict, status: dict) -> dict:
         """A copy of `state` holding every set of the running preset (a new
         one at the owner's values), and at most MONITOR_SETS_MAX sets: the
-        remembered ones of other presets go first, oldest first."""
+        remembered ones of other presets go first, oldest first. Against a
+        version 2 status, also its sources and selections
+        (seed_monitor_sources)."""
         state = _copy_monitor_state(state)
         running = [row["id"] for row in status["sets"]]
         for row in status["sets"]:
             if row["id"] not in state["sets"]:
-                state["sets"][row["id"]] = {key: row[key] for key in MONITOR_SET_FIELDS}
+                # A version 2 owner's sum and follow too.
+                keys = MONITOR_SET_FIELDS + (("sum", "follow") if "sum" in row else ())
+                state["sets"][row["id"]] = {key: row[key] for key in keys}
         for ident in [i for i in state["sets"] if i not in running]:
             if len(state["sets"]) <= MONITOR_SETS_MAX:
                 break
             del state["sets"][ident]
+            (state.get("sel") or {}).pop(ident, None)
         if state["active"] != "all" and state["active"] not in state["sets"]:
             state["active"] = "all"
+        if monitor_status_version(status) == 2:
+            state = seed_monitor_sources(state, status)
         return state
 
-    def change(self, patch: dict, status: dict, max_db: float) -> tuple[dict, int]:
+    def change(self, patch: dict, status: dict, max_db: float,
+               src_max_db: float = MONITOR_SRC_MAX_DEFAULT) -> tuple[dict, int]:
         """Merge a checked patch, write the run file, and return the state.
-        A level above max_db is lowered to it (the owner enforces the limit;
-        this is so the page shows what will play). OSError when the run file
-        cannot be written: nothing is changed then."""
+        A level above max_db is lowered to it, and a source trim or cue above
+        src_max_db to that (the owner enforces the limits; this is so the
+        page shows what will play). Version 2 (monitor_patch has refused
+        these keys otherwise): `source` makes it the set's one selection
+        (keeping its cue), `select` adds (true) or removes (false) each named
+        source, `cueDb` sets the cue of a selected source (MonitorRefusal 409
+        for one not selected, after this patch's selection), `srcTrimDb` the
+        trims. OSError when the run file cannot be written: nothing is
+        changed then."""
         with self._lock:
+            self.follow_version(status)
             self.adopt(status)
             state = self.seeded(self.state, status)
             for ident in patch.get("sets") or ([patch["set"]] if "set" in patch else []):
                 row = state["sets"][ident]
-                for key in MONITOR_SET_FIELDS:
+                for key in (*MONITOR_SET_FIELDS, "sum", "follow"):
                     if key in patch:
                         row[key] = patch[key]
                 if "levelDb" in patch:
                     row["levelDb"] = min(row["levelDb"], max_db)
+                chosen = state.get("sel", {}).get(ident)
+                if chosen is None:
+                    continue
+                if "source" in patch:
+                    chosen = {patch["source"]: chosen.get(patch["source"], 0.0)}
+                for src, on in patch.get("select", {}).items():
+                    if on:
+                        chosen.setdefault(src, 0.0)
+                    else:
+                        chosen.pop(src, None)
+                for src, cue in patch.get("cueDb", {}).items():
+                    if src not in chosen:
+                        raise MonitorRefusal(HTTPStatus.CONFLICT, f"Set {ident} has not selected source {src}")
+                    chosen[src] = min(cue, src_max_db)
+                state["sel"][ident] = chosen
+            for src, trim in patch.get("srcTrimDb", {}).items():
+                state["sources"][src] = {"trimDb": min(trim, src_max_db)}
             for key in ("active", "dimDb", "subs", "solo", "outMute"):
                 if key in patch:
                     state[key] = patch[key]
             if self.run_written and state == self.state:
-                return _copy_monitor_state(self.state), self.seq
+                return self.shown(self.state), self.seq
             seq = self.seq + 1
-            write_monitor_file(self.run_path, render_monitor_state(seq, state).encode("ascii"))
+            self.write_run(seq, state)
             self.state, self.seq, self.run_written = state, seq, True
             self.dirty, self.last_change = True, self.clock()
             self._wake.set()
-            return _copy_monitor_state(state), seq
+            return self.shown(state), seq
+
+    def shown(self, state: dict) -> dict:
+        return _copy_monitor_state(state) if self.version == 2 else monitor_state_v1(state)
 
     def remembered_text(self) -> bytes:
-        return render_monitor_state(self.seq, {**self.state, "solo": [False] * 16}).encode("ascii")
+        return render_monitor_state(self.seq, {**self.state, "solo": [False] * 16}, self.version).encode("ascii")
 
     def tick(self) -> bool:
         """Write the remembered copy once MONITOR_PERSIST_S has passed since
@@ -3093,6 +3420,7 @@ class MonitorStore:
                             print(f"monitor: could not read the owner's status: {error}", file=sys.stderr, flush=True)
                             current = None
                         with self._lock:
+                            self.follow_version(current)
                             self.adopt(current)
                     self.tick()
                 elif dirty:
@@ -4316,8 +4644,9 @@ class Handler(BaseHTTPRequestHandler):
                             "limits": limits})
             return
         state, seq = self.monitor.view(status)
-        self.send_json({"ok": True, "available": True, "state": state, "effective": monitor_effective(status),
-                        "topology": monitor_topology(status), "limits": limits, "seq": seq})
+        self.send_json({"ok": True, "available": True, "version": monitor_status_version(status), "state": state,
+                        "effective": monitor_effective(status), "topology": monitor_topology(status),
+                        "limits": limits, "seq": seq})
 
     def api_monitor_post(self) -> None:
         """A knob move: a patch merged into the state and the state file
@@ -4339,12 +4668,16 @@ class Handler(BaseHTTPRequestHandler):
         except MonitorRefusal as refusal:
             self.send_error_json(refusal.status, str(refusal))
             return
+        limits = read_monitor_limits()
         try:
-            state, seq = self.monitor.change(patch, status, read_monitor_limits()["maxDb"])
+            state, seq = self.monitor.change(patch, status, limits["maxDb"], limits["srcMaxDb"])
+        except MonitorRefusal as refusal:
+            self.send_error_json(refusal.status, str(refusal))
+            return
         except OSError as error:
             self.send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, f"Could not write the monitor state: {error}")
             return
-        self.send_json({"ok": True, "seq": seq, "state": state})
+        self.send_json({"ok": True, "version": monitor_status_version(status), "seq": seq, "state": state})
 
     def api_apply_monitor_limits(self) -> None:
         """The knob's maximum, the start rule and level, the reference lock:
@@ -4356,13 +4689,20 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if stack() != "dante":
                 raise MonitorRefusal(HTTPStatus.CONFLICT, "This stack has no monitor block")
-            unknown = sorted(str(key)[:24] for key in body if key not in ("maxDb", "start", "startDb", "lock"))
+            unknown = sorted(str(key)[:24] for key in body
+                             if key not in ("maxDb", "srcMaxDb", "start", "startDb", "lock"))
             if unknown:
                 raise MonitorRefusal(HTTPStatus.BAD_REQUEST, f"unknown key {unknown[0]!r}")
             if not body:
-                raise MonitorRefusal(HTTPStatus.BAD_REQUEST, "Send at least one of maxDb, start, startDb, lock")
+                raise MonitorRefusal(HTTPStatus.BAD_REQUEST, "Send at least one of maxDb, srcMaxDb, start, startDb, lock")
             if "maxDb" in body:
                 extra["maxDb"] = monitor_number(body, "maxDb", *MONITOR_MAX)
+            if "srcMaxDb" in body:
+                extra["srcMaxDb"] = monitor_number(body, "srcMaxDb", *MONITOR_SRC_MAX)
+                # Version 2 of the limits only for an owner whose status says so; refused, not dropped.
+                status, _ = read_monitor_status()
+                if monitor_status_version(status) != 2:
+                    raise MonitorRefusal(HTTPStatus.CONFLICT, "srcMaxDb needs an endpoint that knows sources")
             if "start" in body:
                 if body["start"] not in MONITOR_START_RULES:
                     raise MonitorRefusal(HTTPStatus.BAD_REQUEST, f"start must be one of {', '.join(MONITOR_START_RULES)}")

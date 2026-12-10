@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <sstream>
+#include <tuple>
 #include <string>
 #include <vector>
 
@@ -366,19 +367,26 @@ void test_hostile_files(const std::string& root, const std::string& good) {
     ::mkdir(dir.c_str(), 0755);
     std::string text;
     std::string reason;
-    check(m::read_file(dir + "/nothing", m::kFileCap, text, reason) == m::Read::absent, "a missing file is absent");
+    check(m::read_file(dir + "/nothing", m::kLimitsCap, text, reason) == m::Read::absent, "a missing file is absent");
     put(dir + "/good", good);
-    check(m::read_file(dir + "/good", m::kFileCap, text, reason) == m::Read::ok && text == good, "a regular file is read whole");
+    check(m::read_file(dir + "/good", m::kLimitsCap, text, reason) == m::Read::ok && text == good, "a regular file is read whole");
     check(::symlink((dir + "/good").c_str(), (dir + "/link").c_str()) == 0, "the link is made");
-    check(m::read_file(dir + "/link", m::kFileCap, text, reason) == m::Read::invalid, "a symbolic link is invalid (" + reason + ")");
+    check(m::read_file(dir + "/link", m::kLimitsCap, text, reason) == m::Read::invalid, "a symbolic link is invalid (" + reason + ")");
     ::mkfifo((dir + "/fifo").c_str(), 0644);
-    check(m::read_file(dir + "/fifo", m::kFileCap, text, reason) == m::Read::invalid, "a FIFO is invalid, and never blocks");
+    check(m::read_file(dir + "/fifo", m::kLimitsCap, text, reason) == m::Read::invalid, "a FIFO is invalid, and never blocks");
     ::mkdir((dir + "/directory").c_str(), 0755);
-    check(m::read_file(dir + "/directory", m::kFileCap, text, reason) == m::Read::invalid, "a directory is invalid");
+    check(m::read_file(dir + "/directory", m::kLimitsCap, text, reason) == m::Read::invalid, "a directory is invalid");
     put(dir + "/big", std::string(8193, 'x'));
-    check(m::read_file(dir + "/big", m::kFileCap, text, reason) == m::Read::invalid, "8193 bytes is over the cap");
+    check(m::read_file(dir + "/big", m::kLimitsCap, text, reason) == m::Read::invalid, "8193 bytes is over the cap");
     put(dir + "/cap", std::string(8192, 'x'));
-    check(m::read_file(dir + "/cap", m::kFileCap, text, reason) == m::Read::ok && text.size() == 8192, "8192 bytes is read");
+    check(m::read_file(dir + "/cap", m::kLimitsCap, text, reason) == m::Read::ok && text.size() == 8192, "8192 bytes is read");
+    check(m::read_file(dir + "/cap", m::kStateCap, text, reason) == m::Read::ok, "a state reader takes 8192 bytes");
+    put(dir + "/big2", std::string(32769, 'x'));
+    check(m::read_file(dir + "/big2", m::kStateCap, text, reason) == m::Read::invalid, "32769 bytes is over the state cap");
+    put(dir + "/cap2", std::string(32768, 'x'));
+    check(m::read_file(dir + "/cap2", m::kStateCap, text, reason) == m::Read::ok && text.size() == 32768,
+          "32768 bytes is the state and status cap");
+    check(m::kStatusCap == 32768 && m::kLimitsCap == 8192, "the caps of MONITOR-FILES.md");
     check(m::write_file(dir + "/written", "hello\n") && slurp(dir + "/written") == "hello\n", "the writer writes");
     struct stat info {};
     ::stat((dir + "/written").c_str(), &info);
@@ -974,6 +982,409 @@ void test_idle(const std::string& root) {
 
 }  // namespace
 
+// ---- version 2: sources ------------------------------------------------------------
+
+// The shape of MONITOR-FILES.md's version 2 examples: mains (0, 1, the sub 2
+// shared with nearfield), nearfield (4, 5), phones (14, 15); the sources usb
+// (the computer, 16 wide), stage (Dante 0..5) and talkback (Dante 14).
+std::string sourced() {
+    std::string text = straight();
+    text.erase(text.size() - 4);
+    text += "monitor 2\ninputs usb 16 net 16 ext 0\nsets 3\nset mains speakers\nset nearfield speakers\nset phones headphones\n"
+            "outs 7\nout 0 speaker 0\nout 1 speaker 0\nout 2 sub 0 1\nout 4 speaker 1\nout 5 speaker 1\n"
+            "out 14 speaker 2\nout 15 speaker 2\n"
+            "label 0 L\nlabel 1 R\nlabel 2 Sub\nlabel 4 NF L\nlabel 5 NF R\nlabel 14 Phones L\nlabel 15 Phones R\n"
+            "sources 3\nsource usb usb 16 16\n";
+    for (std::size_t c = 0; c < kChannels; ++c) text += std::to_string(c) + " " + std::to_string(c) + " 1\n";
+    text += "source stage net 6 6\n";
+    for (std::size_t c = 0; c < 6; ++c) text += std::to_string(c) + " " + std::to_string(16 + c) + " 1\n";
+    text += "source talkback net 1 2\n0 30 0.7071067811865476\n1 30 0.7071067811865476\n"
+            "srclabel usb Computer\nsrclabel stage Stage 5.1\nsrclabel talkback Talkback\n"
+            "offers 6\n0 0\n0 1\n1 0\n1 1\n2 0\n2 2\n"
+            "expandsets 16\n0\n0\n0\n0\n1\n1\n0\n0\n0\n0\n0\n0\n0\n0\n2\n2\n"
+            "folds 4\nfold 0 mono 2\n0 0 0.5\n0 1 0.5\nfold 0 off 1\n0 0 0\nfold 1 stereo 1\n3 3 1\nfold 1 off 1\n0 0 0\n";
+    return text + "end\n";
+}
+
+std::vector<std::string> v2_examples(const std::string& path) {
+    const std::string text = slurp(path);
+    std::vector<std::string> blocks;
+    const std::string open = "#### A version 2 file\n\n```\n";
+    std::size_t at = 0;
+    while ((at = text.find(open, at)) != std::string::npos) {
+        at += open.size();
+        const std::size_t end = text.find("```", at);
+        blocks.push_back(text.substr(at, end - at));
+        at = end;
+    }
+    return blocks;
+}
+
+struct V2Set {
+    std::string id;
+    std::string level{"-20.0"};
+    int sum{0};
+    int follow{0};
+    int mute{0};
+};
+
+std::string state2_text(std::uint64_t seq, const std::string& active, const std::vector<V2Set>& sets,
+                        const std::vector<std::pair<std::string, std::string>>& srcs,
+                        const std::vector<std::tuple<std::string, std::string, std::string>>& sels) {
+    std::string text = "MONITOR-STATE v=2 seq=" + std::to_string(seq) + "\nactive=" + active + "\ndim_db=-20.0\nsubs=on\n";
+    for (const V2Set& s : sets) {
+        text += "set id=" + s.id + " level_db=" + s.level + " trim_db=0.0 dim=0 mute=" + std::to_string(s.mute) +
+                " fold=full sum=" + std::to_string(s.sum) + " follow=" + std::to_string(s.follow) + "\n";
+    }
+    for (const auto& [id, trim] : srcs) text += "src id=" + id + " trim_db=" + trim + "\n";
+    for (const auto& [set, src, cue] : sels) text += "sel set=" + set + " src=" + src + " cue_db=" + cue + "\n";
+    return text + "solo=" + kZeros + "\nmute=" + kZeros + "\nend\n";
+}
+
+std::string limits2_text(const std::string& max_db = "0.0", const std::string& src_max_db = "12.0") {
+    return "MONITOR-LIMITS v=2\nmax_db=" + max_db + "\nsrc_max_db=" + src_max_db + "\nstart=last\nstart_db=-30.0\nlock=0\nend\n";
+}
+
+const std::vector<std::pair<std::string, std::string>> kSrcs = {{"usb", "0.0"}, {"stage", "-3.0"}, {"talkback", "0.0"}};
+
+void test_v2_contract_examples(const std::vector<std::string>& examples) {
+    check(examples.size() == 2, "MONITOR-FILES.md has its two version 2 examples");
+    if (examples.size() != 2) return;
+    std::string reason;
+    const auto state = m::parse_state(examples[0], reason);
+    check(state.has_value(), "the contract's version 2 state parses: " + reason);
+    if (state) {
+        check(state->version == 2 && state->seq == 43 && state->sets.size() == 3 && state->srcs.size() == 3 && state->sels.size() == 5,
+              "the version 2 state's lines");
+        check(!state->sets[0].sum && state->sets[1].sum && state->sets[2].sum && !state->sets[2].follow, "sum and follow");
+        check(state->srcs[1].id == "stage" && state->srcs[1].trim == -30 && state->sels[3].cue == -60 && state->sels[4].cue == 30,
+              "the trims and cues");
+        check(m::render_state(*state) == examples[0], "the version 2 state renders back byte for byte");
+    }
+    const auto status = m::parse_status(examples[1], reason);
+    check(status.has_value(), "the contract's version 2 status parses: " + reason);
+    if (status) {
+        check(status->version == 2 && status->net && status->sets.size() == 3 && status->srcs.size() == 3 && status->sels.size() == 5,
+              "the version 2 status's lines");
+        check(status->sets[1].sum && status->sets[1].sum_db == 46 && status->sets[2].sum_db == 56 && status->sets[0].sum_db == 0,
+              "sum_db as the example's arithmetic says");
+        check(status->srcs[1].dante && status->srcs[1].first == 0 && status->srcs[1].width == 6 &&
+                  status->srcs[1].offer == std::vector<std::string>{"mains", "nearfield"} && status->srcs[0].offer.empty() &&
+                  status->srcs[2].first == 14 && status->srcs[1].label == "Stage 5.1",
+              "the status's src lines");
+        check(m::render_status(*status) == examples[1], "the version 2 status renders back byte for byte");
+    }
+}
+
+void test_v2_refusals(const std::vector<std::string>& examples, const std::vector<std::string>& v1_examples) {
+    if (examples.size() != 2 || v1_examples.size() != 3) return;
+    const std::string good = examples[0];
+    const std::vector<std::pair<std::string, std::string>> bad = {
+        {"MONITOR-STATE v=2", "MONITOR-STATE v=3"},
+        {" sum=0 follow=0\nset id=nearfield", " sum=0\nset id=nearfield"},
+        {" sum=0 follow=0\nset id=nearfield", " follow=0 sum=0\nset id=nearfield"},
+        {"sum=1 follow=0\nset id=phones", "sum=2 follow=0\nset id=phones"},
+        {"src id=stage trim_db=-3.0", "src id=stage trim_db=-24.1"},
+        {"src id=stage trim_db=-3.0", "src id=stage trim_db=12.1"},
+        {"src id=stage trim_db=-3.0", "src id=usb trim_db=-3.0"},
+        {"src id=stage trim_db=-3.0", "src id=Stage trim_db=-3.0"},
+        {"sel set=phones src=talkback cue_db=3.0", "sel set=phones src=talkback cue_db=12.1"},
+        {"sel set=phones src=talkback cue_db=3.0", "sel set=phones src=talkback cue_db=-60.1"},
+        {"sel set=phones src=talkback cue_db=3.0", "sel set=phones src=other cue_db=3.0"},
+        {"sel set=phones src=talkback cue_db=3.0", "sel set=other src=talkback cue_db=3.0"},
+        {"sel set=phones src=talkback cue_db=3.0", "sel set=phones src=usb cue_db=3.0"},
+        {"sel set=mains src=usb cue_db=0.0\nsel set=nearfield src=usb", "sel set=nearfield src=usb cue_db=0.0\nsel set=mains src=usb"},
+        {"sel set=nearfield src=usb cue_db=0.0\nsel set=nearfield src=stage", "sel set=nearfield src=stage cue_db=0.0\nsel set=nearfield src=usb"},
+        {"src id=usb trim_db=0.0\n", ""},
+        {"sel set=mains src=usb cue_db=0.0\n", "sel set=mains src=usb cue_db=0.0\nsrc id=late trim_db=0.0\n"},
+        {"src id=usb trim_db=0.0\n", "src id=usb trim_db=0.0\nset id=late level_db=-1.0 trim_db=0.0 dim=0 mute=0 fold=full sum=0 follow=0\n"},
+    };
+    for (const auto& [from, to] : bad) expect_state(replaced(good, from, to), false, "v2 '" + from + "' -> '" + to + "'");
+    expect_state(replaced(good, "src id=stage trim_db=-3.0", "src id=stage trim_db=-24.0"), true, "a trim of -24.0");
+    expect_state(replaced(good, "cue_db=3.0", "cue_db=-60.0"), true, "a cue of -60.0");
+    // A version 1 file with a src line, and a version 1 set line with v2 fields, are invalid.
+    expect_state(replaced(v1_examples[0], "solo=", "src id=usb trim_db=0.0\nsolo="), false, "a version 1 file with a src line");
+    expect_state(replaced(v1_examples[0], "fold=full\nset id=nearfield", "fold=full sum=0 follow=0\nset id=nearfield"), false,
+                 "a version 1 set line with sum and follow");
+    // Twelve src lines, not thirteen; a selection of every pair is fine.
+    std::vector<std::pair<std::string, std::string>> many;
+    for (int i = 0; i < 12; ++i) many.emplace_back("s" + std::to_string(i), "0.0");
+    expect_state(state2_text(1, "all", {{"a"}}, many, {}), true, "twelve sources");
+    many.emplace_back("s12", "0.0");
+    expect_state(state2_text(1, "all", {{"a"}}, many, {}), false, "thirteen sources");
+
+    // Limits: v2 parses with src_max_db; v1 reads as 12.0; range 0.0..12.0.
+    std::string reason;
+    const auto v1 = m::parse_limits(v1_examples[1], reason);
+    check(v1 && v1->version == 1 && v1->src_max_db == 120, "a version 1 limits file has src_max_db 12.0");
+    const auto v2 = m::parse_limits(limits2_text("-6.0", "3.0"), reason);
+    check(v2 && v2->version == 2 && v2->src_max_db == 30 && v2->max_db == -60, "a version 2 limits file: " + reason);
+    if (v2) check(m::render_limits(*v2) == limits2_text("-6.0", "3.0"), "version 2 limits render back byte for byte");
+    check(!m::parse_limits(limits2_text("0.0", "12.1"), reason), "src_max_db 12.1 is refused");
+    check(!m::parse_limits(limits2_text("0.0", "-0.1"), reason), "src_max_db -0.1 is refused");
+    check(!m::parse_limits(replaced(limits2_text(), "\nsrc_max_db=12.0", ""), reason), "a version 2 file without src_max_db");
+    check(!m::parse_limits(replaced(v1_examples[1], "max_db=-6.0\n", "max_db=-6.0\nsrc_max_db=12.0\n"), reason),
+          "a version 1 file with src_max_db");
+
+    // Status: v2 lines in a v1 file and v1 set lines in a v2 file are refused.
+    const auto status_ok = [](const std::string& text) {
+        std::string why;
+        return m::parse_status(text, why).has_value();
+    };
+    const std::string st = examples[1];
+    const std::vector<std::pair<std::string, std::string>> bad_status = {
+        {"MONITOR v=2", "MONITOR v=1"},
+        {" net=active", ""},
+        {" net=active", " net=busy"},
+        {" sum_db=0.0", ""},
+        {"kind=speakers level_db=-18.5 trim_db=0.0 dim=0 mute=0 fold=full folds=full,stereo,mono gain_db=-18.5 sum=0 follow=0",
+         "kind=speakers level_db=-18.5 trim_db=0.0 dim=0 mute=0 fold=full folds=full,stereo,mono gain_db=-18.5 sum=0 follow=1"},
+        {"offer=mains,nearfield", "offer=mains,other"},
+        {"offer=mains,nearfield", "offer=mains,mains"},
+        {"offer=mains,nearfield", "offer="},
+        {"first=14 width=1", "first=14 width=19"},
+        {"first=14 width=1", "first=32 width=1"},
+        {"from=dante first=0", "from=net first=0"},
+        {"sel set=phones src=talkback", "sel set=mains src=talkback"},
+        {"sel set=mains src=usb cue_db=0.0\n", "sel set=mains src=usb cue_db=0.0\nsel set=mains src=usb cue_db=0.0\n"},
+        {"src id=usb from=usb", "src id=stage from=usb"},
+    };
+    check(status_ok(st), "the version 2 status example parses");
+    for (const auto& [from, to] : bad_status) check(!status_ok(replaced(st, from, to)), "status v2 refused: '" + from + "' -> '" + to + "'");
+    check(status_ok(replaced(st, "sum_db=5.6", "sum_db=-inf")), "sum_db=-inf is a status");
+    check(!status_ok(replaced(v1_examples[2], "solo=", "src id=usb from=usb first=0 width=16 label=\"\" trim_db=0.0 offer=all\nsolo=")),
+          "a version 1 status with a src line is refused");
+}
+
+m::Resolved resolve2(const DspStage& stage, const std::string& state, const std::string& limits = limits2_text()) {
+    return m::resolve(stage.monitor(), state_of(state), limits_of(limits));
+}
+
+void test_v2_resolve() {
+    const DspStage stage = DspStage::load(sourced());
+    check(stage.has_sources() && stage.monitor().sources.size() == 3, "the version 2 fixture loads with three sources");
+    const double stage_g = db_gain(-3.0);
+    // The doc's example: mains exclusive on usb, nearfield usb+stage summed, phones usb at -6 cue and talkback at +3.
+    const std::vector<std::tuple<std::string, std::string, std::string>> doc_sels = {
+        {"mains", "usb", "0.0"}, {"nearfield", "usb", "0.0"}, {"nearfield", "stage", "0.0"},
+        {"phones", "usb", "-6.0"}, {"phones", "talkback", "3.0"}};
+    const std::vector<V2Set> doc_sets = {{"mains", "-18.5", 0, 0}, {"nearfield", "-24.0", 1, 0}, {"phones", "-30.0", 1, 0}};
+    m::Resolved r = resolve2(stage, state2_text(1, "mains", doc_sets, kSrcs, doc_sels));
+    check(near(r.src_gain[0][0], 1.0) && r.src_gain[0][1] == 0.0, "mains plays usb");
+    check(r.src_gain[1][0] == 0.0 && r.src_gain[1][1] == 0.0, "nearfield, not selected, mixes nothing");
+    check(r.sets[1].sum_db == 46, "but reports the bound of what it would play (1 + 10^(-3/20): 4.6)");
+    check(near(r.src_gain[2][0], db_gain(-6.0)) && near(r.src_gain[2][2], db_gain(3.0)), "phones: Sum with each cue");
+    check(r.sets[2].sum_db == 56 && r.sets[0].sum_db == 0, "phones 5.6, mains 0.0");
+    check(r.net, "talkback on phones: a Dante source plays");
+    check(r.src_trim == std::vector<m::Tenths>{0, -30, 0}, "the trims in force");
+
+    // nearfield active: exclusive (sum=0) plays the first selected in source order.
+    std::vector<V2Set> sets = doc_sets;
+    sets[1].sum = 0;
+    r = resolve2(stage, state2_text(1, "nearfield", sets, kSrcs, doc_sels));
+    check(near(r.src_gain[1][0], 1.0) && r.src_gain[1][1] == 0.0 && r.sets[1].sum_db == 0, "exclusive: the first selected only");
+    check(r.src_gain[0][0] == 0.0, "mains, not selected, mixes nothing");
+    sets[1].sum = 1;
+    r = resolve2(stage, state2_text(1, "nearfield", sets, kSrcs, doc_sels));
+    check(near(r.src_gain[1][0], 1.0) && near(r.src_gain[1][1], stage_g), "Sum: every selected, each at its trim");
+    // Exclusive with stage only.
+    sets[1].sum = 0;
+    r = resolve2(stage, state2_text(1, "nearfield", sets, kSrcs,
+                                    {{"mains", "usb", "0.0"}, {"nearfield", "stage", "0.0"}, {"phones", "usb", "0.0"}}));
+    check(r.src_gain[1][0] == 0.0 && near(r.src_gain[1][1], stage_g) && r.net, "exclusive on a Dante source");
+    // Nothing selected: silence, -inf.
+    r = resolve2(stage, state2_text(1, "nearfield", sets, kSrcs, {{"mains", "usb", "0.0"}}));
+    check(r.src_gain[1][0] == 0.0 && r.src_gain[1][1] == 0.0 && !r.sets[1].sum_db && r.sets[2].sels.empty() && !r.net,
+          "a set with nothing selected is silent, its sum_db -inf");
+    // A selection the set is not offered is ignored (mains and talkback).
+    r = resolve2(stage, state2_text(1, "mains", doc_sets, kSrcs, {{"mains", "talkback", "0.0"}, {"phones", "usb", "0.0"}}));
+    check(r.src_gain[0][2] == 0.0 && !r.sets[0].sum_db && r.sets[0].sels.empty(), "an unoffered selection is ignored");
+    // A selection of a source the preset does not have is ignored; the file stays valid.
+    r = resolve2(stage, state2_text(1, "mains", doc_sets, {{"gone", "0.0"}, {"usb", "0.0"}},
+                                    {{"mains", "gone", "0.0"}, {"mains", "usb", "0.0"}}));
+    check(near(r.src_gain[0][0], 1.0), "exclusive skips a source the preset does not have");
+
+    // Follow: phones play what the active speakers set plays, intersected with what phones are offered.
+    sets = doc_sets;
+    sets[2].follow = 1;
+    r = resolve2(stage, state2_text(1, "nearfield", sets, kSrcs, doc_sels));
+    check(r.sets[2].follow && near(r.src_gain[2][0], 1.0) && r.src_gain[2][2] == 0.0 && r.src_gain[2][1] == 0.0,
+          "follow: nearfield's usb (stage not offered to phones), not its own talkback, no cue");
+    check(r.sets[2].sels.size() == 2 && r.sets[2].sum_db == 0, "its own selections are kept; sum_db is what it plays");
+    r = resolve2(stage, state2_text(1, "all", sets, kSrcs, doc_sels));
+    check(near(r.src_gain[2][0], 1.0) && r.src_gain[2][2] == 0.0, "follow under all: the first speakers set (mains)");
+    // Follow is ignored on a speakers set.
+    sets = doc_sets;
+    sets[0].follow = 1;
+    r = resolve2(stage, state2_text(1, "mains", sets, kSrcs, doc_sels));
+    check(!r.sets[0].follow && near(r.src_gain[0][0], 1.0), "follow on a speakers set is ignored");
+
+    // Cue: only on headphones with follow=0 and sum=1.
+    sets = doc_sets;
+    sets[2].sum = 0;
+    r = resolve2(stage, state2_text(1, "mains", sets, kSrcs, doc_sels));
+    check(near(r.src_gain[2][0], 1.0) && r.src_gain[2][2] == 0.0 && r.sets[2].sels[0].second == 0,
+          "phones exclusive: the cue does not apply, and reads 0.0");
+    r = resolve2(stage, state2_text(1, "nearfield", doc_sets, kSrcs,
+                                    {{"nearfield", "usb", "-6.0"}, {"nearfield", "stage", "6.0"}}));
+    check(near(r.src_gain[1][0], 1.0) && near(r.src_gain[1][1], stage_g), "a cue on a speakers set is ignored");
+
+    // src_max_db clamps a trim and a cue each by itself.
+    r = resolve2(stage, state2_text(1, "mains", doc_sets, {{"usb", "12.0"}, {"stage", "0.0"}, {"talkback", "12.0"}},
+                                    {{"mains", "usb", "0.0"}, {"phones", "talkback", "12.0"}}),
+                 limits2_text("0.0", "3.0"));
+    check(near(r.src_gain[0][0], db_gain(3.0)) && r.src_trim[0] == 30, "a trim clamped to src_max_db");
+    check(near(r.src_gain[2][2], db_gain(6.0)) && r.sets[2].sels[0].second == 30, "a trim and a cue each clamped: 3 + 3");
+    r = resolve2(stage, state2_text(1, "mains", doc_sets, {{"usb", "12.0"}, {"stage", "0.0"}, {"talkback", "12.0"}},
+                                    {{"mains", "usb", "0.0"}, {"phones", "talkback", "12.0"}}));
+    check(near(r.src_gain[2][2], db_gain(24.0)) && r.src_gain[2][2] <= usb16x16::kMaxSourceGain,
+          "at the ceilings, 24 dB, within the stage's limit");
+    r = resolve2(stage, state2_text(1, "mains", doc_sets, {{"usb", "12.0"}}, {{"mains", "usb", "0.0"}}),
+                 "MONITOR-LIMITS v=1\nmax_db=0.0\nstart=last\nstart_db=-30.0\nlock=0\nend\n");
+    check(near(r.src_gain[0][0], db_gain(12.0)), "version 1 limits: src_max_db 12.0");
+
+    // A set of the preset with no set line: its first offered source, sum 0, follow on headphones.
+    r = resolve2(stage, state2_text(1, "mains", {{"mains"}}, kSrcs, {{"mains", "stage", "0.0"}}));
+    check(near(r.src_gain[0][1], stage_g) && r.src_gain[0][0] == 0.0, "mains on stage");
+    check(r.sets[2].follow && r.src_gain[2][0] == 0.0 && r.src_gain[2][1] == 0.0 && !r.sets[2].sum_db,
+          "phones with no line follow mains; mains' stage is not offered to phones, so phones are silent");
+    check(r.sets[2].sels.size() == 1 && r.sets[2].sels[0].first == 0, "while phones' own selection is its first offered (usb)");
+    check(r.sets[1].sels.size() == 1 && r.sets[1].sels[0].first == 0, "nearfield with no line: its first offered source");
+
+    // A version 1 state on a version 2 preset: usb everywhere, phones follow.
+    r = m::resolve(stage.monitor(), state_of(state_text(1, "mains", {{"mains", "-18.5"}, {"nearfield"}, {"phones"}})),
+                   limits_of(limits_text()));
+    check(near(r.src_gain[0][0], 1.0) && near(r.src_gain[2][0], 1.0) && r.src_gain[2][2] == 0.0 && r.sets[2].follow && !r.net,
+          "a version 1 state plays the computer everywhere, phones following");
+    check(r.sets[1].sels.size() == 1 && r.sets[1].sels[0].first == 0 && r.src_trim == std::vector<m::Tenths>{0, 0, 0},
+          "with usb selected on every set and every trim 0.0");
+    const m::State up = m::as_v2(stage.monitor(), state_of(state_text(1, "mains", {{"mains"}, {"phones"}})));
+    check(up.version == 2 && up.srcs.size() == 3 && up.sels.size() == 2 && up.sels[1].set == "phones" && up.sets[1].follow &&
+              !up.sets[0].follow,
+          "as_v2: src lines, usb selected, follow on headphones");
+    std::string reason;
+    check(m::parse_state(m::render_state(up), reason).has_value(), "as_v2 renders a valid version 2 file: " + reason);
+
+    // A version 1 preset ignores everything version 2 adds.
+    const DspStage v1 = DspStage::load(monitored());
+    r = m::resolve(v1.monitor(), state_of(state2_text(1, "mains", doc_sets, kSrcs, doc_sels)), limits_of(limits2_text()));
+    check(r.src_trim.empty() && !r.net && r.src_gain[0][0] == 0.0 && near(r.gain[0], db_gain(-18.5)),
+          "a monitor 1 preset plays a version 2 state's version 1 fields");
+}
+
+void test_v2_control(const std::string& root, const std::vector<std::string>& examples) {
+    Rig rig(root, "sources", sourced());
+    put(rig.paths.limits, limits2_text());
+    const std::vector<V2Set> doc_sets = {{"mains", "-18.5", 0, 0}, {"nearfield", "-24.0", 1, 0}, {"phones", "-30.0", 1, 0}};
+    put(rig.paths.state, state2_text(5, "mains", doc_sets, kSrcs, {{"mains", "usb", "0.0"}, {"phones", "usb", "-6.0"}}));
+    rig.control->poll(100 * kMs);
+    check(rig.control->mode() == m::Mode::applied && rig.control->source_publishes() == 1, "the first poll publishes the sources");
+    check(near(rig.stage.source_gain(0, 0), 1.0) && near(rig.stage.source_gain(2, 0), db_gain(-6.0)) &&
+              rig.stage.source_gain(1, 0) == 0.0 && !rig.stage.source_gains_ramping(2),
+          "snapped at the first poll, before the loop");
+    check(!rig.control->net_sources_active(), "no Dante source: net idle");
+    m::Status status = rig.status();
+    check(status.version == 2 && !status.net && status.srcs.size() == 3 && status.sels.size() == 2, "a version 2 status");
+    check(status.srcs[0].offer.empty() && status.srcs[1].offer == std::vector<std::string>{"mains", "nearfield"} &&
+              status.srcs[2].offer == std::vector<std::string>{"phones"} && status.srcs[2].dante && status.srcs[2].first == 14 &&
+              status.srcs[2].width == 1 && status.srcs[1].label == "Stage 5.1" && status.srcs[1].trim == -30,
+          "the status's sources: offers, sides, channels, labels, trims");
+    check(status.sets[2].sum && !status.sets[2].follow && status.sets[2].sum_db == -60 && status.sels[1].cue == -60,
+          "the status's sets and selections");
+    if (examples.size() == 2) {
+        const auto kinds = [](const std::string& text) {
+            std::string out;
+            std::size_t at = 0;
+            while (at < text.size()) {
+                const std::size_t end = text.find('\n', at);
+                const std::string line = text.substr(at, end - at);
+                const std::string head = line.substr(0, line.find_first_of(" ="));
+                if (out.empty() || out.substr(out.rfind(',') + 1) != head) out += "," + head;
+                at = end + 1;
+            }
+            return out;
+        };
+        check(kinds(slurp(rig.paths.status)) == kinds(examples[1]), "the status has the version 2 example's shape");
+    }
+    check(m::render_status(status) == slurp(rig.paths.status), "the version 2 status round-trips");
+
+    // Talkback on phones: a Dante source plays; the stage ramps over 10 ms.
+    put(rig.paths.state, state2_text(6, "mains", doc_sets, kSrcs,
+                                     {{"mains", "usb", "0.0"}, {"phones", "usb", "-6.0"}, {"phones", "talkback", "3.0"}}));
+    rig.control->poll(110 * kMs);
+    check(rig.control->source_publishes() == 2 && rig.control->net_sources_active(), "net active at once");
+    std::vector<float> in(32 * 64, 0.0F), out(16 * 64, 0.0F);
+    rig.stage.process(in.data(), 32, out.data(), 64);
+    check(near(rig.stage.source_gain_target(2, 2), db_gain(3.0)) && rig.stage.source_gains_ramping(2), "the stage ramps to it");
+    for (int i = 0; i < 10; ++i) rig.stage.process(in.data(), 32, out.data(), 64);
+    check(near(rig.stage.source_gain(2, 2), db_gain(3.0)) && !rig.stage.source_gains_ramping(2), "in 480 frames");
+    status = rig.status();
+    check(status.net && status.sets[2].sum_db == 56, "the status says net=active, sum_db 5.6");
+    // The same gains, a new seq: no source publish.
+    put(rig.paths.state, state2_text(7, "mains", doc_sets, kSrcs,
+                                     {{"mains", "usb", "0.0"}, {"phones", "usb", "-6.0"}, {"phones", "talkback", "3.0"}}));
+    rig.control->poll(120 * kMs);
+    check(rig.control->source_publishes() == 2, "unchanged gains are not published again");
+    // Talkback off: still active while it ramps down, idle after the hold.
+    put(rig.paths.state, state2_text(8, "mains", doc_sets, kSrcs, {{"mains", "usb", "0.0"}, {"phones", "usb", "-6.0"}}));
+    rig.control->poll(130 * kMs);
+    check(rig.control->source_publishes() == 3 && rig.control->net_sources_active() && rig.status().net,
+          "a Dante source going down keeps net active");
+    rig.control->poll(170 * kMs);
+    check(rig.control->net_sources_active(), "still within the hold");
+    const std::uint64_t gen = rig.control->status_gen();
+    rig.control->poll(181 * kMs);
+    check(!rig.control->net_sources_active() && !rig.status().net && rig.control->status_gen() == gen + 1,
+          "50 ms after: net idle, and the status says so");
+    // A Dante source on a set that is not selected does not make net active.
+    put(rig.paths.state, state2_text(9, "mains", doc_sets, kSrcs, {{"mains", "usb", "0.0"}, {"nearfield", "stage", "0.0"}}));
+    rig.control->poll(190 * kMs);
+    check(!rig.control->net_sources_active(), "stage on nearfield while mains is active: net idle");
+    // A set switch to nearfield brings stage in.
+    put(rig.paths.state, state2_text(10, "nearfield", doc_sets, kSrcs, {{"mains", "usb", "0.0"}, {"nearfield", "stage", "0.0"}}));
+    rig.control->poll(200 * kMs);
+    check(rig.control->net_sources_active() && rig.control->source_gains().gain[1][1] > 0.0 &&
+              rig.control->source_gains().gain[0][0] == 0.0 && rig.control->source_gains().ramp_frames == 480,
+          "a set switch: the new set's sources in, the old one's out, over 10 ms");
+
+    // A version 1 state on this owner: version 2 status, usb everywhere.
+    put(rig.paths.state, state_text(11, "mains", {{"mains", "-18.5"}, {"nearfield"}, {"phones"}}));
+    rig.control->poll(210 * kMs);
+    status = rig.status();
+    check(rig.control->mode() == m::Mode::applied && status.version == 2 && status.seq == 11u && status.sels.size() == 3 &&
+              status.sets[2].follow && near(rig.control->source_gains().gain[2][0], 1.0),
+          "a version 1 state is upgraded: usb everywhere, phones following");
+    // An invalid version 2 file is refused like any other.
+    put(rig.paths.state, replaced(state2_text(12, "mains", doc_sets, kSrcs, {}), " follow=0\nset id=nearfield", "\nset id=nearfield"));
+    rig.control->poll(220 * kMs);
+    check(rig.control->mode() == m::Mode::refused && rig.status().seq == 11u, "an invalid version 2 file is refused");
+
+    // The start rule on a sources preset: every set on its first offered source.
+    Rig fresh(root, "sources-start", sourced());
+    fresh.control->poll(1 * kMs);
+    status = fresh.status();
+    check(fresh.control->mode() == m::Mode::start && status.version == 2 && status.sels.size() == 3 &&
+              status.sels[0].src == "usb" && status.sets[2].follow && !status.sets[0].follow,
+          "start: each set on its first offered source, phones following");
+    // A remembered version 1 copy is upgraded.
+    Rig remembered(root, "sources-saved", sourced());
+    put(remembered.paths.saved, state_text(4, "nearfield", {{"nearfield", "-12.0"}, {"phones", "-25.0"}}));
+    remembered.control->poll(1 * kMs);
+    status = remembered.status();
+    check(status.active == "nearfield" && status.sels.size() == 3 && status.sets[0].level == -300 &&
+              remembered.control->state().version == 2,
+          "start=last from a version 1 copy: upgraded, the set it lacks added on its first offered source");
+
+    // A monitor 1 preset on this owner still writes version 1, byte for byte as before.
+    Rig legacy(root, "legacy-v2-state", monitored());
+    put(legacy.paths.state, state2_text(3, "mains", doc_sets, kSrcs, {{"mains", "usb", "0.0"}}));
+    legacy.control->poll(1 * kMs);
+    check(legacy.control->mode() == m::Mode::applied && legacy.status().version == 1 &&
+              slurp(legacy.paths.status).rfind("MONITOR v=1 ", 0) == 0 && !legacy.control->net_sources_active() &&
+              legacy.control->source_publishes() == 0,
+          "a monitor 1 preset: a version 2 state applies, the status stays version 1");
+}
+
 int main(int argc, char** argv) {
     std::string contract;
     if (argc > 1) {
@@ -1013,6 +1424,11 @@ int main(int argc, char** argv) {
     test_folds_reach_the_stage(root);
     test_off_fold(root);
     test_idle(root);
+    const std::vector<std::string> v2 = v2_examples(contract);
+    test_v2_contract_examples(v2);
+    test_v2_refusals(v2, examples);
+    test_v2_resolve();
+    test_v2_control(root, v2);
     check(std::system(("rm -rf '" + std::string(root) + "'").c_str()) == 0, "the scratch directory is removed");
     if (failures != 0) {
         std::printf("%d failure(s)\n", failures);

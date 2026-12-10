@@ -66,9 +66,9 @@ namespace {
 namespace m = usb16x16::owner::monitor;
 
 // One monitor file by the owner's reading rule; refused (thrown) where the owner would not use it.
-std::string read_monitor_file(const char* what, const char* path) {
+std::string read_monitor_file(const char* what, const char* path, std::size_t cap) {
     std::string text, reason;
-    switch (m::read_file(path, m::kFileCap, text, reason)) {
+    switch (m::read_file(path, cap, text, reason)) {
     case m::Read::ok: return text;
     case m::Read::absent: throw std::runtime_error(std::string("monitor ") + what + " " + path + ": absent");
     case m::Read::invalid: break;
@@ -84,11 +84,11 @@ void apply_monitor(usb16x16::owner::OutDsp& dsp, const char* state_path, const c
         return;
     }
     std::string reason;
-    const std::optional<m::State> state = m::parse_state(read_monitor_file("state", state_path), reason);
+    const std::optional<m::State> state = m::parse_state(read_monitor_file("state", state_path, m::kStateCap), reason);
     if (!state) throw std::runtime_error("monitor state refused: " + reason);
     m::Limits limits;
     if (limits_path != nullptr) {
-        const std::optional<m::Limits> read = m::parse_limits(read_monitor_file("limits", limits_path), reason);
+        const std::optional<m::Limits> read = m::parse_limits(read_monitor_file("limits", limits_path, m::kLimitsCap), reason);
         if (!read) throw std::runtime_error("monitor limits refused: " + reason);
         limits = *read;
     }

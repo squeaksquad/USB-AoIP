@@ -254,6 +254,13 @@ MONITOR_NOTE = re.compile(_TEXT + r"{0,64}")
 MONITOR_MAX = (-30.0, 0.0)
 MONITOR_LEVEL = (-60.0, 0.0)
 MONITOR_START_RULES = ("last", "reference", "fixed")
+# Version 2 of the limits (the Control Room's sources): src_max_db, written
+# only while the owner's status says MONITOR v=2 (MONITOR-FILES.md, "Versions
+# 1 and 2 side by side"): an older owner takes a version 2 file for absent.
+MONITOR_SRC_MAX = (0.0, 12.0)
+MONITOR_SRC_MAX_DEFAULT = 12.0
+MONITOR_STATUS_NAME = "monitor.status"     # the owner's, in the endpoint's run directory
+MONITOR_STATUS_MAX = 32768
 # modinfo and ethtool: the unit's PATH may not hold sbin.
 MODINFO = ("/usr/sbin/modinfo", "/sbin/modinfo", "modinfo")
 ETHTOOL = ("/usr/sbin/ethtool", "/sbin/ethtool", "ethtool")
@@ -424,17 +431,23 @@ def parse_monitor_limits(text: str) -> dict:
     lines = text[:-1].split("\n")
     if len(lines) < 6 or any("\r" in line or "\t" in line for line in lines):
         raise ValueError("too few lines, or a carriage return or tab")
-    patterns = (r"MONITOR-LIMITS v=1", rf"max_db=({_DB})", r"start=(last|reference|fixed)", rf"start_db=({_DB})",
-                r"lock=([01])")
+    v2 = lines[0] == "MONITOR-LIMITS v=2"
+    patterns = (r"MONITOR-LIMITS v=[12]", rf"max_db=({_DB})", *((rf"src_max_db=({_DB})",) if v2 else ()),
+                r"start=(last|reference|fixed)", rf"start_db=({_DB})", r"lock=([01])")
+    if len(lines) < len(patterns) + 1:
+        raise ValueError("too few lines")
     found = []
     for index, pattern in enumerate(patterns):
         match = re.fullmatch(pattern, lines[index])
         if match is None:
             raise ValueError(f"line {index + 1} is not what MONITOR-LIMITS has there")
         found.append(match)
+    src_max = found.pop(2) if v2 else None
     limits = {"maxDb": monitor_db(found[1].group(1), *MONITOR_MAX), "start": found[2].group(1),
               "startDb": monitor_db(found[3].group(1), *MONITOR_LEVEL), "lock": found[4].group(1) == "1", "refs": {}}
-    for index, line in enumerate(lines[5:-1], start=6):
+    if src_max is not None:
+        limits["srcMaxDb"] = monitor_db(src_max.group(1), *MONITOR_SRC_MAX)
+    for index, line in enumerate(lines[len(patterns):-1], start=len(patterns) + 1):
         match = re.fullmatch(rf'ref id=({_ID}) level_db=({_DB}) note="({_TEXT}{{0,64}})"', line)
         if match is None:
             raise ValueError(f"line {index} is not a ref line")
@@ -446,7 +459,10 @@ def parse_monitor_limits(text: str) -> dict:
 
 
 def render_monitor_limits(limits: dict) -> str:
-    lines = ["MONITOR-LIMITS v=1", f"max_db={monitor_fmt(limits['maxDb'])}", f"start={limits['start']}",
+    """Version 2 when the limits carry srcMaxDb, version 1 otherwise."""
+    v2 = "srcMaxDb" in limits
+    lines = [f"MONITOR-LIMITS v={2 if v2 else 1}", f"max_db={monitor_fmt(limits['maxDb'])}",
+             *([f"src_max_db={monitor_fmt(limits['srcMaxDb'])}"] if v2 else []), f"start={limits['start']}",
              f"start_db={monitor_fmt(limits['startDb'])}", f"lock={int(limits['lock'])}"]
     lines += [f'ref id={ident} level_db={monitor_fmt(ref["levelDb"])} note="{ref["note"]}"'
               for ident, ref in limits["refs"].items()]
@@ -2508,10 +2524,15 @@ class Applier:
             limits = default_monitor_limits()
         except (Refused, ValueError) as error:
             limits, replaced = default_monitor_limits(), str(error)[:200]
+        v2 = self.monitor_status_version() == 2
         if kind == "monitor-limits":
-            fields = [key for key in ("maxDb", "start", "startDb", "lock") if key in request]
+            fields = [key for key in ("maxDb", "srcMaxDb", "start", "startDb", "lock") if key in request]
             if not fields:
-                raise Refused("monitor-limits needs at least one of maxDb, start, startDb, lock")
+                raise Refused("monitor-limits needs at least one of maxDb, srcMaxDb, start, startDb, lock")
+            if "srcMaxDb" in request:
+                if not v2:
+                    raise Refused("srcMaxDb needs an endpoint that knows sources (its monitor status says MONITOR v=2)")
+                limits["srcMaxDb"] = monitor_number(request, "srcMaxDb", MONITOR_SRC_MAX)
             if "maxDb" in request:
                 limits["maxDb"] = monitor_number(request, "maxDb", MONITOR_MAX)
             if "start" in request:
@@ -2539,8 +2560,16 @@ class Applier:
             limits["refs"][ident] = {"levelDb": level, "note": note}
             what = f"the reference of {ident}"
         clamp_monitor_limits(limits)
+        # The version the owner reads: 2 only while its status says MONITOR v=2.
+        dropped = None
+        if v2:
+            limits.setdefault("srcMaxDb", MONITOR_SRC_MAX_DEFAULT)
+        elif "srcMaxDb" in limits:
+            dropped = limits.pop("srcMaxDb")
         self.step("validating", f"{kind}: {what}" + (f"; the file did not parse ({replaced}) and is replaced"
-                                                       if replaced else ""))
+                                                       if replaced else "")
+                  + (f"; written as version 1 for an endpoint before sources, src_max_db {monitor_fmt(dropped)} dropped"
+                     if dropped is not None else ""))
         self.step("writing", f"{path}, 0644; no restart: the endpoint polls it")
         try:
             write_bytes_atomic(path, render_monitor_limits(limits).encode("ascii"), mode=0o644)
@@ -2549,7 +2578,21 @@ class Applier:
         self.state["limits"] = limits
         if replaced:
             self.state["limitsReplaced"] = replaced
+        if dropped is not None:
+            self.state["srcMaxDbDropped"] = dropped
         return self.finish("done")
+
+    def monitor_status_version(self) -> int:
+        """2 when the owner's monitor status (in this applier's run directory)
+        reads as MONITOR v=2 whole: no link, a regular file within its cap,
+        ASCII, ending with its end line. 1 otherwise, also with no status (the
+        endpoint stopped, or an owner before phase 3)."""
+        try:
+            data, _ = read_plain(self.run_dir / MONITOR_STATUS_NAME, MONITOR_STATUS_MAX)
+            text = data.decode("ascii")
+        except (Missing, Refused, ValueError, OSError):
+            return 1
+        return 2 if text.startswith("MONITOR v=2 ") and text.endswith("\nend\n") else 1
 
     def check_system(self, request: dict) -> str:
         """--check for the System kinds: what can be judged without acting."""

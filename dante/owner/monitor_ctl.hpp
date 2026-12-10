@@ -64,6 +64,21 @@
 // state=start until a valid state file is read (an invalid one meanwhile
 // only sets the reason).
 //
+// Version 2 (the Control Room's sources, MONITOR-FILES.md): both versions of
+// the state and limits files are read; a version 1 state on a stage with
+// sources is read as as_v2() says (usb on every set, follow on headphones).
+// resolve() then gives each (set, source) a gain: a set plays its selections
+// that the preset has and offers it, the first in source order (sum=0) or
+// all (sum=1); headphones with follow=1 play what the active speakers set
+// plays (under `all` the first), limited to what they are offered; each gain
+// is the source's trim, plus the selection's cue on headphones with follow=0
+// and sum=1, each clamped to src_max_db. A speakers set that is not selected
+// mixes nothing (its view is `off` anyway). The gains go to the stage in one
+// publish ramped over 10 ms whenever they change (snapped on the first poll,
+// before the loop), and net_sources_active() says whether any Dante source
+// has a gain above 0, or had one within the last 50 ms. The status is
+// version 2 for a stage with sources and byte for byte version 1 otherwise.
+//
 // A stage with no monitor section (or no preset) writes one status, state=idle
 // with no set or out lines, and does nothing else: the web service takes the
 // file's existence as this owner knowing the monitor.
@@ -95,10 +110,16 @@
 
 namespace usb16x16::owner::monitor {
 
-constexpr std::size_t kFileCap = 8192;      // state and limits
-constexpr std::size_t kStatusCap = 16384;
+// A reader of both versions uses the larger cap for either (MONITOR-FILES.md, "Size").
+constexpr std::size_t kStateCap = 32768;
+constexpr std::size_t kLimitsCap = 8192;
+constexpr std::size_t kStatusCap = 32768;
 constexpr std::size_t kMaxSets = 16;        // set lines in a state file, ref lines, status set lines
 constexpr std::size_t kMaxOutLines = 64;
+constexpr std::size_t kMaxSrcLines = 12;    // version 2: src lines in a state or status file
+constexpr std::size_t kMaxStateSels = 192;  // version 2: sel lines in a state file
+constexpr std::size_t kMaxStatusSels = 96;  // version 2: sel lines in a status file
+constexpr std::size_t kMaxOffers = 8;       // version 2: set ids on a status src line's offer
 constexpr std::size_t kMaxFolds = 8;
 constexpr std::size_t kNoteMax = 64;
 constexpr std::size_t kLabelMax = 64;
@@ -121,15 +142,36 @@ struct SetState {
     bool dim{false};
     bool mute{false};
     std::string fold{"full"};
+    // Version 2 (a version 1 file reads 0 here; as_v2() gives it the upgrade's values).
+    bool sum{false};
+    bool follow{false};
     bool operator==(const SetState&) const = default;
 };
 
+// Version 2: a source's trim, the same in every set that plays it.
+struct SrcState {
+    std::string id;
+    Tenths trim{0};
+    bool operator==(const SrcState&) const = default;
+};
+
+// Version 2: this set has this source selected.
+struct Sel {
+    std::string set;
+    std::string src;
+    Tenths cue{0};
+    bool operator==(const Sel&) const = default;
+};
+
 struct State {
+    unsigned version{1};
     std::uint64_t seq{0};
     std::string active{"all"};
     Tenths dim_db{-200};
     bool subs{true};
     std::vector<SetState> sets;
+    std::vector<SrcState> srcs;   // version 2 only
+    std::vector<Sel> sels;        // version 2 only
     std::array<bool, kChannels> solo{};
     std::array<bool, kChannels> out_mute{};
     bool operator==(const State&) const = default;
@@ -139,6 +181,18 @@ struct State {
             if (set.id == id) return &set;
         }
         return nullptr;
+    }
+    [[nodiscard]] std::size_t src_index(std::string_view id) const noexcept {
+        for (std::size_t i = 0; i < srcs.size(); ++i) {
+            if (srcs[i].id == id) return i;
+        }
+        return static_cast<std::size_t>(-1);
+    }
+    [[nodiscard]] std::size_t set_index(std::string_view id) const noexcept {
+        for (std::size_t i = 0; i < sets.size(); ++i) {
+            if (sets[i].id == id) return i;
+        }
+        return static_cast<std::size_t>(-1);
     }
 };
 
@@ -153,7 +207,9 @@ struct Ref {
 
 // The defaults are what an absent or invalid file means.
 struct Limits {
+    unsigned version{1};
     Tenths max_db{0};
+    Tenths src_max_db{120};   // version 2; 12.0 for a version 1 file
     StartRule start{StartRule::last};
     Tenths start_db{-300};
     bool lock{false};
@@ -192,7 +248,23 @@ struct StatusSet {
     std::string fold;
     std::vector<std::string> folds;
     std::optional<Tenths> gain;   // nullopt is -inf
+    // Version 2.
+    bool sum{false};
+    bool follow{false};
+    std::optional<Tenths> sum_db;   // nullopt is -inf
     bool operator==(const StatusSet&) const = default;
+};
+
+// Version 2: a source of the running preset.
+struct StatusSrc {
+    std::string id;
+    bool dante{false};
+    std::size_t first{};
+    std::size_t width{1};
+    std::string label;
+    Tenths trim{};
+    std::vector<std::string> offer;   // empty is all
+    bool operator==(const StatusSrc&) const = default;
 };
 
 struct StatusOut {
@@ -204,6 +276,7 @@ struct StatusOut {
 };
 
 struct Status {
+    unsigned version{1};
     std::uint64_t gen{1};
     std::optional<std::uint64_t> seq;   // nullopt is none
     Mode mode{Mode::idle};
@@ -212,7 +285,10 @@ struct Status {
     std::string active{"all"};
     Tenths dim_db{-200};
     bool subs{true};
+    bool net{false};   // version 2
     std::vector<StatusSet> sets;
+    std::vector<StatusSrc> srcs;   // version 2
+    std::vector<Sel> sels;         // version 2
     std::vector<StatusOut> outs;
     std::array<bool, kChannels> solo{};
     std::array<bool, kChannels> out_mute{};
@@ -408,7 +484,9 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
     return out;
 }
 
-// MONITOR-FILES.md (a). nullopt with `reason` when any rule is broken.
+// MONITOR-FILES.md (a), versions 1 and 2. nullopt with `reason` when any rule
+// is broken. A version 1 file comes back as version 1 (no src or sel lines,
+// sum and follow 0); as_v2() upgrades it against a preset.
 [[nodiscard]] inline std::optional<State> parse_state(std::string_view text, std::string& reason) noexcept {
     try {
         std::vector<std::string_view> lines;
@@ -418,11 +496,16 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
         State state;
         {
             detail::Scan scan(next());
-            scan.lit("MONITOR-STATE v=1 seq=");
+            std::uint64_t version = 0;
+            scan.lit("MONITOR-STATE v=");
+            scan.digits(1, 1, version);
+            scan.lit(" seq=");
             scan.digits(1, 18, state.seq);
-            if (!scan.done()) return reason = detail::line_reason(at, "header"), std::nullopt;
+            if (!scan.done() || (version != 1 && version != 2)) return reason = detail::line_reason(at, "header"), std::nullopt;
+            state.version = static_cast<unsigned>(version);
             ++at;
         }
+        const bool v2 = state.version == 2;
         {
             detail::Scan scan(next());
             scan.lit("active=");
@@ -461,6 +544,12 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
             scan.flag(set.mute);
             scan.lit(" fold=");
             scan.fold(set.fold);
+            if (v2) {
+                scan.lit(" sum=");
+                scan.flag(set.sum);
+                scan.lit(" follow=");
+                scan.flag(set.follow);
+            }
             if (!scan.done()) return reason = detail::line_reason(at, "set (or a number out of range)"), std::nullopt;
             if (state.find(set.id) != nullptr) return reason = "set " + set.id + " is listed twice", std::nullopt;
             if (state.sets.size() >= kMaxSets) return reason = "more than 16 sets", std::nullopt;
@@ -469,6 +558,47 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
         }
         if (state.active != "all" && state.find(state.active) == nullptr) {
             return reason = "the active set " + state.active + " is not listed", std::nullopt;
+        }
+        if (v2) {
+            while (next().substr(0, 4) == "src ") {
+                SrcState src;
+                detail::Scan scan(next());
+                scan.lit("src id=");
+                scan.ident(src.id);
+                scan.lit(" trim_db=");
+                scan.db(src.trim, -240, 120);
+                if (!scan.done()) return reason = detail::line_reason(at, "src (or a number out of range)"), std::nullopt;
+                if (state.src_index(src.id) != npos) return reason = "src " + src.id + " is listed twice", std::nullopt;
+                if (state.srcs.size() >= kMaxSrcLines) return reason = "more than 12 sources", std::nullopt;
+                state.srcs.push_back(std::move(src));
+                ++at;
+            }
+            std::size_t last_set = 0;
+            std::size_t last_src = 0;
+            while (next().substr(0, 4) == "sel ") {
+                Sel sel;
+                detail::Scan scan(next());
+                scan.lit("sel set=");
+                scan.ident(sel.set);
+                scan.lit(" src=");
+                scan.ident(sel.src);
+                scan.lit(" cue_db=");
+                scan.db(sel.cue, -600, 120);
+                if (!scan.done()) return reason = detail::line_reason(at, "sel (or a number out of range)"), std::nullopt;
+                const std::size_t set = state.set_index(sel.set);
+                const std::size_t src = state.src_index(sel.src);
+                if (set == npos || src == npos) {
+                    return reason = "line " + std::to_string(at + 1) + ": a selection of an unlisted set or source", std::nullopt;
+                }
+                if (!state.sels.empty() && (set < last_set || (set == last_set && src <= last_src))) {
+                    return reason = "line " + std::to_string(at + 1) + ": selections out of order or repeated", std::nullopt;
+                }
+                if (state.sels.size() >= kMaxStateSels) return reason = "more than 192 selections", std::nullopt;
+                last_set = set;
+                last_src = src;
+                state.sels.push_back(std::move(sel));
+                ++at;
+            }
         }
         {
             detail::Scan scan(next());
@@ -494,7 +624,9 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
 }
 
 [[nodiscard]] inline std::string render_state(const State& state) {
-    std::string out = "MONITOR-STATE v=1 seq=" + std::to_string(state.seq) + "\nactive=" + state.active + "\ndim_db=";
+    const bool v2 = state.version == 2;
+    std::string out = std::string("MONITOR-STATE v=") + (v2 ? "2" : "1") + " seq=" + std::to_string(state.seq) +
+                      "\nactive=" + state.active + "\ndim_db=";
     detail::append_db(out, state.dim_db);
     out += std::string("\nsubs=") + (state.subs ? "on" : "off") + "\n";
     for (const SetState& set : state.sets) {
@@ -502,7 +634,21 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
         detail::append_db(out, set.level);
         out += " trim_db=";
         detail::append_db(out, set.trim);
-        out += std::string(" dim=") + (set.dim ? "1" : "0") + " mute=" + (set.mute ? "1" : "0") + " fold=" + set.fold + "\n";
+        out += std::string(" dim=") + (set.dim ? "1" : "0") + " mute=" + (set.mute ? "1" : "0") + " fold=" + set.fold;
+        if (v2) out += std::string(" sum=") + (set.sum ? "1" : "0") + " follow=" + (set.follow ? "1" : "0");
+        out += "\n";
+    }
+    if (v2) {
+        for (const SrcState& src : state.srcs) {
+            out += "src id=" + src.id + " trim_db=";
+            detail::append_db(out, src.trim);
+            out += "\n";
+        }
+        for (const Sel& sel : state.sels) {
+            out += "sel set=" + sel.set + " src=" + sel.src + " cue_db=";
+            detail::append_db(out, sel.cue);
+            out += "\n";
+        }
     }
     out += "solo=";
     detail::append_flags(out, state.solo);
@@ -511,41 +657,50 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
     return out + "\nend\n";
 }
 
-// MONITOR-FILES.md (b). start_db and every ref level come back clamped to max_db.
+// MONITOR-FILES.md (b), versions 1 and 2. start_db and every ref level come
+// back clamped to max_db; a version 1 file has src_max_db 12.0.
 [[nodiscard]] inline std::optional<Limits> parse_limits(std::string_view text, std::string& reason) noexcept {
     try {
         std::vector<std::string_view> lines;
         if (!detail::split_lines(text, lines, reason)) return std::nullopt;
-        if (lines.size() < 6) return reason = "too few lines", std::nullopt;
         Limits limits;
-        if (lines[0] != "MONITOR-LIMITS v=1") return reason = detail::line_reason(0, "header"), std::nullopt;
+        if (lines[0] == "MONITOR-LIMITS v=2") limits.version = 2;
+        else if (lines[0] != "MONITOR-LIMITS v=1") return reason = detail::line_reason(0, "header"), std::nullopt;
+        const std::size_t extra = limits.version == 2 ? 1 : 0;
+        if (lines.size() < 6 + extra) return reason = "too few lines", std::nullopt;
         {
             detail::Scan scan(lines[1]);
             scan.lit("max_db=");
             scan.db(limits.max_db, -300, 0);
             if (!scan.done()) return reason = detail::line_reason(1, "max_db (-30.0 to 0.0)"), std::nullopt;
         }
-        {
+        if (extra != 0) {
             detail::Scan scan(lines[2]);
+            scan.lit("src_max_db=");
+            scan.db(limits.src_max_db, 0, 120);
+            if (!scan.done()) return reason = detail::line_reason(2, "src_max_db (0.0 to 12.0)"), std::nullopt;
+        }
+        {
+            detail::Scan scan(lines[2 + extra]);
             std::size_t rule = 0;
             scan.lit("start=");
             scan.choice({"last", "reference", "fixed"}, rule);
-            if (!scan.done()) return reason = detail::line_reason(2, "start"), std::nullopt;
+            if (!scan.done()) return reason = detail::line_reason(2 + extra, "start"), std::nullopt;
             limits.start = rule == 0 ? StartRule::last : rule == 1 ? StartRule::reference : StartRule::fixed;
         }
         {
-            detail::Scan scan(lines[3]);
+            detail::Scan scan(lines[3 + extra]);
             scan.lit("start_db=");
             scan.db(limits.start_db, -600, 0);
-            if (!scan.done()) return reason = detail::line_reason(3, "start_db (-60.0 to 0.0)"), std::nullopt;
+            if (!scan.done()) return reason = detail::line_reason(3 + extra, "start_db (-60.0 to 0.0)"), std::nullopt;
         }
         {
-            detail::Scan scan(lines[4]);
+            detail::Scan scan(lines[4 + extra]);
             scan.lit("lock=");
             scan.flag(limits.lock);
-            if (!scan.done()) return reason = detail::line_reason(4, "lock"), std::nullopt;
+            if (!scan.done()) return reason = detail::line_reason(4 + extra, "lock"), std::nullopt;
         }
-        for (std::size_t at = 5; at + 1 < lines.size(); ++at) {
+        for (std::size_t at = 5 + extra; at + 1 < lines.size(); ++at) {
             Ref ref;
             detail::Scan scan(lines[at]);
             scan.lit("ref id=");
@@ -572,8 +727,12 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
 
 [[nodiscard]] inline std::string render_limits(const Limits& limits) {
     static constexpr const char* kRules[] = {"last", "reference", "fixed"};
-    std::string out = "MONITOR-LIMITS v=1\nmax_db=";
+    std::string out = std::string("MONITOR-LIMITS v=") + (limits.version == 2 ? "2" : "1") + "\nmax_db=";
     detail::append_db(out, limits.max_db);
+    if (limits.version == 2) {
+        out += "\nsrc_max_db=";
+        detail::append_db(out, limits.src_max_db);
+    }
     out += std::string("\nstart=") + kRules[static_cast<int>(limits.start)] + "\nstart_db=";
     detail::append_db(out, limits.start_db);
     out += std::string("\nlock=") + (limits.lock ? "1" : "0") + "\n";
@@ -585,13 +744,23 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
     return out + "end\n";
 }
 
+namespace detail {
+inline void append_db_or_inf(std::string& out, const std::optional<Tenths>& value) {
+    if (value) append_db(out, *value);
+    else out += "-inf";
+}
+}  // namespace detail
+
 [[nodiscard]] inline std::string render_status(const Status& status) {
-    std::string out = "MONITOR v=1 gen=" + std::to_string(status.gen) +
+    const bool v2 = status.version == 2;
+    std::string out = std::string("MONITOR v=") + (v2 ? "2" : "1") + " gen=" + std::to_string(status.gen) +
                       " seq=" + (status.seq ? std::to_string(*status.seq) : std::string("none")) +
                       " state=" + mode_name(status.mode) + " reason=\"" + status.reason +
                       "\" t_us=" + std::to_string(status.t_us) + "\nactive=" + status.active + "\ndim_db=";
     detail::append_db(out, status.dim_db);
-    out += std::string(" subs=") + (status.subs ? "on" : "off") + "\n";
+    out += std::string(" subs=") + (status.subs ? "on" : "off");
+    if (v2) out += std::string(" net=") + (status.net ? "active" : "idle");
+    out += "\n";
     for (const StatusSet& set : status.sets) {
         out += "set id=" + set.id + " kind=" + (set.headphones ? "headphones" : "speakers") + " level_db=";
         detail::append_db(out, set.level);
@@ -600,9 +769,28 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
         out += std::string(" dim=") + (set.dim ? "1" : "0") + " mute=" + (set.mute ? "1" : "0") + " fold=" + set.fold + " folds=";
         for (std::size_t i = 0; i < set.folds.size(); ++i) out += (i == 0 ? "" : ",") + set.folds[i];
         out += " gain_db=";
-        if (set.gain) detail::append_db(out, *set.gain);
-        else out += "-inf";
+        detail::append_db_or_inf(out, set.gain);
+        if (v2) {
+            out += std::string(" sum=") + (set.sum ? "1" : "0") + " follow=" + (set.follow ? "1" : "0") + " sum_db=";
+            detail::append_db_or_inf(out, set.sum_db);
+        }
         out += "\n";
+    }
+    if (v2) {
+        for (const StatusSrc& src : status.srcs) {
+            out += "src id=" + src.id + " from=" + (src.dante ? "dante" : "usb") + " first=" + std::to_string(src.first) +
+                   " width=" + std::to_string(src.width) + " label=\"" + src.label + "\" trim_db=";
+            detail::append_db(out, src.trim);
+            out += " offer=";
+            if (src.offer.empty()) out += "all";
+            for (std::size_t i = 0; i < src.offer.size(); ++i) out += (i == 0 ? "" : ",") + src.offer[i];
+            out += "\n";
+        }
+        for (const Sel& sel : status.sels) {
+            out += "sel set=" + sel.set + " src=" + sel.src + " cue_db=";
+            detail::append_db(out, sel.cue);
+            out += "\n";
+        }
     }
     for (const StatusOut& o : status.outs) {
         out += "out n=" + std::to_string(o.n) + " set=" + o.set + " role=" + (o.sub ? "sub" : "speaker") + " label=\"" +
@@ -615,8 +803,8 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
     return out + "\nend\n";
 }
 
-// MONITOR-FILES.md (c): the web service's reading of what this writes, so the
-// tests can hold the writer to the contract.
+// MONITOR-FILES.md (c), versions 1 and 2: the web service's reading of what
+// this writes, so the tests can hold the writer to the contract.
 [[nodiscard]] inline std::optional<Status> parse_status(std::string_view text, std::string& reason) noexcept {
     try {
         std::vector<std::string_view> lines;
@@ -628,7 +816,10 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
             detail::Scan scan(next());
             std::uint64_t seq = 0;
             std::size_t mode = 0;
-            scan.lit("MONITOR v=1 gen=");
+            std::uint64_t version = 0;
+            scan.lit("MONITOR v=");
+            scan.digits(1, 1, version);
+            scan.lit(" gen=");
             scan.digits(1, 18, status.gen);
             scan.lit(" seq=");
             if (scan.starts("none")) {
@@ -643,10 +834,12 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
             scan.quoted(kReasonMax, status.reason);
             scan.lit(" t_us=");
             scan.digits(1, 20, status.t_us);
-            if (!scan.done()) return reason = detail::line_reason(at, "header"), std::nullopt;
+            if (!scan.done() || (version != 1 && version != 2)) return reason = detail::line_reason(at, "header"), std::nullopt;
             status.mode = static_cast<Mode>(mode);
+            status.version = static_cast<unsigned>(version);
             ++at;
         }
+        const bool v2 = status.version == 2;
         {
             detail::Scan scan(next());
             scan.lit("active=");
@@ -661,10 +854,26 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
             scan.db(status.dim_db, -400, 0);
             scan.lit(" subs=");
             scan.choice({"on", "off"}, subs);
+            if (v2) {
+                std::size_t net = 0;
+                scan.lit(" net=");
+                scan.choice({"active", "idle"}, net);
+                status.net = net == 0;
+            }
             if (!scan.done()) return reason = detail::line_reason(at, "dim_db"), std::nullopt;
             status.subs = subs == 0;
             ++at;
         }
+        const auto gain_or_inf = [](detail::Scan& scan, std::optional<Tenths>& value) {
+            if (scan.starts("-inf")) {
+                scan.lit("-inf");
+                value.reset();
+            } else {
+                Tenths gain = 0;
+                scan.db(gain, -9999, 9999);
+                value = gain;
+            }
+        };
         while (next().substr(0, 4) == "set ") {
             StatusSet set;
             detail::Scan scan(next());
@@ -690,17 +899,20 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
                 set.folds.push_back(std::move(fold));
             } while (set.folds.size() <= kMaxFolds && scan.starts(",") && scan.lit(","));
             scan.lit(" gain_db=");
-            if (scan.starts("-inf")) {
-                scan.lit("-inf");
-            } else {
-                Tenths gain = 0;
-                scan.db(gain, -9999, 9999);
-                set.gain = gain;
+            gain_or_inf(scan, set.gain);
+            if (v2) {
+                scan.lit(" sum=");
+                scan.flag(set.sum);
+                scan.lit(" follow=");
+                scan.flag(set.follow);
+                scan.lit(" sum_db=");
+                gain_or_inf(scan, set.sum_db);
             }
             set.headphones = kind == 1;
             if (!scan.done() || set.folds.empty() || set.folds.size() > kMaxFolds) {
                 return reason = detail::line_reason(at, "set"), std::nullopt;
             }
+            if (set.follow && !set.headphones) return reason = "set " + set.id + ": follow on a speakers set", std::nullopt;
             std::vector<std::string> sorted = set.folds;
             std::sort(sorted.begin(), sorted.end());
             if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end() ||
@@ -720,6 +932,82 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
         };
         if (status.active != "all" && !listed(status.active)) {
             return reason = "the active set " + status.active + " is not listed", std::nullopt;
+        }
+        const auto find_src = [&](const std::string& id) -> const StatusSrc* {
+            for (const StatusSrc& src : status.srcs) {
+                if (src.id == id) return &src;
+            }
+            return nullptr;
+        };
+        if (v2) {
+            while (next().substr(0, 4) == "src ") {
+                StatusSrc src;
+                detail::Scan scan(next());
+                std::size_t from = 0;
+                std::uint64_t first = 0;
+                std::uint64_t width = 0;
+                scan.lit("src id=");
+                scan.ident(src.id);
+                scan.lit(" from=");
+                scan.choice({"usb", "dante"}, from);
+                scan.lit(" first=");
+                scan.digits(1, 2, first);
+                scan.lit(" width=");
+                scan.digits(1, 2, width);
+                scan.lit(" label=");
+                scan.quoted(kLabelMax, src.label);
+                scan.lit(" trim_db=");
+                scan.db(src.trim, -240, 120);
+                scan.lit(" offer=");
+                if (scan.starts("all") && scan.lit("all")) {
+                    // every set
+                } else {
+                    do {
+                        std::string id;
+                        if (!scan.ident(id)) break;
+                        src.offer.push_back(std::move(id));
+                    } while (src.offer.size() <= kMaxOffers && scan.starts(",") && scan.lit(","));
+                }
+                if (!scan.done()) return reason = detail::line_reason(at, "src"), std::nullopt;
+                src.dante = from == 1;
+                src.first = static_cast<std::size_t>(first);
+                src.width = static_cast<std::size_t>(width);
+                std::vector<std::string> sorted = src.offer;
+                std::sort(sorted.begin(), sorted.end());
+                const bool offers_ok = src.offer.size() <= kMaxOffers &&
+                                       std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end() &&
+                                       std::all_of(src.offer.begin(), src.offer.end(), listed);
+                if (src.first > 31 || src.width < 1 || src.width > 32 || src.first + src.width > 32 || !offers_ok ||
+                    find_src(src.id) != nullptr || status.srcs.size() >= kMaxSrcLines) {
+                    return reason = "line " + std::to_string(at + 1) + ": a source out of range, repeated or offered to an unknown set",
+                           std::nullopt;
+                }
+                status.srcs.push_back(std::move(src));
+                ++at;
+            }
+            while (next().substr(0, 4) == "sel ") {
+                Sel sel;
+                detail::Scan scan(next());
+                scan.lit("sel set=");
+                scan.ident(sel.set);
+                scan.lit(" src=");
+                scan.ident(sel.src);
+                scan.lit(" cue_db=");
+                scan.db(sel.cue, -600, 120);
+                if (!scan.done()) return reason = detail::line_reason(at, "sel"), std::nullopt;
+                const StatusSrc* src = find_src(sel.src);
+                const bool offered = src != nullptr && (src->offer.empty() || std::find(src->offer.begin(), src->offer.end(),
+                                                                                         sel.set) != src->offer.end());
+                const bool repeated = std::any_of(status.sels.begin(), status.sels.end(), [&](const Sel& other) {
+                    return other.set == sel.set && other.src == sel.src;
+                });
+                if (!listed(sel.set) || !offered || repeated || status.sels.size() >= kMaxStatusSels) {
+                    return reason = "line " + std::to_string(at + 1) + ": a selection of an unknown or unoffered pair, or repeated",
+                           std::nullopt;
+                }
+                status.sels.push_back(std::move(sel));
+                ++at;
+            }
         }
         while (next().substr(0, 4) == "out ") {
             StatusOut o;
@@ -860,6 +1148,14 @@ struct ResolvedSet {
     Tenths total{};        // after dim
     double gain{0.0};      // 0 when not playing
     bool solo{false};      // an output of this set is soloed
+    // Version 2 (a preset with sources), in force: sum and follow (follow
+    // only on headphones), the set's own selection (source index, cue in
+    // force: 0 where it does not apply), and the coherent bound of what it
+    // plays, nullopt for -inf.
+    bool sum{false};
+    bool follow{false};
+    std::vector<std::pair<std::size_t, Tenths>> sels;
+    std::optional<Tenths> sum_db;
     bool operator==(const ResolvedSet&) const = default;
 };
 
@@ -872,6 +1168,12 @@ struct Resolved {
     std::array<std::size_t, kChannels> scope{};   // the set an output follows; npos when in none
     std::array<bool, kChannels> solo{};
     std::array<bool, kChannels> out_mute{};
+    // Version 2: per (set, source) the linear gain the stage mixes the source
+    // at, 0 for a speakers set that is not selected; each source's trim in
+    // force; whether any Dante source has a gain above 0.
+    std::array<std::array<double, kMaxSources>, kMaxMonitorSets> src_gain{};
+    std::vector<Tenths> src_trim;
+    bool net{false};
     bool operator==(const Resolved&) const = default;
 };
 
@@ -885,6 +1187,118 @@ struct Resolved {
     }
     return npos;
 }
+
+// The first source a set is offered, in the preset's order; npos when none.
+[[nodiscard]] inline std::size_t first_offered(const MonitorTopology& topology, const std::size_t set) noexcept {
+    for (std::size_t src = 0; src < topology.sources.size(); ++src) {
+        if (topology.offered(set, src)) return src;
+    }
+    return npos;
+}
+
+[[nodiscard]] inline bool has_sources(const MonitorTopology& topology) noexcept {
+    return topology.version == 2 && !topology.sources.empty();
+}
+
+// A state as version 2 against `topology` (MONITOR-FILES.md, "Versions 1 and
+// 2 side by side"): a version 2 state as it is; a version 1 state with sum=0
+// on every set line, follow=1 on the preset's headphones (0 elsewhere), one
+// src line per source of the preset at trim 0.0, and `usb` selected on every
+// set line at cue 0.0 when the preset has a source `usb`.
+[[nodiscard]] inline State as_v2(const MonitorTopology& topology, const State& state) {
+    if (state.version == 2) return state;
+    State out = state;
+    out.version = 2;
+    for (SetState& set : out.sets) {
+        const std::size_t s = topology.set_index(set.id);
+        set.sum = false;
+        set.follow = s != MonitorTopology::npos && topology.sets[s].kind == MonitorTopology::Kind::headphones;
+    }
+    out.srcs.clear();
+    for (const MonitorTopology::Source& src : topology.sources) {
+        if (out.srcs.size() < kMaxSrcLines) out.srcs.push_back(SrcState{src.id, 0});
+    }
+    out.sels.clear();
+    if (out.src_index("usb") != npos) {
+        for (const SetState& set : out.sets) out.sels.push_back(Sel{set.id, "usb", 0});
+    }
+    return out;
+}
+
+namespace detail {
+
+// resolve()'s version 2 part: what each set plays of each source.
+inline void resolve_sources(const MonitorTopology& topology, const State& state, const Limits& limits, Resolved& out) {
+    const std::size_t count = std::min(topology.sources.size(), kMaxSources);
+    out.src_trim.assign(count, 0);
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::size_t line = state.src_index(topology.sources[i].id);
+        out.src_trim[i] = std::min(line == npos ? 0 : state.srcs[line].trim, limits.src_max_db);
+    }
+    const std::size_t sets = std::min(topology.sets.size(), kMaxMonitorSets);
+    // Each set's own selection: its sel lines whose source the preset has and
+    // offers it, in source order; a set with no set line, its first offered.
+    for (std::size_t s = 0; s < sets; ++s) {
+        const MonitorTopology::Set& set = topology.sets[s];
+        const bool headphones = set.kind == MonitorTopology::Kind::headphones;
+        ResolvedSet& r = out.sets[s];
+        r.sels.clear();
+        if (const SetState* line = state.find(set.id)) {
+            r.sum = line->sum;
+            r.follow = headphones && line->follow;
+            const bool cue = headphones && !r.follow && r.sum;
+            for (const Sel& sel : state.sels) {
+                if (sel.set != set.id) continue;
+                const std::size_t src = topology.source_index(sel.src);
+                if (src == MonitorTopology::npos || src >= count || !topology.offered(s, src)) continue;
+                r.sels.emplace_back(src, cue ? std::min(sel.cue, limits.src_max_db) : 0);
+            }
+        } else {
+            r.sum = false;
+            r.follow = headphones;
+            const std::size_t src = first_offered(topology, s);
+            if (src != npos && src < count) r.sels.emplace_back(src, 0);
+        }
+    }
+    // The set a following headphone set follows: the active speakers set,
+    // under `all` the preset's first.
+    std::size_t leader = out.active;
+    if (leader == npos) {
+        for (std::size_t s = 0; s < sets; ++s) {
+            if (topology.sets[s].kind == MonitorTopology::Kind::speakers) {
+                leader = s;
+                break;
+            }
+        }
+    }
+    out.net = false;
+    for (std::size_t s = 0; s < sets; ++s) {
+        ResolvedSet& r = out.sets[s];
+        const bool following = r.follow && leader != npos;
+        const ResolvedSet& own = following ? out.sets[leader] : r;
+        std::vector<std::pair<std::size_t, Tenths>> plays = own.sels;
+        if (!own.sum && plays.size() > 1) plays.resize(1);
+        if (following) {
+            plays.erase(std::remove_if(plays.begin(), plays.end(),
+                                       [&](const auto& pick) { return !topology.offered(s, pick.first); }),
+                        plays.end());
+        }
+        const bool selected = topology.sets[s].kind == MonitorTopology::Kind::headphones || out.active == npos || out.active == s;
+        double total = 0.0;
+        for (const auto& [src, cue] : plays) {
+            const double g = std::pow(10.0, static_cast<double>(out.src_trim[src] + cue) / 200.0);
+            total += g;
+            if (selected) {
+                out.src_gain[s][src] = g;
+                if (topology.sources[src].domain == MonitorTopology::Domain::net) out.net = true;
+            }
+        }
+        if (total > 0.0) r.sum_db = static_cast<Tenths>(std::lround(200.0 * std::log10(total)));
+        else r.sum_db.reset();
+    }
+}
+
+}  // namespace detail
 
 [[nodiscard]] inline Resolved resolve(const MonitorTopology& topology, const State& state, const Limits& limits) {
     Resolved out;
@@ -953,6 +1367,7 @@ struct Resolved {
         out.gain[n] = gain;
         out.scope[n] = scope;
     }
+    if (has_sources(topology)) detail::resolve_sources(topology, as_v2(topology, state), limits, out);
     return out;
 }
 
@@ -983,8 +1398,15 @@ struct Resolved {
                                        const std::optional<State>& remembered) {
     State state;
     if (remembered) {
-        state = *remembered;
+        state = has_sources(topology) ? as_v2(topology, *remembered) : *remembered;
     } else {
+        // With sources, a version 2 state whose sets each start on their first offered source.
+        if (has_sources(topology)) {
+            state.version = 2;
+            for (const MonitorTopology::Source& src : topology.sources) {
+                if (state.srcs.size() < kMaxSrcLines) state.srcs.push_back(SrcState{src.id, 0});
+            }
+        }
         for (std::size_t s = 0; s < topology.sets.size(); ++s) {
             if (topology.sets[s].kind == MonitorTopology::Kind::speakers) {
                 state.active = topology.sets[s].id;
@@ -1001,8 +1423,17 @@ struct Resolved {
         }
         if (line == nullptr) {
             if (state.sets.size() >= kMaxSets) continue;
-            state.sets.push_back(SetState{set.id, limits.start_level(), 0, false, false, "full"});
+            SetState added{set.id, limits.start_level(), 0, false, false, "full"};
+            added.follow = state.version == 2 && set.kind == MonitorTopology::Kind::headphones;
+            state.sets.push_back(std::move(added));
             line = &state.sets.back();
+            // Version 2: a set met for the first time has its first offered source selected.
+            const std::size_t first = state.version == 2 ? first_offered(topology, topology.set_index(set.id)) : npos;
+            if (first != npos) {
+                const std::string& id = topology.sources[first].id;
+                if (state.src_index(id) == npos && state.srcs.size() < kMaxSrcLines) state.srcs.push_back(SrcState{id, 0});
+                if (state.src_index(id) != npos && state.sels.size() < kMaxStateSels) state.sels.push_back(Sel{set.id, id, 0});
+            }
         }
         switch (limits.start) {
         case StartRule::last:
@@ -1048,7 +1479,7 @@ public:
             std::string text;
             std::string reason;
             std::optional<Limits> read;
-            if (read_file(paths_.limits, kFileCap, text, reason) == Read::ok) read = parse_limits(text, reason);
+            if (read_file(paths_.limits, kLimitsCap, text, reason) == Read::ok) read = parse_limits(text, reason);
             const Limits next = read ? *read : Limits{};
             limits_valid_ = read.has_value();
             if (first_ || !(next == limits_)) limits_changed = true;
@@ -1059,7 +1490,7 @@ public:
         if (changed(paths_.state, state_watch_)) {
             status_dirty_ = true;
             std::string text;
-            const Read result = read_file(paths_.state, kFileCap, text, invalid);
+            const Read result = read_file(paths_.state, kStateCap, text, invalid);
             if (result == Read::ok) valid = parse_state(text, invalid);
             else if (result == Read::absent) invalid.clear();
             if (valid) invalid.clear();
@@ -1089,8 +1520,25 @@ public:
         first_ = false;
         if (dirty) plan(resolve(stage_.monitor(), current_, limits_), limits_changed);
         step(now_ns);
+        // The Dante sources went quiet: active until the stage has ramped them down.
+        if (net_hold_until_ && now_ns >= *net_hold_until_) {
+            net_hold_until_.reset();
+            net_active_.store(false, std::memory_order_release);
+            status_dirty_ = true;
+        }
         write_status();
     }
+
+    // Whether any Dante (net) source has a gain above 0 in any set, or had
+    // one within the last kNetHoldNs (it is still ramping down): while true
+    // the owner renders from the network whether or not the computer is
+    // streaming (MONITOR-FILES.md, status `net=`). Any thread; false for a
+    // preset without sources.
+    [[nodiscard]] bool net_sources_active() const noexcept { return net_active_.load(std::memory_order_acquire); }
+    // The source gains last given to the stage (zeros before the first), for
+    // the owner's prime. Control thread only.
+    [[nodiscard]] const SourceGains& source_gains() const noexcept { return src_published_; }
+    [[nodiscard]] std::uint64_t source_publishes() const noexcept { return src_publishes_; }
 
     [[nodiscard]] bool idle() const noexcept { return idle_; }
     [[nodiscard]] Mode mode() const noexcept { return mode_; }
@@ -1142,14 +1590,48 @@ private:
     std::optional<State> remembered() {
         std::string text;
         std::string reason;
-        if (read_file(paths_.saved, kFileCap, text, reason) != Read::ok) return std::nullopt;
+        if (read_file(paths_.saved, kStateCap, text, reason) != Read::ok) return std::nullopt;
         return parse_state(text, reason);
+    }
+
+    // The source gains of a resolution, to the stage when they changed: one
+    // publish ramped over 10 ms (two pairs crossfading together never pass
+    // the larger target), and on the first poll, before the loop exists, at
+    // once (snap_source_gains).
+    void publish_sources(const Resolved& next) {
+        if (!stage_.has_sources()) return;
+        SourceGains targets;
+        targets.ramp_frames = monitor_ramp_frames_fast(rate_);
+        bool same = src_have_;
+        for (std::size_t s = 0; s < kMaxMonitorSets; ++s) {
+            for (std::size_t i = 0; i < kMaxSources; ++i) {
+                targets.gain[s][i] = next.src_gain[s][i];
+                same = same && targets.gain[s][i] == src_published_.gain[s][i];
+            }
+        }
+        if (same) return;
+        const bool ok = src_have_ ? stage_.set_source_gains(targets) : stage_.snap_source_gains(targets);
+        if (!ok) {
+            ++publish_refusals_;
+            return;
+        }
+        ++src_publishes_;
+        src_have_ = true;
+        src_published_ = targets;
+        if (next.net) {
+            net_hold_until_.reset();
+            if (!net_active_.load(std::memory_order_relaxed)) status_dirty_ = true;
+            net_active_.store(true, std::memory_order_release);
+        } else if (net_active_.load(std::memory_order_relaxed) && !net_hold_until_) {
+            net_hold_until_ = now_ns_ + kNetHoldNs;
+        }
     }
 
     // A new resolution: the folds at once, and what to publish next.
     void plan(Resolved next, bool limits_changed) {
         // With the first step of a switch: the old set to `off`, the new one to its fold.
         for (std::size_t s = 0; s < next.sets.size(); ++s) stage_.set_fold(s, next.sets[s].engaged);
+        publish_sources(next);
         const bool switched = have_final_ && next.active != final_resolved_.active;
         const bool switching = switched || waiting_ || want_inter_;
         MonitorGains::Targets target;
@@ -1225,6 +1707,9 @@ private:
 
     Status build_status() const {
         Status status;
+        // Version 2 for a stage with sources; byte for byte version 1 otherwise.
+        status.version = stage_.has_sources() ? 2 : 1;
+        status.net = net_active_.load(std::memory_order_relaxed);
         status.mode = idle_ ? Mode::idle : mode_;
         status.reason = quotable(idle_ ? idle_reason_ : reason_, kReasonMax);
         status.seq = seq_;
@@ -1252,7 +1737,42 @@ private:
             }
             line.fold = set.folds[rs.fold];
             if (rs.playing) line.gain = rs.total;
+            line.sum = rs.sum;
+            line.follow = rs.follow;
+            line.sum_db = rs.sum_db;
             status.sets.push_back(std::move(line));
+        }
+        if (status.version == 2) {
+            for (std::size_t i = 0; i < topology.sources.size() && i < r.src_trim.size(); ++i) {
+                const MonitorTopology::Source& src = topology.sources[i];
+                StatusSrc line;
+                line.id = src.id;
+                line.dante = src.domain == MonitorTopology::Domain::net;
+                std::size_t lowest = npos;
+                for (const MonitorTopology::SourceRow& row : src.rows) lowest = std::min(lowest, row.in);
+                const std::size_t side = line.dante ? topology.inputs_usb : 0;
+                line.first = lowest == npos || lowest < side ? 0 : lowest - side;
+                line.width = src.width;
+                line.label = quotable(src.label, kLabelMax);
+                line.trim = r.src_trim[i];
+                std::size_t offered = 0;
+                for (std::size_t s = 0; s < topology.sets.size(); ++s) {
+                    if (topology.offered(s, i)) {
+                        ++offered;
+                        line.offer.push_back(topology.sets[s].id);
+                    }
+                }
+                // A source offered to no set has nothing to select: no line.
+                if (offered == 0) continue;
+                if (offered == topology.sets.size()) line.offer.clear();
+                status.srcs.push_back(std::move(line));
+            }
+            for (std::size_t s = 0; s < topology.sets.size() && s < kMaxSets; ++s) {
+                for (const auto& [src, cue] : r.sets[s].sels) {
+                    if (status.sels.size() >= kMaxStatusSels) break;
+                    status.sels.push_back(Sel{topology.sets[s].id, topology.sources[src].id, cue});
+                }
+            }
         }
         for (std::size_t s = 0; s < topology.sets.size() && s < kMaxSets; ++s) {
             for (const MonitorTopology::Out& o : topology.outs) {
@@ -1290,6 +1810,9 @@ private:
     }
 
     static constexpr std::int64_t kSwitchHoldNs = 10000000;   // 10 ms after the first step was taken
+    // How long net_sources_active() stays true after the last Dante source's
+    // gain went to 0: its 10 ms ramp, plus the block that takes it, with room.
+    static constexpr std::int64_t kNetHoldNs = 50000000;
 
     DspStage& stage_;
     MonitorGains& gains_;
@@ -1334,6 +1857,12 @@ private:
     // Something the status shows may have changed since it was last written (or
     // a write failed and is owed): the first poll, and any change to either file.
     bool status_dirty_{true};
+    // The source mix (a stage with sources).
+    SourceGains src_published_{};
+    bool src_have_{false};
+    std::uint64_t src_publishes_{0};
+    std::atomic<bool> net_active_{false};
+    std::optional<std::int64_t> net_hold_until_;
 };
 
 }  // namespace usb16x16::owner::monitor

@@ -460,7 +460,8 @@ class MonitorServerCase(base.ServerCase):
 class MonitorRouteTests(MonitorServerCase):
     def test_get_carries_state_effective_topology_and_limits(self):
         answer = self.get()
-        self.assertEqual(set(answer), {"ok", "available", "state", "effective", "topology", "limits", "seq"})
+        self.assertEqual(set(answer), {"ok", "available", "version", "state", "effective", "topology", "limits", "seq"})
+        self.assertEqual(answer["version"], 1, "a version 1 owner")
         self.assertTrue(answer["available"])
         self.assertEqual(answer["seq"], 0)
         self.assertEqual(answer["effective"]["sets"]["mains"]["kind"], "speakers")
@@ -503,7 +504,7 @@ class MonitorRouteTests(MonitorServerCase):
     def test_a_level_post_writes_the_run_file_at_once(self):
         status, answer = self.post({"set": "mains", "levelDb": -21.37})
         self.assertEqual(status, 200, answer)
-        self.assertEqual(set(answer), {"ok", "seq", "state"})
+        self.assertEqual(set(answer), {"ok", "version", "seq", "state"})
         self.assertEqual((answer["seq"], answer["state"]["sets"]["mains"]["levelDb"]), (1, -21.4))
         seq, state = self.run_state()
         self.assertEqual((seq, state["sets"]["mains"]["levelDb"]), (1, -21.4))
@@ -963,6 +964,409 @@ class Phase1MonitorTests(MonitorServerCase):
             ctrl = self.web.monitor_control(True, {"dante": {"state": "active"}}, True)
             self.assertTrue(ctrl["available"])
             self.assertEqual(rs.call_count, 1)
+
+
+# ------------------------------------------------------------------ version 2: sources
+
+def contract_v2_examples():
+    """MONITOR-FILES.md's two version 2 files, in order: state, status."""
+    blocks = re.findall(r"#### A version 2 file\n\n```\n(.*?)```", CONTRACT.read_text(), re.S)
+    assert len(blocks) == 2, len(blocks)
+    return blocks
+
+
+V2_STATE, V2_STATUS = contract_v2_examples()
+
+
+def v2_status(state="applied", active="mains", sels=None, net="active", sources=None):
+    """The contract's version 2 status, with its selections, sources, state or active set replaced."""
+    text = V2_STATUS.replace("state=applied", f"state={state}").replace("active=mains\n", f"active={active}\n")
+    text = text.replace("net=active", f"net={net}")
+    if sources is not None:
+        text = re.sub(r"(?m)^src .*\n", "", text).replace("out n=0 ", "".join(line + "\n" for line in sources) + "out n=0 ", 1)
+    if sels is not None:
+        text = re.sub(r"(?m)^sel .*\n", "", text).replace("out n=0 ", "".join(
+            f"sel set={a} src={b} cue_db={c}\n" for a, b, c in sels) + "out n=0 ", 1)
+    return text
+
+
+class FormatV2Tests(unittest.TestCase):
+    """Version 2 of the three files: both versions read, each written as asked."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.web = base.load(base.make_spool(root), root / "aes67.conf")
+        self.state_v1, self.limits_v1, self.status_v1 = contract_examples()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_caps(self):
+        self.assertEqual((self.web.MONITOR_FILE_MAX, self.web.MONITOR_LIMITS_MAX, self.web.MONITOR_STATUS_MAX),
+                         (32768, 8192, 32768))
+        path = Path(self.tmp.name) / "big"
+        path.write_text("x" * 20000)
+        self.assertEqual(len(self.web.read_monitor_file(path, self.web.MONITOR_FILE_MAX)), 20000)
+        path.write_text("x" * 32769)
+        with self.assertRaises(ValueError):
+            self.web.read_monitor_file(path, self.web.MONITOR_FILE_MAX)
+
+    def test_the_version_2_state_parses_and_renders_back_byte_for_byte(self):
+        seq, state = self.web.parse_monitor_state(V2_STATE)
+        self.assertEqual(seq, 43)
+        self.assertEqual(state["sets"]["nearfield"], {"levelDb": -24.0, "trimDb": -1.5, "dim": False, "mute": False,
+                                                      "fold": "stereo", "sum": True, "follow": False})
+        self.assertEqual(state["sources"], {"usb": {"trimDb": 0.0}, "stage": {"trimDb": -3.0}, "talkback": {"trimDb": 0.0}})
+        self.assertEqual(state["sel"], {"mains": {"usb": 0.0}, "nearfield": {"usb": 0.0, "stage": 0.0},
+                                        "phones": {"usb": -6.0, "talkback": 3.0}})
+        self.assertEqual(self.web.render_monitor_state(seq, state), V2_STATE)
+        self.assertEqual(self.web.render_monitor_state(seq, state, 1).replace("v=1 seq=43", "v=1 seq=42"),
+                         self.state_v1.replace(" trim_db=0.0 dim=0 mute=0 fold=full\nset id=nearfield",
+                                               " trim_db=0.0 dim=0 mute=0 fold=full\nset id=nearfield"),
+                         "written as version 1: no src or sel lines, no sum or follow")
+        _, v1 = self.web.parse_monitor_state(self.state_v1)
+        self.assertNotIn("sources", v1, "a version 1 file reads as version 1")
+        self.assertIn("set id=mains level_db=-18.5 trim_db=0.0 dim=0 mute=0 fold=full sum=0 follow=0\n",
+                      self.web.render_monitor_state(42, v1, 2))
+        self.assertEqual(self.web.parse_monitor_state(self.web.render_monitor_state(42, v1, 2))[1]["sel"],
+                         {"mains": {}, "nearfield": {}, "phones": {}})
+
+    def test_hostile_version_2_state_files_are_refused(self):
+        good = V2_STATE
+        cases = {
+            "version 3": good.replace("v=2", "v=3"),
+            "a v2 set line without follow": good.replace(" sum=0 follow=0\nset id=nearfield", " sum=0\nset id=nearfield"),
+            "sum and follow swapped": good.replace(" sum=0 follow=0\nset id=nearfield", " follow=0 sum=0\nset id=nearfield"),
+            "a trim under -24.0": good.replace("src id=stage trim_db=-3.0", "src id=stage trim_db=-24.1"),
+            "a trim over 12.0": good.replace("src id=stage trim_db=-3.0", "src id=stage trim_db=12.1"),
+            "a repeated src": good.replace("src id=stage", "src id=usb"),
+            "a cue over 12.0": good.replace("cue_db=3.0", "cue_db=12.1"),
+            "a cue under -60.0": good.replace("cue_db=3.0", "cue_db=-60.1"),
+            "a sel of an unknown source": good.replace("src=talkback", "src=other"),
+            "a sel of an unknown set": good.replace("sel set=phones src=talkback", "sel set=other src=talkback"),
+            "a repeated sel": good.replace("sel set=phones src=talkback", "sel set=phones src=usb"),
+            "sel out of set order": good.replace("sel set=mains src=usb cue_db=0.0\nsel set=nearfield src=usb",
+                                                 "sel set=nearfield src=usb cue_db=0.0\nsel set=mains src=usb"),
+            "sel out of source order": good.replace("sel set=nearfield src=usb cue_db=0.0\nsel set=nearfield src=stage",
+                                                    "sel set=nearfield src=stage cue_db=0.0\nsel set=nearfield src=usb"),
+            "a src after sel": good.replace("solo=", "src id=late trim_db=0.0\nsolo="),
+            "thirteen sources": good.replace("src id=usb trim_db=0.0\n", "".join(
+                f"src id=s{i} trim_db=0.0\n" for i in range(10)) + "src id=usb trim_db=0.0\n"),
+            "a src line in a version 1 file": self.state_v1.replace("solo=", "src id=usb trim_db=0.0\nsolo="),
+            "sum and follow in a version 1 file": self.state_v1.replace("fold=full\nset id=nearfield",
+                                                                        "fold=full sum=0 follow=0\nset id=nearfield"),
+        }
+        for name, text in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                self.web.parse_monitor_state(text)
+
+    def test_the_version_2_status_parses(self):
+        status = self.web.parse_monitor_status(V2_STATUS)
+        self.assertEqual((status["version"], status["netActive"]), (2, True))
+        self.assertEqual([(s["sum"], s["follow"], s["sumDb"]) for s in status["sets"]],
+                         [(False, False, 0.0), (True, False, 4.6), (True, False, 5.6)])
+        self.assertEqual(status["sources"][1], {"id": "stage", "from": "dante", "first": 0, "width": 6,
+                                                "label": "Stage 5.1", "trimDb": -3.0, "offer": ["mains", "nearfield"]})
+        self.assertEqual(status["sources"][0]["offer"], ["mains", "nearfield", "phones"], "offer=all is every set")
+        self.assertEqual(status["sel"]["phones"], {"usb": -6.0, "talkback": 3.0})
+        effective = self.web.monitor_effective(status)
+        self.assertEqual(effective["sets"]["phones"]["sumDb"], 5.6)
+        self.assertEqual((effective["netActive"], effective["sources"]["stage"]), (True, -3.0))
+        self.assertEqual(effective["sel"]["nearfield"], {"usb": 0.0, "stage": 0.0})
+        topology = self.web.monitor_topology(status)
+        self.assertEqual(topology["sources"][2], {"id": "talkback", "from": "dante", "first": 14, "width": 1,
+                                                  "label": "Talkback", "offer": ["phones"]})
+        silent = self.web.parse_monitor_status(V2_STATUS.replace("sum_db=5.6", "sum_db=-inf"))
+        self.assertIsNone(silent["sets"][2]["sumDb"])
+        v1 = self.web.parse_monitor_status(self.status_v1)
+        self.assertEqual(v1["version"], 1)
+        self.assertNotIn("sources", self.web.monitor_topology(v1))
+        self.assertNotIn("netActive", self.web.monitor_effective(v1))
+        self.assertNotIn("sumDb", self.web.monitor_effective(v1)["sets"]["mains"])
+
+    def test_hostile_version_2_status_files_are_refused(self):
+        good = V2_STATUS
+        cases = {
+            "v1 header on a v2 body": good.replace("MONITOR v=2", "MONITOR v=1"),
+            "no net": good.replace(" net=active", ""),
+            "net neither": good.replace(" net=active", " net=busy"),
+            "no sum_db": good.replace(" sum_db=0.0", ""),
+            "follow on speakers": good.replace("gain_db=-18.5 sum=0 follow=0", "gain_db=-18.5 sum=0 follow=1"),
+            "an offer of an unknown set": good.replace("offer=mains,nearfield", "offer=mains,other"),
+            "a repeated offer": good.replace("offer=mains,nearfield", "offer=mains,mains"),
+            "an empty offer": good.replace("offer=mains,nearfield", "offer="),
+            "past 32 channels": good.replace("first=14 width=1", "first=14 width=19"),
+            "from neither": good.replace("from=dante first=0", "from=net first=0"),
+            "a sel of an unoffered pair": good.replace("sel set=phones src=talkback", "sel set=mains src=talkback"),
+            "a repeated sel": good.replace("sel set=mains src=usb cue_db=0.0\n",
+                                           "sel set=mains src=usb cue_db=0.0\nsel set=mains src=usb cue_db=0.0\n"),
+            "a src line in a v1 status": self.status_v1.replace(
+                "out n=0", 'src id=usb from=usb first=0 width=16 label="" trim_db=0.0 offer=all\nout n=0', 1),
+        }
+        for name, text in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                self.web.parse_monitor_status(text)
+
+    def test_limits_version_2_read_alike_by_both_and_written_by_the_applier(self):
+        text = "MONITOR-LIMITS v=2\nmax_db=-6.0\nsrc_max_db=3.0\nstart=reference\nstart_db=-30.0\nlock=1\nref id=mains level_db=-18.0 note=\"x\"\nend\n"
+        web = self.web.parse_monitor_limits(text)
+        self.assertEqual((web["srcMaxDb"], web["maxDb"], web["refs"]["mains"]["levelDb"]), (3.0, -6.0, -18.0))
+        self.assertEqual(apply_tests.apply_module.parse_monitor_limits(text), web)
+        self.assertEqual(apply_tests.apply_module.render_monitor_limits(web), text)
+        self.assertNotIn("srcMaxDb", self.web.parse_monitor_limits(self.limits_v1), "a version 1 file has none")
+        for bad in (text.replace("src_max_db=3.0", "src_max_db=12.1"), text.replace("src_max_db=3.0", "src_max_db=-0.1"),
+                    text.replace("src_max_db=3.0\n", ""), self.limits_v1.replace("max_db=-6.0\n", "max_db=-6.0\nsrc_max_db=1.0\n")):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                self.web.parse_monitor_limits(bad)
+            with self.assertRaises(ValueError):
+                apply_tests.apply_module.parse_monitor_limits(bad)
+        path = self.web.APPLY_STATE / "monitor-limits"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(self.limits_v1)
+        self.assertEqual(self.web.read_monitor_limits()["srcMaxDb"], 12.0, "a version 1 file reads as 12.0")
+        path.write_text(text.replace("3.0", "4.0"))
+        self.assertEqual(self.web.read_monitor_limits()["srcMaxDb"], 4.0)
+
+
+class StoreV2Tests(unittest.TestCase):
+    """MonitorStore against a version 2 owner: what it seeds, what it writes, and when it changes version."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.web = base.load(base.make_spool(root), root / "aes67.conf")
+        self.run_dir, self.keep_dir = root / "run", root / "keep"
+        self.run_dir.mkdir()
+        self.keep_dir.mkdir()
+        self.clock = Clock()
+        self.v2 = self.web.parse_monitor_status(v2_status())
+        self.v1 = self.web.parse_monitor_status(contract_examples()[2])
+        self.stderr = mock.patch.object(sys, "stderr", new=io.StringIO())
+        self.stderr.start()
+
+    def tearDown(self):
+        self.stderr.stop()
+        self.tmp.cleanup()
+
+    def store(self):
+        return self.web.MonitorStore(self.run_dir, self.keep_dir, clock=self.clock)
+
+    def run_text(self):
+        return (self.run_dir / "state").read_text()
+
+    def test_a_first_meeting_selects_each_sets_first_offered_source(self):
+        store = self.store()
+        state, seq = store.change({"subs": False}, self.v2, 0.0)
+        text = self.run_text()
+        self.assertTrue(text.startswith("MONITOR-STATE v=2 seq=1\n"))
+        self.assertEqual(state["sel"], {"mains": {"usb": 0.0}, "nearfield": {"usb": 0.0}, "phones": {"usb": 0.0}})
+        self.assertEqual(list(state["sources"]), ["usb", "stage", "talkback"])
+        self.assertEqual([state["sets"][i]["follow"] for i in ("mains", "nearfield", "phones")], [False, False, False],
+                         "a set the owner reports keeps the owner's values")
+        self.assertIn("src id=stage trim_db=-3.0\n", text, "a new source at the trim the owner has in force")
+        self.web.parse_monitor_state(text)
+
+    def test_a_version_1_state_is_upgraded_as_the_owner_reads_it(self):
+        (self.keep_dir / "state").write_text(contract_examples()[0])
+        store = self.store()
+        state, _ = store.view(self.v2)
+        self.assertEqual(state["sel"], {"mains": {"usb": 0.0}, "nearfield": {"usb": 0.0}, "phones": {"usb": 0.0}})
+        self.assertEqual((state["sets"]["phones"]["follow"], state["sets"]["mains"]["follow"]), (True, False))
+        self.assertEqual(state["sources"]["stage"], {"trimDb": -3.0}, "upgraded: every source at the trim in force")
+
+    def test_a_version_1_owner_gets_version_1_and_a_rollback_rewrites_the_run_file(self):
+        store = self.store()
+        store.change({"set": "nearfield", "sum": True, "select": {"stage": True}}, self.v2, 0.0)
+        self.assertIn("sel set=nearfield src=stage cue_db=0.0\n", self.run_text())
+        state, seq = store.view(self.v1)
+        self.assertEqual(seq, 2, "the run file rewritten for the version 1 owner")
+        text = self.run_text()
+        self.assertTrue(text.startswith("MONITOR-STATE v=1 seq=2\n"))
+        self.assertNotIn("src ", text)
+        self.assertNotIn("sources", state, "a version 1 view keeps sources to itself")
+        state, seq = store.change({"set": "mains", "levelDb": -20.0}, self.v1, 0.0)
+        self.assertTrue(self.run_text().startswith("MONITOR-STATE v=1 seq=3\n"))
+        self.clock.now += 5
+        self.assertTrue(store.tick())
+        self.assertTrue((self.keep_dir / "state").read_text().startswith("MONITOR-STATE v=1 "), "the copy follows too")
+        # The owner comes back as version 2: what was known of sources is still there.
+        state, seq = store.view(self.v2)
+        self.assertEqual((seq, state["sel"]["nearfield"]), (4, {"usb": 0.0, "stage": 0.0}))
+        self.assertTrue(self.run_text().startswith("MONITOR-STATE v=2 seq=4\n"))
+
+    def test_a_preset_change_keeps_remembered_sources_and_reseeds_a_set_left_with_none(self):
+        store = self.store()
+        store.change({"set": "mains", "source": "stage"}, self.v2, 0.0)
+        store.change({"set": "phones", "select": {"usb": False}}, self.v2, 0.0)
+        self.assertEqual(store.view(self.v2)[0]["sel"]["phones"], {}, "nothing selected is kept: silence")
+        other = self.web.parse_monitor_status(v2_status(sels=[("mains", "usb", "0.0")], sources=[
+            'src id=usb from=usb first=0 width=16 label="Computer" trim_db=0.0 offer=all',
+            'src id=desk from=dante first=0 width=2 label="Desk" trim_db=0.0 offer=all']))
+        state, _ = store.change({"subs": False}, other, 0.0)
+        self.assertEqual(list(state["sources"]), ["usb", "desk", "stage", "talkback"], "the running first, then remembered")
+        self.assertEqual(state["sel"]["mains"], {"stage": 0.0, "usb": 0.0},
+                         "mains' only selection is not in this preset: its first offered source is added")
+        self.assertEqual(state["sel"]["phones"], {}, "an empty selection stays empty")
+        self.web.parse_monitor_state(self.run_text())
+
+    def test_patch_operations(self):
+        store = self.store()
+        state, _ = store.change({"set": "nearfield", "sum": True, "select": {"stage": True}}, self.v2, 0.0)
+        self.assertEqual((state["sets"]["nearfield"]["sum"], state["sel"]["nearfield"]), (True, {"usb": 0.0, "stage": 0.0}))
+        state, _ = store.change({"set": "nearfield", "source": "stage"}, self.v2, 0.0)
+        self.assertEqual(state["sel"]["nearfield"], {"stage": 0.0}, "source: the one selection")
+        state, _ = store.change({"set": "phones", "sum": True, "follow": False, "select": {"talkback": True},
+                                 "cueDb": {"talkback": 9.0, "usb": -6.0}}, self.v2, 0.0, 6.0)
+        self.assertEqual(state["sel"]["phones"], {"usb": -6.0, "talkback": 6.0}, "a cue clamped to src_max_db")
+        state, _ = store.change({"srcTrimDb": {"stage": 11.0, "usb": -24.0}}, self.v2, 0.0, 3.0)
+        self.assertEqual((state["sources"]["stage"], state["sources"]["usb"]), ({"trimDb": 3.0}, {"trimDb": -24.0}))
+        with self.assertRaises(self.web.MonitorRefusal) as refused:
+            store.change({"set": "mains", "cueDb": {"talkback": 1.0}}, self.v2, 0.0)
+        self.assertEqual(refused.exception.status, 409)
+        self.assertIn("sel set=phones src=talkback cue_db=6.0\n", self.run_text())
+
+
+class MonitorRouteV2Tests(MonitorServerCase):
+    def setUp(self):
+        super().setUp()
+        self.write_status(v2_status())
+
+    def test_get_carries_the_version_2_fields(self):
+        answer = self.get()
+        self.assertEqual(answer["version"], 2)
+        self.assertEqual(answer["effective"]["sets"]["nearfield"]["sumDb"], 4.6)
+        self.assertEqual((answer["effective"]["netActive"], answer["effective"]["sources"]),
+                         (True, {"usb": 0.0, "stage": -3.0, "talkback": 0.0}))
+        self.assertEqual(answer["effective"]["sel"]["phones"], {"usb": -6.0, "talkback": 3.0})
+        self.assertEqual([s["id"] for s in answer["topology"]["sources"]], ["usb", "stage", "talkback"])
+        self.assertEqual(answer["state"]["sel"], {"mains": {"usb": 0.0}, "nearfield": {"usb": 0.0}, "phones": {"usb": 0.0}},
+                         "nothing written yet: each set seeded on its first offered source")
+        self.assertEqual(answer["limits"]["srcMaxDb"], 12.0)
+        self.assertFalse((self.run_dir / "state").exists(), "a GET writes nothing")
+
+    def test_posts_write_a_version_2_run_file(self):
+        status, answer = self.post({"set": "nearfield", "sum": True, "select": {"stage": True, "usb": True}})
+        self.assertEqual((status, answer["version"]), (200, 2))
+        self.assertTrue((self.run_dir / "state").read_text().startswith("MONITOR-STATE v=2 seq=1\n"))
+        self.assertEqual(self.post({"set": "mains", "source": "stage"})[1]["state"]["sel"]["mains"], {"stage": 0.0})
+        (self.state / "monitor-limits").write_text(
+            "MONITOR-LIMITS v=2\nmax_db=0.0\nsrc_max_db=6.0\nstart=last\nstart_db=-30.0\nlock=0\nend\n")
+        state = self.post({"srcTrimDb": {"stage": 12.0}})[1]["state"]
+        self.assertEqual(state["sources"]["stage"], {"trimDb": 6.0}, "clamped to the limits' src_max_db")
+        state = self.post({"set": "phones", "sum": True, "select": {"talkback": True}, "cueDb": {"talkback": -3.0}})[1]["state"]
+        self.assertEqual(state["sel"]["phones"], {"usb": 0.0, "talkback": -3.0})
+        self.assertTrue(self.post({"set": "phones", "follow": True})[1]["state"]["sets"]["phones"]["follow"])
+        _, written = self.run_state()
+        self.assertEqual(written["sel"]["phones"], {"usb": 0.0, "talkback": -3.0})
+
+    def test_version_2_refusals(self):
+        cases = [
+            ({"set": "mains", "follow": True}, 409),                      # follow is for headphones
+            ({"set": "mains", "source": "talkback"}, 409),                # not offered to mains
+            ({"set": "mains", "select": {"talkback": True}}, 409),
+            ({"set": "mains", "source": "nothing"}, 409),                 # not in the preset
+            ({"srcTrimDb": {"nothing": 0.0}}, 409),
+            ({"set": "mains", "cueDb": {"stage": 0.0}}, 409),             # not selected
+            ({"set": "mains", "source": "usb", "select": {"usb": True}}, 400),
+            ({"set": "mains", "source": "Usb"}, 400),
+            ({"set": "mains", "select": {"usb": 1}}, 400),
+            ({"set": "mains", "select": {}}, 400),
+            ({"set": "mains", "select": ["usb"]}, 400),
+            ({"set": "mains", "sum": 1}, 400),
+            ({"set": "phones", "cueDb": {"usb": 12.1}}, 400),
+            ({"srcTrimDb": {"usb": -24.1}}, 400),
+            ({"srcTrimDb": {"usb": "0"}}, 400),
+            ({"sum": True}, 400),                                         # needs set or sets
+            ({"source": "usb"}, 400),
+        ]
+        for body, expected in cases:
+            with self.subTest(body=body):
+                self.assertEqual(self.post(body)[0], expected)
+        self.assertFalse((self.run_dir / "state").exists(), "nothing written by a refusal")
+
+    def test_version_2_keys_are_refused_while_the_owner_is_version_1(self):
+        self.write_status(status_text())
+        for body in ({"set": "mains", "sum": True}, {"srcTrimDb": {"usb": 0.0}}, {"set": "mains", "source": "usb"}):
+            with self.subTest(body=body):
+                status, answer = self.post(body)
+                self.assertEqual(status, 409)
+                self.assertIn("sources", answer["error"])
+        status, answer = self.post({"set": "mains", "levelDb": -20.0})
+        self.assertEqual((status, answer["version"]), (200, 1))
+        self.assertTrue((self.run_dir / "state").read_text().startswith("MONITOR-STATE v=1 "))
+
+    def test_src_max_db_is_asked_of_the_applier_only_for_a_version_2_owner(self):
+        status, _ = self.post({"srcMaxDb": 6.0}, route="/api/apply/monitor-limits")
+        self.assertEqual(status, 202)
+        self.assertEqual(self.requests()[-1]["srcMaxDb"], 6.0)
+        self.assertEqual(self.post({"srcMaxDb": 12.1}, route="/api/apply/monitor-limits")[0], 400)
+        self.write_status(status_text())
+        self.assertEqual(self.post({"srcMaxDb": 6.0}, route="/api/apply/monitor-limits")[0], 409)
+        self.assertEqual(len(self.requests()), 1)
+
+    def test_health_says_sources_from_a_version_2_status(self):
+        control = self.web.monitor_control(True, {"dante": {"state": "active"}}, True)
+        self.assertTrue(control["sources"], "a version 2 status, whatever the binary")
+        self.write_status(status_text())
+        self.assertFalse(self.web.monitor_control(True, {"dante": {"state": "active"}}, True)["sources"])
+
+
+class ApplierMonitorV2Tests(unittest.TestCase):
+    apply = apply_tests.apply_module
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = apply_tests.Env(self.tmp.name)
+        self.runner = apply_tests.FakeRunner(self.env)
+        self.applier = apply_tests.make(self.env, self.runner)
+        self.applier.ensure_state()
+        self.path = self.env.state / "monitor-limits"
+        self.status = self.env.run_dir / "monitor.status"
+        self.count = 0
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def request(self, **fields):
+        self.count += 1
+        body = {"id": f"{self.count:010x}", "profile": "dsp-direct", "expectedProfile": None,
+                "requestedAt": time.time(), "requestedBy": "bryan"}
+        body.update(fields)
+        self.env.drop(body)
+        return body
+
+    def test_version_2_only_while_the_status_says_so(self):
+        self.status.write_text(V2_STATUS)
+        self.assertEqual(self.applier.monitor_status_version(), 2)
+        result = self.applier.apply(self.request(kind="monitor-limits", maxDb=-6.0))
+        self.assertEqual(result["state"], "done", result["error"])
+        self.assertEqual(self.path.read_text(),
+                         "MONITOR-LIMITS v=2\nmax_db=-6.0\nsrc_max_db=12.0\nstart=last\nstart_db=-30.0\nlock=0\nend\n")
+        result = self.applier.apply(self.request(kind="monitor-limits", srcMaxDb=3.0))
+        self.assertEqual((result["state"], result["limits"]["srcMaxDb"]), ("done", 3.0))
+        self.assertIn("src_max_db=3.0\n", self.path.read_text())
+        self.assertEqual(self.applier.apply(self.request(kind="monitor-limits", srcMaxDb=12.1))["state"], "refused")
+        # A version 1 owner: srcMaxDb refused; the file rewritten as version 1, the receipt saying what went.
+        self.status.write_text(contract_examples()[2])
+        self.assertEqual(self.applier.monitor_status_version(), 1)
+        refused = self.applier.apply(self.request(kind="monitor-limits", srcMaxDb=6.0))
+        self.assertEqual(refused["state"], "refused")
+        self.assertIn("MONITOR v=2", refused["error"])
+        result = self.applier.apply(self.request(kind="monitor-reference", set="mains", levelDb=-20.0))
+        self.assertEqual((result["state"], result["srcMaxDbDropped"]), ("done", 3.0))
+        self.assertTrue(self.path.read_text().startswith("MONITOR-LIMITS v=1\nmax_db=-6.0\nstart=last\n"))
+        self.assertIn("dropped", result["steps"][0]["detail"])
+
+    def test_a_status_that_does_not_read_whole_is_version_1(self):
+        for text in (V2_STATUS[:-4], "MONITOR v=2 gen=1\n", V2_STATUS.replace("MONITOR v=2", "MONITOR v=1")):
+            self.status.write_text(text)
+            self.assertEqual(self.applier.monitor_status_version(), 1, text[:30])
+        self.status.unlink()
+        os.symlink(self.env.root / "aes67.conf", self.status)
+        self.assertEqual(self.applier.monitor_status_version(), 1, "a link is not read")
+        self.status.unlink()
+        self.assertEqual(self.applier.monitor_status_version(), 1, "no status")
 
 
 if __name__ == "__main__":

@@ -153,6 +153,42 @@ class FlagOnTests(OpenMonitorCase):
         connection.close()
 
 
+class SourcesUnsignedTests(OpenMonitorCase):
+    """A version 2 owner: the Control Room's source knobs are knob moves like
+    any other, open to an unsigned request; the limits on them are not."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_status(monitor_tests.v2_status())
+
+    def test_the_monitor_read_shows_the_sources_unsigned(self):
+        status, _, data = self.call("GET", "/api/monitor", auth=False)
+        answer = json.loads(data)
+        self.assertEqual((status, answer["version"]), (200, 2))
+        self.assertEqual([s["id"] for s in answer["topology"]["sources"]], ["usb", "stage", "talkback"])
+        self.assertEqual(answer["effective"]["sel"]["phones"], {"usb": -6.0, "talkback": 3.0})
+
+    def test_source_moves_work_unsigned(self):
+        for body in ({"set": "nearfield", "sum": True, "select": {"stage": True}},
+                     {"set": "mains", "source": "stage"},
+                     {"set": "phones", "sum": True, "follow": False, "select": {"talkback": True}, "cueDb": {"talkback": -6.0}},
+                     {"srcTrimDb": {"stage": -2.0}}):
+            with self.subTest(body=body):
+                status, answer = self.post(body, auth=False)
+                self.assertEqual(status, 200, answer)
+        _, state = self.run_state()
+        self.assertEqual(state["sel"]["mains"], {"stage": 0.0})
+        self.assertEqual(state["sel"]["phones"], {"usb": 0.0, "talkback": -6.0})
+        self.assertEqual(state["sources"]["stage"], {"trimDb": -2.0})
+
+    def test_the_source_limit_is_not_open(self):
+        status, response = self.anonymous("POST", "/api/apply/monitor-limits")
+        self.assertEqual(status, 401)
+        status, _ = self.post({"srcMaxDb": 3.0}, route="/api/apply/monitor-limits", auth=False)
+        self.assertEqual(status, 401)
+        self.assertEqual(self.requests(), [])
+
+
 class NoAuthTests(OpenMonitorCase):
     """--no-auth (development): everyone is the operator, flag or not."""
 
