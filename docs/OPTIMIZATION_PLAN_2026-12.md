@@ -4,9 +4,9 @@ Status: **PHASES 1–4 IMPLEMENTED & OFF-PI VERIFIED** (2026-12-10 against `main
 
 | Phase | Scope | Status | Off-Pi Verification | Pi Hardware Gate |
 |---|---|---|---|---|
-| **Phase 1** | `web-control` 1.12.0, `usb16x16-apply` 1.13.0, `PathExistsGlob`, systemd CPU/resource caps | **Implemented** | 372 Python tests, `test-render.sh`, `test-access.sh` (bundle `fe6caffb`) | Access bundle install + 32 f noise probe + 120 s soak |
-| **Phase 2** | `web-ui` phone Control Room UX, iOS dB entry, EQ drag/compile fast path, meter/DOM perf, A11Y | **Implemented** | 229 UI + 84 compiler Node tests, `test-access.sh` | Same access bundle (`fe6caffb`) |
-| **Phase 3** | `usb16x16-wlan-guard` 5→2.4→5 GHz band-toggle recovery, `CPUAffinity=0`, governor `Before=` | **Implemented** | 21 checks in `test-wlan-guard.sh`, `test-render.sh` | `install-wlan-guard.sh` (guard `ace34673`, unit `999ec249`) |
+| **Phase 1** | `web-control` 1.12.0, `usb16x16-apply` 1.13.0, `PathExistsGlob`, systemd CPU/resource caps | **Installed on `audio-dev`** | 372 Python tests, `test-render.sh`, `test-access.sh` (bundle `fe9198da`) | Installed 2026-12-10; HTTP/gzip/ETag/quiet-journal + 32 f noise + 120 s soak PASS (awaiting operator browser acceptance) |
+| **Phase 2** | `web-ui` phone Control Room UX, iOS dB entry, EQ drag/compile fast path, meter/DOM perf, A11Y | **Installed on `audio-dev`** | 229 UI + 84 compiler Node tests, `test-access.sh` | Same access bundle (`fe9198da`); awaiting operator browser/phone check |
+| **Phase 3** | `usb16x16-wlan-guard` 5→2.4→5 GHz band-toggle recovery, `CPUAffinity=0`, governor `Before=` | **Installed on `audio-dev`** | 21 checks in `test-wlan-guard.sh`, `test-render.sh` | Installed 2026-12-10 (`1234093c` / `999ec249`, `CPUAffinity=0`, active) |
 | **Phase 4** | `dsp-core` tiled `DspStage`, steady-state `MonitorGains`, inline converters, `dante/owner` RT & idle fixes | **Implemented** | `ctest`, 8 owner tests, `test_soak_reference.py`, GCC 14 aarch64, 1,760 bit-exact cases (0 diffs), $2^{32}$ converter checks, 1.5–1.8× clang / 1.17–1.24× GCC speedup (`2.3–2.5×` monitor vector) | Build candidate on Pi 5 with `-O3 -mcpu=cortex-a76 -flto -fno-math-errno -DNDEBUG` + full audio-path battery (4×800 impulses + 600 s soak) |
 | **Phase 5** | Pi 5 DSCP QoS, EEE/coalescing, CPU/IRQ partitioning, `req_number=6..8`, 0.5 ms `USB_PERIOD`, Inferno TX stagger | **Pending** | — | Gated on live `audio-dev` experiments, one variable at a time |
 
