@@ -2766,6 +2766,74 @@ void test_strips_vector_and_shape() {
 #endif
 }
 
+void test_strips_bank_a_monitor_tap_and_overlap() {
+    // Two sets (set 0 plays `striped`, set 1 plays `dry`), both reading the
+    // EXACT same USB stereo inputs 0..1! `striped` has an active monitor-tap
+    // compressor (-18 dB threshold, 4:1 hard knee, +0 dB makeup) via `ext`
+    // slots 32..33; `dry` reads raw USB 0..1 directly and must stay untouched!
+    const std::string base =
+        "usb16x16-dsp 1\npreset bank-a-test\nrate 48000\nchannels 16\ninternal 4\nmaxdelay 480\n"
+        "expand 4\n0 0 1\n1 1 1\n2 0 1\n3 1 1\n"
+        "branch 0\n"
+        "assign 4\n0 0 1\n1 1 1\n2 2 1\n3 3 1\n"
+        "output 0\n"
+        "strips 1\ncount 1\n"
+        "strip striped monitor 2\nch 0 1\nbypass 0\n"
+        "gate 0 expander peak -40 4 40 1 50 150\n"
+        "eq 0\n1 0 0 0 0\n1 0 0 0 0\n1 0 0 0 0\n1 0 0 0 0\n"
+        "comp 1 peak -18 4 0 1 20 0\n"
+        "monitor 2\ninputs usb 16 net 16 ext 2\n"
+        "sets 2\nset a speakers\nset b speakers\n"
+        "outs 4\nout 0 speaker 0\nout 1 speaker 0\nout 2 speaker 1\nout 3 speaker 1\n"
+        "sources 2\n"
+        "source striped usb 2 2\n0 32 1\n1 33 1\n"
+        "source dry usb 2 2\n0 0 1\n1 1 1\n"
+        "offers 4\n0 0\n0 1\n1 0\n1 1\n"
+        "expandsets 4\n0\n0\n1\n1\n"
+        "folds 0\nend\n";
+
+    auto stage = usb16x16::DspStage::load(base);
+    check(stage.physical_in_channels() == 32, "bank A physical_in_channels = 16+16");
+    check(stage.in_channels() == 34, "bank A in_channels = 16+16+2");
+
+    // Set 0 listens to `striped` (src 0); set 1 listens to `dry` (src 1).
+    usb16x16::SourceGains sg;
+    sg.gain[0][0] = 1.0;
+    sg.gain[1][1] = 1.0;
+    check(stage.snap_source_gains(sg), "snap bank A source gains");
+
+    // Feed -6 dBFS DC on USB ch 0..1 (12 dB over -18 dB threshold -> -9 dB GR on set 0, 0 dB on set 1!).
+    const float amp = static_cast<float>(std::pow(10.0, -6.0 / 20.0));
+    constexpr std::size_t frames = 4800; // 100 ms
+    std::vector<float> in(frames * 32, 0.0F);
+    for (std::size_t f = 0; f < frames; ++f) {
+        in[f * 32 + 0] = amp;
+        in[f * 32 + 1] = amp;
+    }
+    std::vector<float> out(frames * 16, 0.0F);
+    for (std::size_t f = 0; f < frames; f += 48) {
+        stage.process(in.data() + f * 32, 32, out.data() + f * 16, 48);
+    }
+
+    const double expected_comp = amp * std::pow(10.0, -9.0 / 20.0);
+    const std::size_t last = (frames - 1) * 16;
+    check(std::abs(static_cast<double>(out[last + 0]) - expected_comp) < 1e-4, "Bank A striped output compressed -9 dB");
+    check(std::abs(static_cast<double>(out[last + 1]) - expected_comp) < 1e-4, "Bank A striped R compressed -9 dB");
+    check(std::abs(static_cast<double>(out[last + 2]) - amp) < 1e-6, "overlapping dry source L completely untouched");
+    check(std::abs(static_cast<double>(out[last + 3]) - amp) < 1e-6, "overlapping dry source R completely untouched");
+    check(std::abs(stage.monitor_strip_gr(0).comp_db - (-9.0)) < 0.05, "Bank A GR readout ~ -9 dB");
+
+    // Live publish bypass=1 -> 10 ms fade back to dry!
+    auto bypassed = usb16x16::DspStage::load(replaced(base, "bypass 0\n", "bypass 1\n"));
+    std::string reason;
+    check(stage.publish(bypassed, reason), "Bank A live bypass publish: " + reason);
+    for (std::size_t f = 0; f < 960; f += 48) {
+        stage.process(in.data() + f * 32, 32, out.data() + f * 16, 48);
+    }
+    check(std::abs(static_cast<double>(out[959 * 16 + 0]) - amp) < 1e-6, "Bank A live bypass settles to exact dry");
+    check(stage.monitor_strip_gr(0).comp_db == 0.0, "Bank A settled bypass GR is 0 dB");
+}
+
 int main() {
     test_monitor_default_is_untouched();
     test_monitor_ramp_reaches_its_target_exactly();
@@ -2822,6 +2890,7 @@ int main() {
     test_sources_process_does_not_allocate();
     test_sources_requests_cross_threads();
     test_strips_vector_and_shape();
+    test_strips_bank_a_monitor_tap_and_overlap();
 
     test_level_meter_measures_a_window();
     test_level_meter_closes_windows_on_block_boundaries();

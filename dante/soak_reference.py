@@ -72,6 +72,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 EXPORTER = HERE / 'owner' / 'reference_export.cpp'
 CORE = HERE.parent / 'dsp-core' / 'src' / 'bridge_core.cpp'
+STRIP_CORE = HERE.parent / 'dsp-core' / 'src' / 'input_strip.cpp'
 INCLUDE = HERE.parent / 'dsp-core' / 'include'
 POLICY = {'id': 'dante-event-reference-v2', 'maximumErrorLSB': 2.0, 'maximumSearchLagFrames': 9600,
           'minimumAnchorRangeLSB': 256, 'inputModel': 'measured host output gain, nearest 24-bit',
@@ -327,7 +328,7 @@ def export_reference(artifact, spans, work, rate, output_gain, monitor_state=Non
     """Build the exporter and run it over `spans`. Returns (bytes, provenance)."""
     binary = work / 'reference_export'
     command = ['c++', '-std=c++20', '-O2', '-Wall', '-Wextra', '-Wpedantic', '-Werror', '-I', str(EXPORTER.parent),
-               '-I', str(INCLUDE), str(EXPORTER), str(CORE), '-o', str(binary)]
+               '-I', str(INCLUDE), str(EXPORTER), str(CORE), str(STRIP_CORE), '-o', str(binary)]
     subprocess.run(command, check=True, capture_output=True, text=True, timeout=180)
     ranges = work / 'ranges.txt'
     ranges.write_text(''.join(f'{lo} {hi}\n' for lo, hi in spans))
@@ -335,7 +336,7 @@ def export_reference(artifact, spans, work, rate, output_gain, monitor_state=Non
     monitor = [str(p) for p in (monitor_state, monitor_limits) if p is not None]
     done = subprocess.run([str(binary), str(artifact), str(ranges), str(rate), repr(output_gain)] + monitor,
                           check=True, capture_output=True, timeout=1800)
-    provenance = {'exporterSHA256': sha(EXPORTER), 'coreSHA256': sha(CORE),
+    provenance = {'exporterSHA256': sha(EXPORTER), 'coreSHA256': sha(CORE), 'stripCoreSHA256': sha(STRIP_CORE),
                   'monitorControlSHA256': sha(EXPORTER.parent / 'monitor_ctl.hpp'), 'artifactSHA256': sha(artifact),
                   'referenceSHA256': hashlib.sha256(done.stdout).hexdigest(),
                   'compiler': subprocess.check_output(['c++', '--version'], text=True).splitlines()[0]}

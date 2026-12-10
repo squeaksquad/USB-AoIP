@@ -326,7 +326,17 @@ public:
     // `monitor 2` section, else usb + net + ext as it declares. The output
     // width is 16.
     [[nodiscard]] std::size_t in_channels() const noexcept { return in_channels_; }
+    // Physical inputs fed by the caller: USB + net (excludes internal `ext`
+    // slots filled by Bank A monitor strips inside DspStage::process).
+    [[nodiscard]] std::size_t physical_in_channels() const noexcept {
+        return monitor_.version == 2U ? (monitor_.inputs_usb + monitor_.inputs_net) : kUsbChannels;
+    }
     [[nodiscard]] std::size_t out_channels() const noexcept { return out_channels_; }
+    // Most-negative gate/comp GR (dB) observed in the last process() call for
+    // Bank A monitor strip `i`.
+    [[nodiscard]] StripGr monitor_strip_gr(std::size_t i) const noexcept {
+        return i < kMaxStrips ? monitor_strip_gr_[i] : StripGr{};
+    }
     // Whether any source reads the Dante side.
     [[nodiscard]] bool has_net_sources() const noexcept;
     // Ask for `set` to move to `fold` (0 = full). Control thread; no
@@ -576,6 +586,7 @@ private:
     std::vector<StripParams> strip_params_;
     std::vector<std::string> strips_shape_;
     StripBank monitor_strips_;
+    std::array<StripGr, kMaxStrips> monitor_strip_gr_{};
     // Audio thread only.
     SourceMixState source_state_{};
     // The gains on their way from the control thread: three sets, of which

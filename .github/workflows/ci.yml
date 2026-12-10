@@ -51,6 +51,7 @@ jobs:
           cmake -S dsp-core -B build/dsp-core -DCMAKE_BUILD_TYPE=Release
           cmake --build build/dsp-core -j
           ctest --test-dir build/dsp-core --output-on-failure
+          python3 dsp-compiler/verify-strip.py --runner build/dsp-core/usb16x16-strip-verify
       - name: Owner header tests
         working-directory: dante/owner
         run: |
@@ -61,12 +62,12 @@ jobs:
           done
           for t in dsp_path dsp_live meter_tap monitor_ctl; do
             c++ $CXXFLAGS_STRICT -I ../../dsp-core/include \
-              -o "$RUNNER_TEMP/owner/${t}_test" "${t}_test.cpp" ../../dsp-core/src/bridge_core.cpp
+              -o "$RUNNER_TEMP/owner/${t}_test" "${t}_test.cpp" ../../dsp-core/src/bridge_core.cpp ../../dsp-core/src/input_strip.cpp
             "$RUNNER_TEMP/owner/${t}_test"
           done
           # The monitor simulator (not installed): compile only.
           c++ $CXXFLAGS_STRICT -I . -I ../../dsp-core/include -o "$RUNNER_TEMP/owner/monitor_sim" \
-            monitor_sim.cpp ../../dsp-core/src/bridge_core.cpp -lpthread
+            monitor_sim.cpp ../../dsp-core/src/bridge_core.cpp ../../dsp-core/src/input_strip.cpp -lpthread
       # The owners themselves need ALSA, so they are compiled here (not run) with
       # the installer's flags: the development owner, and the point of record
       # against the headers beside it as they are now.
@@ -75,7 +76,7 @@ jobs:
           sudo apt-get update -q && sudo apt-get install -y -q libasound2-dev
           mkdir -p "$RUNNER_TEMP/owner-build"
           g++ $CXXFLAGS_STRICT -I dante/owner -I dsp-core/include -o "$RUNNER_TEMP/owner-build/usb16x16-dante-owner" \
-            dante/owner/main.cpp dsp-core/src/bridge_core.cpp -lasound -lpthread
+            dante/owner/main.cpp dsp-core/src/bridge_core.cpp dsp-core/src/input_strip.cpp -lasound -lpthread
           "$RUNNER_TEMP/owner-build/usb16x16-dante-owner" --help 2>&1 | head -3 || true
           # The point of record builds from the headers and bridge core kept beside it, as install.sh does.
           g++ $CXXFLAGS_STRICT -I dante/owner/point-of-record -o "$RUNNER_TEMP/owner-build/usb16x16-dante-owner-por" \

@@ -749,7 +749,7 @@ int main(const int argc, char** const argv) {
     std::vector<float> samples(block * kChannels);
     // A stage with more than the 16 USB inputs is fed from this, the USB side
     // first and the Dante side after it; otherwise the 16 run in place.
-    const std::size_t stage_width = stage.in_channels();
+    const std::size_t stage_width = stage.physical_in_channels();
     const bool wide = stage_width > kChannels;
     std::vector<float> stage_in(wide ? block * stage_width : 0);
     std::vector<unsigned char> net_raw(block * net_channels * width);

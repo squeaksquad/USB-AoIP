@@ -769,6 +769,7 @@ DspStage::DspStage(DspStage&& other) noexcept
       strip_params_(std::move(other.strip_params_)),
       strips_shape_(std::move(other.strips_shape_)),
       monitor_strips_(std::move(other.monitor_strips_)),
+      monitor_strip_gr_(other.monitor_strip_gr_),
       source_state_(other.source_state_),
       source_sets_(other.source_sets_),
       source_back_(other.source_back_),
@@ -829,6 +830,7 @@ DspStage& DspStage::operator=(DspStage&& other) noexcept {
         strip_params_ = std::move(other.strip_params_);
         strips_shape_ = std::move(other.strips_shape_);
         monitor_strips_ = std::move(other.monitor_strips_);
+        monitor_strip_gr_ = other.monitor_strip_gr_;
         source_state_ = other.source_state_;
         source_sets_ = other.source_sets_;
         source_back_ = other.source_back_;
@@ -1103,6 +1105,11 @@ bool DspStage::publish(const DspStage& other, std::string& reason) noexcept {
         reason = "previous update not yet taken";
         return false;
     }
+    if (!monitor_strips_.empty()) {
+        if (!monitor_strips_.publish(other.monitor_strips_, reason)) {
+            return false;
+        }
+    }
     const unsigned active = active_.load(std::memory_order_relaxed);
     Coefficients& inactive = sets_[1 - active];
     const Coefficients& from = other.sets_[other.active_.load(std::memory_order_acquire)];
@@ -1196,6 +1203,10 @@ void DspStage::reset() noexcept {
     }
     std::fill(delay_lines_.begin(), delay_lines_.end(), 0.0);
     delay_write_.fill(0);
+    if (!monitor_strips_.empty()) {
+        monitor_strips_.reset();
+    }
+    monitor_strip_gr_.fill(StripGr{});
 }
 
 namespace {
@@ -1573,6 +1584,9 @@ void DspStage::run(const float* const input, const std::size_t in_channels, floa
     }
     // The source gains the control thread asked for, the same way.
     if (source_count_ > 0) take_source_gains();
+    // Bank A monitor-tap strips take any newly published live strip parameters
+    // before the frames == 0 short-circuit so idle takes still advance generation.
+    if (!monitor_strips_.empty()) monitor_strips_.take_params();
     // One acquire per block: this block runs on one set throughout. The
     // publish count is read after the index so the value seen is at least
     // the one that went with this set; recording it releases the other set
@@ -1609,7 +1623,8 @@ void DspStage::run(const float* const input, const std::size_t in_channels, floa
 
     // Planar scratch, kTile frames per row.
     const std::size_t width = in_channels_;
-    const std::size_t given = std::min(in_channels, width);
+    const std::size_t phys_width = physical_in_channels();
+    const std::size_t given = std::min(in_channels, phys_width);
     const std::size_t internal_channels = internal_channels_;
     const std::size_t branch_count = branches_.size();
     double* const in = tile_.data();
@@ -1618,8 +1633,15 @@ void DspStage::run(const float* const input, const std::size_t in_channels, floa
     double* const programmes = out + kChannels * kTile;
     const bool tagged = !expand_view_.empty();
     const bool mixing = source_count_ > 0;
-    // Inputs the caller does not carry are silence; nothing else writes these rows.
-    if (given < width) std::fill(in + given * kTile, in + width * kTile, 0.0);
+    const bool has_mon_strips = !monitor_strips_.empty();
+    // Physical inputs the caller does not carry are silence; ext rows are
+    // filled by Bank A monitor strips below.
+    if (given < phys_width) std::fill(in + given * kTile, in + phys_width * kTile, 0.0);
+    if (has_mon_strips) {
+        for (std::size_t i = 0; i < monitor_strips_.count(); ++i) {
+            monitor_strip_gr_[i] = StripGr{0.0, 0.0};
+        }
+    }
 
     for (std::size_t start = 0; start < frames; start += kTile) {
         const std::size_t n = std::min(kTile, frames - start);
@@ -1629,6 +1651,24 @@ void DspStage::run(const float* const input, const std::size_t in_channels, floa
             const float* const source = block_in + frame * in_channels;
             for (std::size_t channel = 0; channel < given; ++channel) {
                 in[channel * kTile + frame] = static_cast<double>(source[channel]);
+            }
+        }
+        // Bank A: monitor-tap input strips process physical inputs into `ext`
+        // slots ahead of SourceMix so overlapping unstriped sources stay dry.
+        if (has_mon_strips) {
+            const std::size_t ext_start = monitor_.inputs_usb + monitor_.inputs_net;
+            const double* in_ptrs[kMaxStripChannels];
+            double* out_ptrs[kMaxStripChannels];
+            for (std::size_t i = 0; i < monitor_strips_.count(); ++i) {
+                const StripSpec& sp = monitor_strips_.spec(i);
+                for (std::size_t c = 0; c < sp.width; ++c) {
+                    in_ptrs[c] = in + sp.channels[c] * kTile;
+                    out_ptrs[c] = in + (ext_start + sp.ext_out[c]) * kTile;
+                }
+                monitor_strips_.process_planar(i, in_ptrs, out_ptrs, n);
+                const StripGr gr = monitor_strips_.block_gr(i);
+                if (gr.gate_db < monitor_strip_gr_[i].gate_db) monitor_strip_gr_[i].gate_db = gr.gate_db;
+                if (gr.comp_db < monitor_strip_gr_[i].comp_db) monitor_strip_gr_[i].comp_db = gr.comp_db;
             }
         }
         // Each set's view of this tile: its programme (the inputs, without

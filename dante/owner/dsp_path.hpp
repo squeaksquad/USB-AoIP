@@ -182,9 +182,10 @@ public:
     [[nodiscard]] const float* wide_floats() const noexcept { return out_float_.data(); }
 
 private:
-    // The stage's input width, bounded by the scratch (16 USB, the Dante side's capacity).
+    // The stage's physical input width (USB + Dante net; excludes internal ext
+    // slots populated by Bank A monitor strips inside DspStage::process).
     [[nodiscard]] std::size_t wide_inputs() const noexcept {
-        return std::clamp(stage_.in_channels(), kUsbChannels, kUsbChannels + kMaxDanteRx);
+        return std::clamp(stage_.physical_in_channels(), kUsbChannels, kUsbChannels + kMaxDanteRx);
     }
 
     DspStage stage_;

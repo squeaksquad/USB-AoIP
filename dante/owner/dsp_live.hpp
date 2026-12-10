@@ -51,8 +51,12 @@ public:
     };
 
     // `started` is the wall clock the process began at: files older than it are ignored.
-    DspLive(DspStage& stage, std::string path, std::string status_path, timespec started)
-        : stage_(stage), path_(std::move(path)), status_path_(std::move(status_path)), started_(started) {
+    // Optional `print_bank` (Bank B, Dante RX print strips) is published
+    // alongside `stage` from the same live artifact.
+    DspLive(DspStage& stage, std::string path, std::string status_path, timespec started,
+            StripBank* print_bank = nullptr)
+        : stage_(stage), print_bank_(print_bank), path_(std::move(path)),
+          status_path_(std::move(status_path)), started_(started) {
         clock_gettime(CLOCK_MONOTONIC, &born_);
     }
 
@@ -110,6 +114,46 @@ public:
 private:
     Event try_publish() {
         std::string reason;
+        if (print_bank_ != nullptr && !print_bank_->empty()) {
+            std::vector<StripParams> print_params;
+            const auto& specs = pending_->strip_specs();
+            const auto& params = pending_->strip_params();
+            for (std::size_t i = 0; i < specs.size(); ++i) {
+                if (specs[i].tap == StripTap::print) print_params.push_back(params[i]);
+            }
+            if (print_params.size() != print_bank_->count()) {
+                ++refused_;
+                write_status(pending_sha_, "refused", "print strip count differs");
+                pending_.reset();
+                stage_published_ = false;
+                return {Outcome::refused, pending_sha_, "print strip count differs"};
+            }
+            if (!stage_published_) {
+                if (!stage_.publish(*pending_, reason)) {
+                    if (reason == "previous update not yet taken") return {};
+                    ++refused_;
+                    write_status(pending_sha_, "refused", reason);
+                    pending_.reset();
+                    return {Outcome::refused, pending_sha_, reason};
+                }
+                stage_published_ = true;
+            }
+            std::string print_reason;
+            if (!print_bank_->publish_params(print_params, print_reason)) {
+                if (print_reason == "previous strip publish not yet taken") return {};
+                ++refused_;
+                write_status(pending_sha_, "refused", print_reason);
+                pending_.reset();
+                stage_published_ = false;
+                return {Outcome::refused, pending_sha_, print_reason};
+            }
+            ++applied_;
+            last_sha_ = pending_sha_;
+            write_status(pending_sha_, "applied", "");
+            pending_.reset();
+            stage_published_ = false;
+            return {Outcome::applied, last_sha_, ""};
+        }
         if (stage_.publish(*pending_, reason)) {
             ++applied_;
             last_sha_ = pending_sha_;
@@ -134,6 +178,8 @@ private:
     }
 
     DspStage& stage_;
+    StripBank* print_bank_{nullptr};
+    bool stage_published_{false};
     std::string path_;
     std::string status_path_;
     timespec started_{};
