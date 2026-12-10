@@ -851,6 +851,20 @@ export const monitorEngine = health => health?.control?.monitor?.engine === true
  *  unknown, on an older service or owner, and standalone. */
 export const sourcesEngine = health => monitorEngine(health) && health?.control?.monitor?.sources === true;
 
+/** Whether the device's engine takes input strips (`strips 1` section):
+ *  the service's control.strips. */
+export const stripsEngine = health => sourcesEngine(health) && health?.control?.strips === true;
+
+/** Whether a preset has any input strip configured on any source. */
+export const presetNeedsStrips = config =>
+  Array.isArray(config?.sources) && config.sources.some(s => s.strip !== null && s.strip !== undefined);
+
+/** Why a preset with input strips cannot go to this device, or '' when it can. */
+export function stripsProblem(config, health) {
+  if (!health || !presetNeedsStrips(config) || stripsEngine(health)) return '';
+  return `${config.name || 'This preset'} uses input DSP strips, and this device's audio engine does not support them yet. Update the audio engine, or remove the input strips from the preset.`;
+}
+
 /** Whether a preset needs an engine that takes sources: anything but the
  *  computer's sixteen channels as its one source, or 32 Dante channels. */
 export function presetNeedsSources(config) {
@@ -1191,6 +1205,11 @@ const statusBank = tap => {
 export function sourceBanks(meters) {
   const taps = meters?.taps || {};
   return {usb: tapBank(taps['usb-capture']), dante: tapBank(taps['dante-capture'] ?? taps['ravenna-capture'])};
+}
+
+/** Per-source gain-reduction readings from /api/meters (`{ [sourceId]: {gateDb, compDb} }`). */
+export function sourceGrMap(meters) {
+  return (meters && typeof meters.gr === 'object' && meters.gr) ? meters.gr : {};
 }
 
 /** The Dante owner's monitor-in tap (after the DSP stage, before the

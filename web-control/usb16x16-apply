@@ -176,7 +176,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "1.14.0"
+VERSION = "1.15.0"
 
 INBOX_DIR = Path(os.environ.get("USB16X16_APPLY_INBOX", "/var/spool/usb-aoip/inbox"))
 STATE_DIR = Path(os.environ.get("USB16X16_APPLY_STATE", "/var/lib/usb16x16-apply"))

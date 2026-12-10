@@ -20,7 +20,7 @@ for f in "$repo"/web-ui/index.html "$repo"/web-ui/style.css "$repo"/web-ui/*.mjs
   case "$f" in *.test.mjs) continue ;; esac
   cp "$f" "$out/web-ui/"
 done
-for f in compile bridge-artifact coefficients; do cp "$repo/dsp-compiler/$f.mjs" "$out/web-ui/compiler/"; done
+for f in compile bridge-artifact coefficients budget; do cp "$repo/dsp-compiler/$f.mjs" "$out/web-ui/compiler/"; done
 
 ( cd "$out" && find bin units web-ui -type f | LC_ALL=C sort | while read -r f; do printf '%s  %s\n' "$(sha "$f")" "$f"; done ) > "$out/access.sha256"
 sed "s|^manifest_sha256=@MANIFEST@\$|manifest_sha256=$(sha "$out/access.sha256")|" "$repo/install/dev-unit/install-access.sh" > "$out/install-access.sh"

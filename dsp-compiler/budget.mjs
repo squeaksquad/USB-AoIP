@@ -15,7 +15,7 @@ export const CPU_BUDGET_CEILING_US = 150.0;
 // Cortex-A76). Pipeline & SourceMix constants come from the Phase A Pi 5
 // measurements (PROJECT_HANDOFF.md 2026-12-10); Strip constants are initial
 // conservative Cortex-A76 estimates refined directly from
-// `usb16x16-strip-verify --bench-strips` on audio-dev in Milestone B6.
+// `usb16x16-strip-verify --bench-strips` on a Raspberry Pi 5 in Milestone B6.
 // Keep identical to `CPU_MODEL` in web-control/usb16x16-apply.
 export const CPU_MODEL = Object.freeze({
   calibrated: false,

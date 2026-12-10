@@ -229,3 +229,111 @@ export function stripEqResponseDb(eq, frequency, rate = 48000) {
   for (const band of eq.bands) total += stripBandResponseDb(band, frequency, rate);
   return total;
 }
+
+// ------------------------------------------------ UI helpers & budget estimate
+
+// Kept identical to CPU_MODEL in dsp-compiler/budget.mjs (strip.test.mjs pins
+// the two together so the Sources tab readout never drifts from the compiler).
+export const STRIP_BUDGET_MODEL = Object.freeze({
+  ceilingUs: 150.0,
+  baseUs48k: 3.5,
+  biquadUs48k: 0.036,
+  sourceRowUs48k: 0.055,
+  stripFixedUs48k: 1.0,
+  stripChUs48k: 1.5,
+  printChExtraUs48k: 0.25,
+});
+
+const round2 = n => Math.round(n * 100) / 100;
+
+/**
+ * Synchronous CPU budget estimate for the Sources tab UI (us per 1 ms block).
+ * Approximates fixed-shape output+branch biquads from the preset directly and
+ * counts every configured strip at its worst-case active cost (matching
+ * dsp-compiler/budget.mjs).
+ */
+export function estimateConfigBudget(config, rate = 48000) {
+  const m = STRIP_BUDGET_MODEL;
+  const scale = rate / 48000;
+  const outputs = (config?.outputs || []).filter(o => o.role !== 'unused');
+  // Fixed-shape output EQ (16 bands/output) + ~28 crossover sections typical.
+  const biquads = outputs.length * 16 + 28;
+  const sources = config?.sources || [];
+  const buses = config?.buses || [];
+  let sourceMixRows = 0;
+  for (const s of sources) {
+    const offeredCount = s.offered === null ? buses.length : s.offered.length;
+    const rows = s.layout === '1.0' ? 2 : s.width;
+    sourceMixRows += offeredCount * rows;
+  }
+  let stripsUs = 0;
+  let activeStripsUs = 0;
+  for (const s of sources) {
+    if (!s.strip) continue;
+    const chCost = m.stripChUs48k + (s.strip.tap === 'print' ? m.printChExtraUs48k : 0);
+    const worst = (m.stripFixedUs48k + s.width * chCost) * scale;
+    stripsUs += worst;
+    if (!s.strip.bypass) activeStripsUs += worst;
+  }
+  const baseAndPipe = (m.baseUs48k + biquads * m.biquadUs48k + sourceMixRows * m.sourceRowUs48k) * scale;
+  const totalUs = baseAndPipe + stripsUs;
+  const activeUs = baseAndPipe + activeStripsUs;
+  return {
+    rate,
+    ceilingUs: m.ceilingUs,
+    totalUs: round2(totalUs),
+    activeUs: round2(activeUs),
+    pct: round2((totalUs / m.ceilingUs) * 100),
+    overBudget: totalUs > m.ceilingUs,
+    stripCount: sources.filter(s => Boolean(s.strip)).length,
+  };
+}
+
+/** Add a default input strip to a source in place; returns the strip. */
+export function addStripToSource(config, sourceId, tap = 'monitor') {
+  const source = (config.sources || []).find(s => s.id === sourceId);
+  if (!source) throw new Error('Unknown source');
+  const chosenTap = tap === 'print' && source.from === 'dante' ? 'print' : 'monitor';
+  source.strip = defaultStrip(chosenTap);
+  return source.strip;
+}
+
+/** Remove the input strip from a source in place. */
+export function removeStripFromSource(config, sourceId) {
+  const source = (config.sources || []).find(s => s.id === sourceId);
+  if (!source) throw new Error('Unknown source');
+  source.strip = null;
+  return config;
+}
+
+/** Switch a strip's tap ('monitor' or 'print'); refuses 'print' on USB sources. */
+export function setStripTap(config, sourceId, tap) {
+  const source = (config.sources || []).find(s => s.id === sourceId);
+  if (!source || !source.strip) throw new Error('Source has no input strip');
+  if (tap === 'print' && source.from !== 'dante') throw new Error('Only a Dante source can print its input strip');
+  if (!STRIP_TAPS.includes(tap)) throw new Error('Unknown strip tap');
+  source.strip.tap = tap;
+  return source.strip;
+}
+
+/** Short human summary of a strip's active sections, for the source row button. */
+export function stripSummaryText(strip) {
+  if (!strip) return '';
+  const tap = strip.tap === 'print' ? 'Print' : 'Monitor';
+  if (strip.bypass) return `${tap} · Bypassed`;
+  const parts = [];
+  if (strip.gate?.enabled) parts.push(strip.gate.mode === 'gate' ? 'Gate' : 'Exp');
+  if (strip.eq?.enabled) {
+    const activeBands = (strip.eq.bands || []).filter(b => !stripBandIsUnity(b)).length;
+    parts.push(activeBands ? `EQ (${activeBands})` : 'EQ');
+  }
+  if (strip.comp?.enabled) parts.push('Comp');
+  return `${tap} · ${parts.length ? parts.join(' · ') : 'Flat'}`;
+}
+
+/** Map a negative gain-reduction reading in dB (0 .. -maxDb) to [0, 1] bar fill. */
+export function grFraction(grDb, maxDb = 30) {
+  if (typeof grDb !== 'number' || !Number.isFinite(grDb) || grDb >= 0) return 0;
+  return Math.min(1, Math.max(0, -grDb / maxDb));
+}
+

@@ -140,3 +140,29 @@ test('sources: live and restart changes are counted apart; an engine without sou
   const wide = withStage(); wide.io.danteRx = 32;
   assert.equal(countChanges(base, wide), 1);
 });
+
+import { defaultStrip } from './strip.mjs';
+
+test('sources: strip parameter and bypass edits are live; add, remove and tap changes need a restart', () => {
+  const base = withStage();
+  base.sources[1].strip = defaultStrip('monitor');
+  const draft = structuredClone(base);
+  // Live edits: bypass, gate, eq, comp params
+  draft.sources[1].strip.bypass = true;
+  draft.sources[1].strip.comp.enabled = true;
+  draft.sources[1].strip.comp.thresholdDb = -18;
+  assert.deepEqual(sourceChanges(base, draft), {live: 1, restart: 0, kinds: ['strip.params']});
+  assert.equal(sourcesNeedRestart(base, draft), false);
+  assert.equal(countChanges(base, draft), 1);
+  // Without stripsEngine, live strip edits fall back to restart
+  assert.deepEqual(sourceChanges(base, draft, {engine: true, stripsEngine: false}), {live: 0, restart: 1, kinds: ['strip.params']});
+  // Changing tap is a shape change -> restart
+  const tapChanged = structuredClone(base);
+  tapChanged.sources[1].strip.tap = 'print';
+  assert.deepEqual(sourceChanges(base, tapChanged), {live: 0, restart: 1, kinds: ['strip.tap']});
+  assert.equal(sourcesNeedRestart(base, tapChanged), true);
+  // Removing a strip -> restart
+  const removed = structuredClone(base);
+  removed.sources[1].strip = null;
+  assert.deepEqual(sourceChanges(base, removed), {live: 0, restart: 1, kinds: ['strip']});
+});

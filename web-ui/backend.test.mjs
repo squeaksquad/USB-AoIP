@@ -1190,3 +1190,23 @@ test('meter taps of any width from 1 to 32: Status draws sixteen, the sources re
   assert.deepEqual(sourceBanks(null), {usb: null, dante: null});
   assert.equal(sourceBanks({taps: {'ravenna-capture': tap(16)}}).dante.length, 16);
 });
+
+import { stripsEngine, presetNeedsStrips, stripsProblem, sourceGrMap } from './backend.mjs';
+import { defaultStrip } from './strip.mjs';
+
+test('stripsEngine, presetNeedsStrips, stripsProblem and sourceGrMap', () => {
+  assert.equal(stripsEngine(null), false);
+  const old = {control: {monitor: {available: true, engine: true, sources: true}, strips: false}};
+  const cur = {control: {monitor: {available: true, engine: true, sources: true}, strips: true}};
+  assert.equal(stripsEngine(cur), true);
+  assert.equal(stripsEngine(old), false);
+  const cfg = createConfig();
+  assert.equal(presetNeedsStrips(cfg), false);
+  cfg.sources[0].strip = defaultStrip('monitor');
+  assert.equal(presetNeedsStrips(cfg), true);
+  assert.equal(stripsProblem(cfg, cur), '');
+  assert.equal(stripsProblem(cfg, null), '');
+  assert.match(stripsProblem(cfg, old), /input DSP strips/i);
+  assert.deepEqual(sourceGrMap({gr: {usb: {gateDb: -3, compDb: -6.5}}}), {usb: {gateDb: -3, compDb: -6.5}});
+  assert.deepEqual(sourceGrMap({taps: {}}), {});
+});

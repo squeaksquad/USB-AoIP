@@ -503,11 +503,43 @@ body.big .cr-cue { grid-template-columns: minmax(0, 1fr) 36px 76px 36px; }
 .cr-cue-name { min-width: 0; padding: 0 8px; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cr-hearing.silent { font-style: italic; }
 
+/* Phase B: Input DSP strips, GR bars & CPU budget bar */
+.src-budget { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 10px; margin: 8px 0; background: var(--bg); border: 1px solid var(--line-strong); border-radius: 8px; font-size: 13px; }
+.src-budget.is-over { border-color: var(--bad); background: rgba(179, 38, 30, .14); }
+.src-budget-label { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.src-budget-bar { flex: 1 1 140px; max-width: 240px; height: 10px; }
+.src-strip-ctl { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.strip-byp-mini[aria-pressed="true"], .strip-bypass-btn[aria-pressed="true"] { border-color: var(--warn); color: var(--warn); }
+.strip-edit-btn[aria-pressed="true"] { background: #1B2F2C; border-color: var(--accent); color: var(--text); }
+.strip-gr { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-variant-numeric: tabular-nums; }
+.gr-bar { position: relative; display: inline-block; width: 42px; height: 8px; background: #1C262B; border: 1px solid var(--line); border-radius: 2px; overflow: hidden; }
+.gr-bar i { position: absolute; inset: 0; background: #E89B3C; transform-origin: right center; transform: scaleX(var(--gr, 0)); will-change: transform; }
+.gr-bar.gate i { background: #5FA8D3; }
+.strip-gr-text { min-width: 44px; text-align: right; }
+.strip-drawer { margin-top: 10px; padding: 10px; background: var(--bg); border: 1px solid var(--line-strong); border-radius: 8px; display: flex; flex-direction: column; gap: 10px; }
+.strip-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.strip-head-left, .strip-head-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.strip-note, .strip-print-note { margin: 0; font-size: 12px; }
+.strip-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr) minmax(0, 1fr); gap: 10px; }
+.strip-card { padding: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; display: flex; flex-direction: column; gap: 8px; }
+.strip-card.is-on { border-color: var(--accent); }
+.strip-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.strip-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 8px; }
+.strip-field { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
+.strip-field select, .strip-field .unit-field { width: 100%; }
+.strip-field .unit-field input { width: 100%; min-width: 0; }
+.strip-eq-list { display: flex; flex-direction: column; gap: 6px; }
+.strip-eq-row { display: grid; grid-template-columns: 38px minmax(88px, 1fr) minmax(66px, .9fr) minmax(66px, .9fr) minmax(56px, .75fr); align-items: center; gap: 6px; }
+.strip-eq-row.is-off { opacity: .6; }
+.strip-eq-row .unit-field input { width: 100%; min-width: 0; }
+.strip-eq-flat { font-size: 11px; text-align: center; }
+
 @media (max-width: 900px) {
   .eq-body { grid-template-columns: minmax(0, 1fr); }
   .eq-display { height: 300px; }
   .eq-node { width: 24px; height: 24px; margin: -12px 0 0 -12px; font-size: 11px; }
   .eq-node.selected { width: 28px; height: 28px; margin: -14px 0 0 -14px; }
+  .strip-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 760px) {
   .topbar { position: static; }
@@ -550,6 +582,9 @@ body.big .cr-cue { grid-template-columns: minmax(0, 1fr) 36px 76px 36px; }
   .cr-src-trim .step, .cr-src-trim .cr-num { min-height: 36px; height: 36px; }
   .cr-src-pick { min-height: 38px; padding: 0 8px; gap: 5px; }
   .src-sub { padding-left: 0; }
+  .strip-eq-row { grid-template-columns: 40px minmax(0, 1fr) minmax(0, 1fr); }
+  .strip-eq-row > :nth-child(4), .strip-eq-row > :nth-child(5) { grid-column: span 1; }
+  .strip-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 600px) {
   .band-chips { grid-template-columns: repeat(8, minmax(0, 1fr)); }

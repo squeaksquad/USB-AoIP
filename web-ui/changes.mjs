@@ -58,7 +58,7 @@ const SOURCE_LIVE_FIELDS = ['levelDb', 'label'];
  * shape against the running preset's), which also says no when the running
  * preset was installed before sources existed.
  */
-export function sourceChanges(base, draft, {engine = true} = {}) {
+export function sourceChanges(base, draft, {engine = true, stripsEngine = true} = {}) {
   const a = Array.isArray(base?.sources) ? base.sources : [], b = Array.isArray(draft?.sources) ? draft.sources : [];
   const out = {live: 0, restart: 0, kinds: []};
   const note = (kind, live) => { out[live && engine ? 'live' : 'restart'] += 1; if (!out.kinds.includes(kind)) out.kinds.push(kind); };
@@ -67,7 +67,20 @@ export function sourceChanges(base, draft, {engine = true} = {}) {
     const old = before.get(source.id);
     if (!old) { note('added', false); continue; }
     const keys = new Set([...Object.keys(old), ...Object.keys(source)]);
-    for (const key of keys) if (key !== 'id' && !same(old[key] ?? null, source[key] ?? null)) note(key, SOURCE_LIVE_FIELDS.includes(key));
+    for (const key of keys) {
+      if (key === 'id') continue;
+      if (key === 'strip') {
+        const sA = old.strip ?? null, sB = source.strip ?? null;
+        if (same(sA, sB)) continue;
+        // Adding/removing a strip or changing its tap changes artifact shape
+        // (restart). Toggling bypass or adjusting gate/EQ/comp params is live!
+        if (!sA || !sB) { note('strip', false); continue; }
+        if (sA.tap !== sB.tap) { note('strip.tap', false); continue; }
+        note('strip.params', Boolean(stripsEngine));
+        continue;
+      }
+      if (!same(old[key] ?? null, source[key] ?? null)) note(key, SOURCE_LIVE_FIELDS.includes(key));
+    }
   }
   for (const source of a) if (!b.some(s => s.id === source.id)) note('removed', false);
   const kept = list => list.filter(source => before.has(source.id) && b.some(s => s.id === source.id)).map(source => source.id);

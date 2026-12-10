@@ -409,8 +409,10 @@ test('Sources tab: a row per source with name, side, layout, channels, level, wh
   assert.match(html, /data-act="src-remove" data-v="stage" +aria-label/);
   assert.match(html, /data-act="src-add" data-v="usb"/);
   assert.match(html, /data-act="src-add" data-v="dante"/);
-  // The input strip is a later phase: nothing of it is drawn.
-  for (const re of [/gate/i, /compressor/i, /threshold/i, /\bstrip\b/i, /budget/i]) assert.doesNotMatch(html, re, `left out: ${re}`);
+  // Each source offers an "Add strip" button when it has no input strip yet, and no drawer is open.
+  assert.match(html, /data-act="strip-add" data-v="usb"/);
+  assert.match(html, /data-act="strip-add" data-v="stage"/);
+  assert.doesNotMatch(html, /class="strip-drawer"/);
 });
 
 test('Sources tab: one source cannot be removed, twelve cannot be added to, a custom map is named', () => {
@@ -438,7 +440,7 @@ test('Sources tab: the loop reminder, the engine warning, what the changes cost,
   assert.match(html, /1 change to the sources needs a restart of audio/);
   // A level alone plays at once.
   const louder = phones(); louder.sources[0].levelDb = -3;
-  assert.match(sourcesView(state(louder, {connected: true, sourcesEngine: true, sourceChanges: sourceChanges(phones(), louder)})), /1 level or name change plays at once/);
+  assert.match(sourcesView(state(louder, {connected: true, sourcesEngine: true, sourceChanges: sourceChanges(phones(), louder)})), /1 live change plays at once/);
   // The engine warning is only for a preset that needs sources, and never while not connected.
   assert.doesNotMatch(sourcesView(state(phones(), {connected: true, sourcesEngine: false})), /src-engine/);
   assert.doesNotMatch(sourcesView(state(config, {sourcesEngine: null})), /src-engine/);
@@ -555,4 +557,49 @@ test('Level safety: the source limit is drawn only for a monitor with sources', 
   assert.match(sf(true), /each stop at \+6\.0 dB/);
   assert.doesNotMatch(sf(false), /sf-src-max/);
   noInline(sf(true), 'safety with sources');
+});
+
+import { addStripToSource, setStripTap } from './strip.mjs';
+
+test('Sources tab: input strip controls, expanded Gate/EQ/Comp drawer, GR bars, budget meter and engine warning', () => {
+  const cfg = withSources();
+  addStripToSource(cfg, 'stage', 'monitor');
+  cfg.sources[1].strip.gate.enabled = true;
+  cfg.sources[1].strip.eq.enabled = true;
+  cfg.sources[1].strip.eq.bands[0].enabled = true; // highPass
+  cfg.sources[1].strip.eq.bands[3].type = 'lowPass';
+  cfg.sources[1].strip.eq.bands[3].enabled = true;
+  cfg.sources[1].strip.comp.enabled = true;
+  setStripTap(cfg, 'stage', 'print');
+
+  const html = sourcesView(state(cfg, {
+    connected: true,
+    sourcesEngine: true,
+    stripsEngine: false,
+    openStrip: 'stage',
+    sampleRate: 48000,
+    sourceChanges: sourceChanges(phones(), cfg, {engine: true, stripsEngine: false}),
+  }));
+  noInline(html, 'sources with open strip drawer');
+
+  // Engine warning when connected to a Pi without strips support
+  assert.match(html, /class="banner warn src-strips-engine"/);
+  // Budget meter bar is rendered without inline styles
+  assert.match(html, /class="src-budget"/);
+  assert.match(html, /<meter class="src-budget-bar"/);
+  assert.match(html, /\/ 150 µs\/ms/);
+  // Per-source strip controls + GR bars
+  assert.match(html, /data-act="strip-open" data-v="stage" aria-pressed="true"/);
+  assert.match(html, /data-act="strip-bypass" data-v="stage" aria-pressed="false"/);
+  assert.match(html, /id="srcgrg-stage"/);
+  assert.match(html, /id="srcgrc-stage"/);
+  assert.match(html, /id="srcgrt-stage"/);
+  // Expanded drawer: print tap warning, Gate, 4-band EQ (HPF/LPF show 12 dB/oct), Compressor
+  assert.match(html, /class="strip-drawer"/);
+  assert.match(html, /Processes Dante RX before both USB recording and Control Room monitoring/);
+  assert.match(html, /data-f="strip\.gate\.thresholdDb" data-i="stage"/);
+  assert.match(html, /data-f="strip\.eq\.type" data-i="stage,0"/);
+  assert.match(html, /12 dB\/oct/);
+  assert.match(html, /data-f="strip\.comp\.ratio" data-i="stage"/);
+  assert.match(html, /data-act="strip-remove" data-v="stage"/);
 });

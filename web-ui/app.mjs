@@ -10,7 +10,7 @@ import { resetBand } from './reset-band.mjs';
 import { getBus, applyBusLayout, setHeadphoneMode, setHeadphonePair, setHeadphoneMatrix, createHeadphoneBus, removeBus, setBusEqLink, setBusOutputs, speakerGroupSourceIds, addSpeakerSet, speakerSetSize, subShareChoices } from './buses.mjs';
 import { resetEq, setEqBypass, mirrorLinkedEq, exportEq, importEq } from './eq-tools.mjs';
 import { polarityNote } from './crossover-notes.mjs';
-import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, deviceModeLabel, formatRate, deviceName, fetchLogs, systemFacts, browserStore, piStore, POLL_MS, requestProfile, fetchApplyStatus, applyFinished, applyLine, applyStepLabel, profileChoices, APPLY_POLL_MS, compileDraft, compileOtherRates, runningRate, monitorEngine, presetSummary, requestPreset, removePreset, userPresets, fetchMeters, METER_POLL_MS, liveState, requestLive, requestCommit, awaitReceipt, requestShutdown, requestReboot, requestRestartAudio, requestRestartClock, requestPtpTimestamps, requestBundle, requestPassword, fetchSupportBundle, stackTerms, statusCards, meterRows, preFaderBank, fetchMonitor, postMonitor, requestMonitorLimits, requestMonitorReference, sourcesEngine, sourcesProblem, sourceBanks } from './backend.mjs';
+import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, deviceModeLabel, formatRate, deviceName, fetchLogs, systemFacts, browserStore, piStore, POLL_MS, requestProfile, fetchApplyStatus, applyFinished, applyLine, applyStepLabel, profileChoices, APPLY_POLL_MS, compileDraft, compileOtherRates, runningRate, monitorEngine, presetSummary, requestPreset, removePreset, userPresets, fetchMeters, METER_POLL_MS, liveState, requestLive, requestCommit, awaitReceipt, requestShutdown, requestReboot, requestRestartAudio, requestRestartClock, requestPtpTimestamps, requestBundle, requestPassword, fetchSupportBundle, stackTerms, statusCards, meterRows, preFaderBank, fetchMonitor, postMonitor, requestMonitorLimits, requestMonitorReference, sourcesEngine, sourcesProblem, stripsEngine, stripsProblem, sourceBanks, sourceGrMap } from './backend.mjs';
 import { confirmDialog, passwordProblem, actionNote, bundlePath, BUNDLE_FILE } from './actions.mjs';
 import { reduceMonitor, Overlay, patchKeys, monitorValues, MonitorSender, setPatch, patchKey, soloPress, mutePress, setLabels, controlRoom, safetyNotes, clampLevel, clampTrim, clampMax,
   monitorOffered, monitorKind, readGroups, saveGroups, addGroup, removeGroup, peakText, dbWords, ledRing, knobAngle, stateLine,
@@ -24,6 +24,7 @@ import { delaysFromDistances, parseDistance } from './align.mjs';
 import { MeterHold, levelPercent, FLOOR_DB } from './meter-hold.mjs';
 import { countChanges, changeBar, sourceChanges } from './changes.mjs';
 import { addSource, removeSource, setSourceLayout, setSourceFrom, setSourceOffered, sourcePeakDb, sourceReadout, SOURCE_LIMITS } from './sources.mjs';
+import { defaultStrip, addStripToSource, removeStripFromSource, setStripTap, grFraction } from './strip.mjs';
 import { sourcesView } from './view-sources.mjs';
 import { readPrefs, savePrefs } from './prefs.mjs';
 import { presetSlug, storeName, nameProblem, presetRows } from './presets.mjs';
@@ -63,6 +64,7 @@ let align = {open: false, unit: 'm', text: [], preview: null, error: '', note: '
 let confirmResetAll = false, setDetail = null, chooser = null, exportState = null;
 // Processor > Speakers & headphones: the Add speaker set form while open.
 let addSet = null;
+let openStrip = null;
 let route = {row: null, col: null};
 let prefs = readPrefs();
 let logService = 'all', logQuery = '', logBusy = false;
@@ -87,6 +89,7 @@ let preShown = null;
 // their taps: the Sources tab's and the Control Room's per-source meters.
 const srcHolds = {usb: new MeterHold(32), dante: new MeterHold(32)};
 let srcShown = null;
+let srcGr = {};
 // A change to the device in progress: the last status seen and the poll that follows it.
 let applyStatus = null, applyBusy = false, applyPoll = null, shutdownRequested = false;
 // A reboot asked for from here: the page says so until the device answers again.
@@ -193,6 +196,7 @@ const monitorFlag = () => monitorEngine(health);
 // engine that takes it. A preset with sources of its own is refused in words
 // (sourcesProblem) before it reaches an engine that would refuse the file.
 const sourcesFlag = () => sourcesEngine(health);
+const stripsFlag = () => stripsEngine(health);
 
 let liveCompileTimer = null, liveCompileSeq = 0;
 
@@ -213,7 +217,7 @@ function scheduleLive() {
     if (!health || !operatorRole(role) || seq !== liveCompileSeq) return;
     if (gate(liveState(health, null)).state !== 'live') { liveQueue.cancel(); return; }
     let compiled;
-    const problem = sourcesProblem(config, health);
+    const problem = sourcesProblem(config, health) || stripsProblem(config, health);
     if (problem) { liveQueue.cancel(); liveLine = `Not sent to the device: ${problem}`; renderBar(); return; }
     // At the rate the engine runs: an artifact for another rate is refused by it.
     // A preset installed before sources keeps its shape, so its edits stay live (preferShape).
@@ -376,7 +380,7 @@ function began() { applyStatus = {current: null, pending: true, inFlight: false}
 
 /** Install the draft on the device under a name and restart audio on it. */
 async function applyDraft({saveAs = false} = {}) {
-  const problem = sourcesProblem(config, health);
+  const problem = sourcesProblem(config, health) || stripsProblem(config, health);
   if (problem) { toast(problem); return; }
   const taken = Object.keys(presetStore.cache || {});
   const own = !saveAs && !fresh ? storeName(config.name) : null;
@@ -475,7 +479,7 @@ async function runPreset(kind, name) {
   if (row && !row.installed) {
     try { document = normalise(parsePreset(JSON.stringify(presetStore.cache[name]))); compiled = await compileDraft(document, undefined, {monitor: monitorFlag(), sources: sourcesFlag()}); }
     catch (e) { toast(`${name} cannot be built: ${e.message}`); return; }
-    const problem = sourcesProblem(document, health);
+    const problem = sourcesProblem(document, health) || stripsProblem(document, health);
     if (problem) { toast(problem); return; }
   }
   const text = compiled ? presetSummary(compiled, name, health)
@@ -758,7 +762,10 @@ function viewState() {
   const mainSubs = main ? main.outputIds.filter(i => config.outputs[i].role === 'sub').length : 0;
   return {
     addSet, addSetLayouts: addSet ? addSetLayouts() : [], mainSubs, setsSwitchable: !health || monitorFlag(),
-    sourcesEngine: health ? sourcesFlag() : null, sourceChanges: sourceChanges(baseline, config, {engine: (!health || sourcesFlag()) && effectiveLive()?.state !== 'needs-apply'}),
+    sourcesEngine: health ? sourcesFlag() : null,
+    stripsEngine: health ? stripsFlag() : null,
+    openStrip,
+    sourceChanges: sourceChanges(baseline, config, {engine: (!health || sourcesFlag()) && effectiveLive()?.state !== 'needs-apply', stripsEngine: !health || stripsFlag()}),
     chooserNotes: chooser?.mode === 'layout' ? chooserNotes(chooser.layoutId) : [],
     config, health, connected: Boolean(health), dante: health?.stack === 'dante', changes: changes(), rate: runningRate(health),
     cards: statusCards(health), rows: meterRows(meterBody), meterNote: meterNote(),
@@ -1494,8 +1501,33 @@ function buildSourcesMeterCache() {
     tab: 'sources',
     items: config.sources.map(source => ({id: source.id, from: source.from, first: source.first, width: source.width, levelDb: source.levelDb,
       el: document.getElementById(`srcm-${source.id}`), textEl: document.getElementById(`srcp-${source.id}`),
+      grGateEl: document.getElementById(`srcgrg-${source.id}`), grCompEl: document.getElementById(`srcgrc-${source.id}`),
+      grTextEl: document.getElementById(`srcgrt-${source.id}`),
+      grGate: null, grComp: null, grText: null,
       text: null, over: null, level: null, hold: null, held: null, noData: null})),
   };
+}
+
+function patchSourceGr(entry) {
+  if (!entry.grGateEl && !entry.grCompEl) return;
+  const reading = srcGr?.[entry.id];
+  const gDb = reading ? reading.gateDb : 0;
+  const cDb = reading ? reading.compDb : 0;
+  const gFrac = grFraction(gDb);
+  const cFrac = grFraction(cDb);
+  if (entry.grGateEl && entry.grGate !== gFrac) {
+    entry.grGate = gFrac;
+    entry.grGateEl.style.setProperty('--gr', gFrac.toFixed(3));
+  }
+  if (entry.grCompEl && entry.grComp !== cFrac) {
+    entry.grComp = cFrac;
+    entry.grCompEl.style.setProperty('--gr', cFrac.toFixed(3));
+  }
+  if (entry.grTextEl) {
+    const worst = Math.min(gDb, cDb, 0);
+    const label = worst < -0.05 ? `${worst.toFixed(1)} dB` : '0.0 dB';
+    if (entry.grText !== label) { entry.grText = label; entry.grTextEl.textContent = label; }
+  }
 }
 
 function buildOutputsMeterCache() {
@@ -1542,7 +1574,10 @@ function drawMeters(force = false) {
     for (let i = 0; i < CHANNELS; i += 1) patchMeter(meterCache.items[i], bank?.[i] || null, !bank, 'clip');
   } else if (tab === 'processor' && ptab === 'sources' && !chooser && health) {
     if (meterCache?.tab !== 'sources') meterCache = buildSourcesMeterCache();
-    for (const entry of meterCache.items) patchSourceMeter(entry, entry.levelDb);
+    for (const entry of meterCache.items) {
+      patchSourceMeter(entry, entry.levelDb);
+      patchSourceGr(entry);
+    }
   }
 }
 
@@ -1562,6 +1597,7 @@ async function pollMeters() {
       const sides = sourceBanks(body);
       srcShown = {usb: sides.usb ? srcHolds.usb.update(sides.usb, now).slice(0, sides.usb.length) : null,
         dante: sides.dante ? srcHolds.dante.update(sides.dante, now).slice(0, sides.dante.length) : null};
+      srcGr = sourceGrMap(body);
       const pre = preFaderBank(body);
       const hadPre = Boolean(preShown);
       preShown = pre ? preHold.update(pre, now) : null;
@@ -1738,6 +1774,26 @@ function setField(f, i, text) {
       case 'src.first': c.sources.find(s => s.id === i).first = Number(text); return null;
       case 'src.from': return setSourceFrom(c, i, text);
       case 'src.layout': return setSourceLayout(c, i, text);
+      case 'strip.tap': return setStripTap(c, i, text);
+      case 'strip.gate.mode': c.sources.find(s => s.id === i).strip.gate.mode = text; return null;
+      case 'strip.gate.detector': c.sources.find(s => s.id === i).strip.gate.detector = text; return null;
+      case 'strip.gate.thresholdDb': c.sources.find(s => s.id === i).strip.gate.thresholdDb = number(text, 'Gate threshold'); return null;
+      case 'strip.gate.ratio': c.sources.find(s => s.id === i).strip.gate.ratio = number(text, 'Gate ratio'); return null;
+      case 'strip.gate.rangeDb': c.sources.find(s => s.id === i).strip.gate.rangeDb = number(text, 'Gate range'); return null;
+      case 'strip.gate.attackMs': c.sources.find(s => s.id === i).strip.gate.attackMs = number(text, 'Gate attack'); return null;
+      case 'strip.gate.holdMs': c.sources.find(s => s.id === i).strip.gate.holdMs = number(text, 'Gate hold'); return null;
+      case 'strip.gate.releaseMs': c.sources.find(s => s.id === i).strip.gate.releaseMs = number(text, 'Gate release'); return null;
+      case 'strip.eq.type': { const [sid, bi] = i.split(','); c.sources.find(s => s.id === sid).strip.eq.bands[Number(bi)].type = text; return null; }
+      case 'strip.eq.frequency': { const [sid, bi] = i.split(','); c.sources.find(s => s.id === sid).strip.eq.bands[Number(bi)].frequency = number(text, 'Frequency'); return null; }
+      case 'strip.eq.gainDb': { const [sid, bi] = i.split(','); c.sources.find(s => s.id === sid).strip.eq.bands[Number(bi)].gainDb = number(text, 'Gain'); return null; }
+      case 'strip.eq.q': { const [sid, bi] = i.split(','); c.sources.find(s => s.id === sid).strip.eq.bands[Number(bi)].q = number(text, 'Q'); return null; }
+      case 'strip.comp.detector': c.sources.find(s => s.id === i).strip.comp.detector = text; return null;
+      case 'strip.comp.thresholdDb': c.sources.find(s => s.id === i).strip.comp.thresholdDb = number(text, 'Comp threshold'); return null;
+      case 'strip.comp.ratio': c.sources.find(s => s.id === i).strip.comp.ratio = number(text, 'Comp ratio'); return null;
+      case 'strip.comp.kneeDb': c.sources.find(s => s.id === i).strip.comp.kneeDb = number(text, 'Comp knee'); return null;
+      case 'strip.comp.attackMs': c.sources.find(s => s.id === i).strip.comp.attackMs = number(text, 'Comp attack'); return null;
+      case 'strip.comp.releaseMs': c.sources.find(s => s.id === i).strip.comp.releaseMs = number(text, 'Comp release'); return null;
+      case 'strip.comp.makeupDb': c.sources.find(s => s.id === i).strip.comp.makeupDb = number(text, 'Comp makeup'); return null;
       case 'band.frequency': case 'band.gainDb': case 'band.q': c.outputs[eqOpen].bands[Number(i)][f.slice(5)] = number(text, 'Band'); return mirrorLinkedEq(c, eqOpen);
       case 'bass.xover': return applyCrossover(c, mains(c), number(text, 'Crossover'));
       case 'lfe.lowpassHz': c.lfe.lowpassHz = number(text, 'LFE low-pass'); return null;
@@ -1854,10 +1910,20 @@ function act(name, v, i) {
     }
     // Sources
     case 'src-add': edit(d => { addSource(d, {from: v === 'dante' ? 'dante' : 'usb', layout: '2.0'}); }); return;
-    case 'src-remove': edit(d => removeSource(d, v)); return;
+    case 'src-remove': if (openStrip === v) openStrip = null; edit(d => removeSource(d, v)); return;
     case 'src-offer': { const [id, busId] = v.split(','); edit(d => { const s = d.sources.find(x => x.id === id); return setSourceOffered(d, id, busId, !(s.offered === null || s.offered.includes(busId))); }); return; }
     case 'src-offer-all': edit(d => { d.sources.find(s => s.id === v).offered = null; }); return;
     case 'src-level-step': { const [id, direction] = v.split(','); const s = c.sources.find(x => x.id === id); if (s) setField('src.levelDb', id, String(Math.max(SOURCE_LIMITS.levelDb[0], Math.min(SOURCE_LIMITS.levelDb[1], Math.round((s.levelDb + Number(direction) * 0.5) * 10) / 10)))); return; }
+    // Input strips (Phase B)
+    case 'strip-add': edit(d => { addStripToSource(d, v, 'monitor'); }); openStrip = v; render(); return;
+    case 'strip-remove': if (openStrip === v) openStrip = null; edit(d => removeStripFromSource(d, v)); return;
+    case 'strip-open': openStrip = openStrip === v ? null : v; render(); return;
+    case 'strip-bypass': edit(d => { const s = d.sources.find(x => x.id === v); if (s?.strip) s.strip.bypass = !s.strip.bypass; }); return;
+    case 'strip-reset': edit(d => { const s = d.sources.find(x => x.id === v); if (s?.strip) s.strip = defaultStrip(s.strip.tap); }); return;
+    case 'strip-gate-en': edit(d => { const s = d.sources.find(x => x.id === v); if (s?.strip) s.strip.gate.enabled = !s.strip.gate.enabled; }); return;
+    case 'strip-eq-en': edit(d => { const s = d.sources.find(x => x.id === v); if (s?.strip) s.strip.eq.enabled = !s.strip.eq.enabled; }); return;
+    case 'strip-band-en': { const [sid, bi] = v.split(','); edit(d => { const s = d.sources.find(x => x.id === sid); if (s?.strip) s.strip.eq.bands[Number(bi)].enabled = !s.strip.eq.bands[Number(bi)].enabled; }); return; }
+    case 'strip-comp-en': edit(d => { const s = d.sources.find(x => x.id === v); if (s?.strip) s.strip.comp.enabled = !s.strip.comp.enabled; }); return;
     // Bass management
     case 'bass-toggle': edit(d => { d.bassEnabled = !d.bassEnabled; }); return;
     case 'bass-hp': edit(d => { d.inputs[Number(v)].crossover = !d.inputs[Number(v)].crossover; }); return;

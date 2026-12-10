@@ -371,7 +371,7 @@ EOF
     case "$f" in *.test.mjs) continue ;; esac
     put_raw 644 "web-ui/$(basename "$f")" "$WORK_DIR/web-ui/$(basename "$f")"
   done
-  for f in compile bridge-artifact coefficients; do
+  for f in compile bridge-artifact coefficients budget; do
     put_raw 644 dsp-compiler/$f.mjs "$WORK_DIR/web-ui/compiler/$f.mjs"
   done
 

@@ -3,9 +3,14 @@ import assert from 'node:assert/strict';
 import {
   defaultStrip, normalizeStrip, validateStripSchema,
   stripBandResponseDb, stripEqResponseDb, stripBandIsUnity,
-  STRIP_BAND_TYPES, STRIP_LIMITS,
+  STRIP_BAND_TYPES, STRIP_LIMITS, STRIP_BUDGET_MODEL,
+  estimateConfigBudget, addStripToSource, removeStripFromSource,
+  setStripTap, stripSummaryText, grFraction,
 } from './strip.mjs';
 import { bandBiquad, cascadeResponseDb } from '../dsp-compiler/coefficients.mjs';
+import { CPU_MODEL } from '../dsp-compiler/budget.mjs';
+import { createConfig } from './model.mjs';
+import { addSource } from './sources.mjs';
 
 test('defaultStrip validates for both monitor and print (Dante)', () => {
   const fail = msg => { throw new Error(msg); };
@@ -83,4 +88,46 @@ test('stripBandResponseDb matches coefficients.mjs bandBiquad across all 5 band 
   const expected = stripBandResponseDb(bands[0], 1000, rate) + stripBandResponseDb(bands[3], 1000, rate) + stripBandResponseDb(bands[2], 1000, rate);
   assert.ok(Math.abs(combined - expected) < 1e-9);
   assert.equal(stripEqResponseDb({...eq, enabled: false}, 1000, rate), 0);
+});
+
+test('STRIP_BUDGET_MODEL matches dsp-compiler CPU_MODEL exactly', () => {
+  for (const key of ['baseUs48k', 'biquadUs48k', 'sourceRowUs48k', 'stripFixedUs48k', 'stripChUs48k', 'printChExtraUs48k', 'ceilingUs']) {
+    assert.equal(STRIP_BUDGET_MODEL[key], CPU_MODEL[key], `mismatch on ${key}`);
+  }
+});
+
+test('strip mutation helpers, summary text, GR fraction and budget estimation', () => {
+  const cfg = createConfig();
+  addSource(cfg, {id: 'stage', label: 'Stage', from: 'dante', layout: '2.0', first: 8});
+  const s = addStripToSource(cfg, 'stage', 'monitor');
+  assert.ok(s && cfg.sources[1].strip === s);
+  setStripTap(cfg, 'stage', 'print');
+  assert.equal(cfg.sources[1].strip.tap, 'print');
+  // USB sources cannot be switched to print tap.
+  addStripToSource(cfg, 'usb', 'monitor');
+  assert.throws(() => setStripTap(cfg, 'usb', 'print'), /only a Dante source/i);
+  assert.equal(cfg.sources[0].strip.tap, 'monitor');
+
+  assert.equal(stripSummaryText(cfg.sources[1].strip), 'Print · Flat');
+  cfg.sources[1].strip.gate.enabled = true;
+  cfg.sources[1].strip.gate.mode = 'gate';
+  cfg.sources[1].strip.eq.enabled = true;
+  cfg.sources[1].strip.eq.bands[0].enabled = true;
+  cfg.sources[1].strip.comp.enabled = true;
+  assert.equal(stripSummaryText(cfg.sources[1].strip), 'Print · Gate · EQ (1) · Comp');
+  cfg.sources[1].strip.bypass = true;
+  assert.equal(stripSummaryText(cfg.sources[1].strip), 'Print · Bypassed');
+
+  assert.equal(grFraction(0), 0);
+  assert.equal(grFraction(-15), 0.5);
+  assert.equal(grFraction(-40), 1);
+
+  const b48 = estimateConfigBudget(cfg, 48000);
+  const b96 = estimateConfigBudget(cfg, 96000);
+  assert.equal(b48.stripCount, 2);
+  assert.equal(b48.overBudget, false);
+  assert.ok(b96.totalUs > b48.totalUs * 1.9);
+
+  removeStripFromSource(cfg, 'stage');
+  assert.equal(cfg.sources[1].strip, null);
 });
