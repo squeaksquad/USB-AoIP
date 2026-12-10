@@ -173,9 +173,9 @@ public:
             slot.frames_acc = 0;
             slot.min_gate_db = 0.0;
             slot.min_comp_db = 0.0;
-            slot.pub_seq = 0;
-            slot.pub_gate_db = 0.0;
-            slot.pub_comp_db = 0.0;
+            slot.pub_seq.store(0, std::memory_order_relaxed);
+            slot.pub_gate_db.store(0.0, std::memory_order_relaxed);
+            slot.pub_comp_db.store(0.0, std::memory_order_relaxed);
             slot.version.store(0, std::memory_order_relaxed);
             slot.seq_atomic.store(0, std::memory_order_relaxed);
             if (specs[i].tap == StripTap::monitor) {
@@ -197,8 +197,13 @@ public:
         for (int attempt = 0; attempt < 8; ++attempt) {
             const std::uint64_t v1 = slot.version.load(std::memory_order_acquire);
             if ((v1 & 1U) != 0U) continue;
-            const GrSnapshot copy{slot.pub_seq, slot.pub_gate_db, slot.pub_comp_db};
-            const std::uint64_t v2 = slot.version.load(std::memory_order_acquire);
+            const GrSnapshot copy{
+                slot.pub_seq.load(std::memory_order_relaxed),
+                slot.pub_gate_db.load(std::memory_order_relaxed),
+                slot.pub_comp_db.load(std::memory_order_relaxed),
+            };
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const std::uint64_t v2 = slot.version.load(std::memory_order_relaxed);
             if (v1 == v2) {
                 out = copy;
                 return copy.sequence > 0;
@@ -237,9 +242,9 @@ private:
         double min_gate_db{0.0};
         double min_comp_db{0.0};
         alignas(64) std::atomic<std::uint64_t> version{0};
-        std::uint64_t pub_seq{0};
-        double pub_gate_db{0.0};
-        double pub_comp_db{0.0};
+        std::atomic<std::uint64_t> pub_seq{0};
+        std::atomic<double> pub_gate_db{0.0};
+        std::atomic<double> pub_comp_db{0.0};
         std::atomic<std::uint64_t> seq_atomic{0};
     };
 
@@ -251,12 +256,14 @@ private:
         slot.frames_acc += frames;
         if (slot.frames_acc >= gr_window_frames_) {
             const std::uint64_t v = slot.version.load(std::memory_order_relaxed);
-            slot.version.store(v + 1U, std::memory_order_release);
-            ++slot.pub_seq;
-            slot.pub_gate_db = slot.min_gate_db;
-            slot.pub_comp_db = slot.min_comp_db;
+            slot.version.store(v + 1U, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_release);
+            const std::uint64_t next_seq = slot.pub_seq.load(std::memory_order_relaxed) + 1U;
+            slot.pub_seq.store(next_seq, std::memory_order_relaxed);
+            slot.pub_gate_db.store(slot.min_gate_db, std::memory_order_relaxed);
+            slot.pub_comp_db.store(slot.min_comp_db, std::memory_order_relaxed);
             slot.version.store(v + 2U, std::memory_order_release);
-            slot.seq_atomic.store(slot.pub_seq, std::memory_order_release);
+            slot.seq_atomic.store(next_seq, std::memory_order_release);
             slot.frames_acc = 0;
             slot.min_gate_db = 0.0;
             slot.min_comp_db = 0.0;

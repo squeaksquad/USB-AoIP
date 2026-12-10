@@ -1915,7 +1915,7 @@ function act(name, v, i) {
     case 'src-offer-all': edit(d => { d.sources.find(s => s.id === v).offered = null; }); return;
     case 'src-level-step': { const [id, direction] = v.split(','); const s = c.sources.find(x => x.id === id); if (s) setField('src.levelDb', id, String(Math.max(SOURCE_LIMITS.levelDb[0], Math.min(SOURCE_LIMITS.levelDb[1], Math.round((s.levelDb + Number(direction) * 0.5) * 10) / 10)))); return; }
     // Input strips (Phase B)
-    case 'strip-add': edit(d => { addStripToSource(d, v, 'monitor'); }); openStrip = v; render(); return;
+    case 'strip-add': if (edit(d => { addStripToSource(d, v, 'monitor'); })) { openStrip = v; render(); } return;
     case 'strip-remove': if (openStrip === v) openStrip = null; edit(d => removeStripFromSource(d, v)); return;
     case 'strip-open': openStrip = openStrip === v ? null : v; render(); return;
     case 'strip-bypass': edit(d => { const s = d.sources.find(x => x.id === v); if (s?.strip) s.strip.bypass = !s.strip.bypass; }); return;

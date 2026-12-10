@@ -130,7 +130,7 @@ private:
             }
             if (!stage_published_) {
                 if (!stage_.publish(*pending_, reason)) {
-                    if (reason == "previous update not yet taken") return {};
+                    if (reason == "previous update not yet taken" || reason == "previous strip publish not yet taken") return {};
                     ++refused_;
                     write_status(pending_sha_, "refused", reason);
                     pending_.reset();
@@ -161,7 +161,7 @@ private:
             pending_.reset();
             return {Outcome::applied, last_sha_, ""};
         }
-        if (reason == "previous update not yet taken") return {};
+        if (reason == "previous update not yet taken" || reason == "previous strip publish not yet taken") return {};
         ++refused_;
         write_status(pending_sha_, "refused", reason);
         pending_.reset();

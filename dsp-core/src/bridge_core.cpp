@@ -1106,7 +1106,11 @@ bool DspStage::publish(const DspStage& other, std::string& reason) noexcept {
         return false;
     }
     if (!monitor_strips_.empty()) {
-        if (!monitor_strips_.publish(other.monitor_strips_, reason)) {
+        std::string strip_reason;
+        if (!monitor_strips_.publish(other.monitor_strips_, strip_reason)) {
+            reason = (strip_reason == "previous strip publish not yet taken")
+                ? "previous update not yet taken"
+                : strip_reason;
             return false;
         }
     }
@@ -1127,8 +1131,8 @@ bool DspStage::publish(const DspStage& other, std::string& reason) noexcept {
     inactive.output_delay = from.output_delay;
     delay_samples_ = static_cast<std::size_t>(
         *std::max_element(from.output_delay.begin(), from.output_delay.end()));
-    published_.store(published + 1, std::memory_order_relaxed);
     active_.store(1 - active, std::memory_order_release);
+    published_.store(published + 1, std::memory_order_release);
     reason.clear();
     return true;
 }
@@ -1587,10 +1591,11 @@ void DspStage::run(const float* const input, const std::size_t in_channels, floa
     // Bank A monitor-tap strips take any newly published live strip parameters
     // before the frames == 0 short-circuit so idle takes still advance generation.
     if (!monitor_strips_.empty()) monitor_strips_.take_params();
-    // One acquire per block: this block runs on one set throughout. The
-    // publish count is read after the index so the value seen is at least
-    // the one that went with this set; recording it releases the other set
-    // back to the control thread.
+    // Read `published_` (acquire) before `active_` (acquire) matching the
+    // publisher's `active_` then `published_` release order, so observing a
+    // new generation guarantees `active_` and `sets_[active]` are visible, and
+    // `seen_` is never advanced ahead of `active_`.
+    const std::uint64_t published = published_.load(std::memory_order_acquire);
     const unsigned active = active_.load(std::memory_order_acquire);
     const Coefficients& c = sets_[active];
     // A new set: give its newly running sections their history, from the old
@@ -1611,7 +1616,6 @@ void DspStage::run(const float* const input, const std::size_t in_channels, floa
     }
     // Stored only when it changes: an unchanged count needs no release, and an
     // idle store would still take the line from the control thread.
-    const std::uint64_t published = published_.load(std::memory_order_relaxed);
     if (published != last_seen_) {
         last_seen_ = published;
         seen_.store(published, std::memory_order_release);

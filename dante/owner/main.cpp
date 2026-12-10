@@ -205,6 +205,8 @@ constexpr std::int64_t kTickNs = 1000000;          // the loop's grid while no g
 constexpr snd_pcm_uframes_t kResyncMargin = 16;    // the clock moves 4 to 5 frames during a forward (RESULTS.md)
 constexpr std::int64_t kPacketFrames = 32;         // the transmit thread reads this far ahead of the clock
 constexpr std::size_t kScratchFrames = 1024;
+static_assert(kScratchFrames <= usb16x16::StripBank::kMaxBlockFrames,
+              "kScratchFrames must not exceed StripBank::kMaxBlockFrames");
 constexpr unsigned kIdleWakes = 100;               // wakes without movement before a direction counts as stopped
 
 // --idle-phase: the first tick after `now` of the grid that passes through `anchor + phase` every

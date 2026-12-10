@@ -557,6 +557,7 @@ body.big .cr-cue { grid-template-columns: minmax(0, 1fr) 36px 76px 36px; }
   .set-head { display: none; }
   .set-row .toolbar { grid-column: 1 / -1; justify-content: flex-start; }
   .row-head.split { flex-wrap: wrap; }
+  .src-budget-label { white-space: normal; }
   .facts { grid-template-columns: minmax(0, 1fr); }
   .facts > div { grid-template-columns: 130px minmax(0, 1fr); }
 }

@@ -231,8 +231,8 @@ bool StripBank::publish(const StripBank& other, std::string& reason) noexcept {
     const unsigned next = 1U - cur;
     const unsigned other_cur = other.active_.load(std::memory_order_acquire);
     sets_[next] = other.sets_[other_cur];
-    published_.store(pub + 1, std::memory_order_release);
     active_.store(next, std::memory_order_release);
+    published_.store(pub + 1, std::memory_order_release);
     return true;
 }
 
@@ -251,8 +251,8 @@ bool StripBank::publish_params(const std::vector<StripParams>& params, std::stri
     for (std::size_t i = 0; i < specs_.size(); ++i) {
         sets_[next][i] = compile_params(params[i]);
     }
-    published_.store(pub + 1, std::memory_order_release);
     active_.store(next, std::memory_order_release);
+    published_.store(pub + 1, std::memory_order_release);
     return true;
 }
 
@@ -320,21 +320,24 @@ void StripBank::apply_set_transition(const std::size_t i, const CompiledParams& 
 
 void StripBank::take_params() noexcept {
     if (specs_.empty()) return;
-    const unsigned idx = active_.load(std::memory_order_acquire);
+    // Load `published_` (acquire) before `active_` (acquire) matching the
+    // publisher's `active_` then `published_` release order, so seeing a new
+    // generation guarantees `active_` and `sets_[idx]` are already visible.
     const std::uint64_t pub = published_.load(std::memory_order_acquire);
-    if (pub != last_seen_) {
+    const unsigned idx = active_.load(std::memory_order_acquire);
+    if (pub != last_seen_ || idx != taken_) {
         taken_ = idx;
-        last_seen_ = pub;
-        seen_.store(pub, std::memory_order_release);
         for (std::size_t i = 0; i < specs_.size(); ++i) {
             apply_set_transition(i, sets_[taken_][i]);
         }
+        last_seen_ = pub;
+        seen_.store(pub, std::memory_order_release);
     }
 }
 
 void StripBank::reset() noexcept {
-    const unsigned idx = active_.load(std::memory_order_acquire);
     const std::uint64_t pub = published_.load(std::memory_order_acquire);
+    const unsigned idx = active_.load(std::memory_order_acquire);
     taken_ = idx;
     last_seen_ = pub;
     seen_.store(pub, std::memory_order_release);
