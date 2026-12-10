@@ -30,6 +30,10 @@ const usage = `usage: usb16x16-dsp-compile PRESET.json [options]
                           the artifact names it and the Pi refuses it at any other
       --no-monitor        leave the monitor section (sets, labels, fold-downs)
                           out of the bridge artifact, as before it existed
+      --sources           write the monitor section as version 2 (with the
+                          preset's sources) even for a preset whose only
+                          source is the default one; a preset with other
+                          sources, or Dante widths other than 16, gets it anyway
 `;
 
 function parseArgs(argv) {
@@ -57,6 +61,7 @@ function parseArgs(argv) {
     else if (arg === '--chunksize') options.chunksize = Number(take());
     else if (arg === '--rate') options.rate = Number(take());
     else if (arg === '--no-monitor') options.monitor = false;
+    else if (arg === '--sources') options.sources = true;
     else if (arg.startsWith('-')) throw new Error(`Unknown option ${arg}`);
     else rest.push(arg);
   }
@@ -89,7 +94,7 @@ function main() {
   }
 
   let result;
-  try { result = compile(preset, devices, {shape: options.shape, monitor: options.monitor}); }
+  try { result = compile(preset, devices, {shape: options.shape, monitor: options.monitor, sources: Boolean(options.sources)}); }
   catch (error) { process.stderr.write(`Could not compile: ${error.message}\n`); return 4; }
 
   const header = [

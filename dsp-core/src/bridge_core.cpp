@@ -179,8 +179,23 @@ MonitorSection read_monitor_section(ArtifactReader& reader, const std::size_t ex
 
     text = "monitor " + reader.rest_of_line();
     words = split_words(text);
-    if (words.size() != 2 || words[1] != "1") throw refuse("unsupported monitor version");
+    if (words.size() != 2 || (words[1] != "1" && words[1] != "2")) throw refuse("unsupported monitor version");
+    const bool v2 = words[1] == "2";
+    topology.version = v2 ? 2U : 1U;
     shape();
+    if (v2) {
+        next("inputs");
+        if (words.size() != 7 || words[0] != "inputs" || words[1] != "usb" || words[3] != "net" || words[5] != "ext") {
+            throw refuse("expected 'inputs usb U net R ext E'");
+        }
+        topology.inputs_usb = number(2, kUsbChannels, "usb inputs");
+        if (topology.inputs_usb != kUsbChannels) {
+            throw refuse("the usb side has " + std::to_string(kUsbChannels) + " inputs");
+        }
+        topology.inputs_net = number(4, kMaxDanteRx, "net inputs");
+        topology.inputs_ext = number(6, 0, "ext inputs");
+        shape();
+    }
 
     const std::size_t sets = header("sets", MonitorTopology::kMaxSets);
     if (sets == 0) throw refuse("a monitor section needs at least one set");
@@ -230,8 +245,9 @@ MonitorSection read_monitor_section(ArtifactReader& reader, const std::size_t ex
         shape();
     }
 
-    // Labels: zero or more, then expandsets. Not shape.
-    next("label or expandsets");
+    // Labels: zero or more, then expandsets (version 2: sources). Not shape.
+    const char* const after_labels = v2 ? "label or sources" : "label or expandsets";
+    next(after_labels);
     std::size_t last_label = 0;
     bool any_label = false;
     while (!words.empty() && words[0] == "label") {
@@ -254,7 +270,126 @@ MonitorSection read_monitor_section(ArtifactReader& reader, const std::size_t ex
         topology.labels[index] = label;
         last_label = index;
         any_label = true;
-        next("label or expandsets");
+        next(after_labels);
+    }
+
+    if (v2) {
+        // The sources, their labels and offers. Error text "dsp artifact:
+        // sources: ..." (also what the web service looks for in a binary to
+        // know its engine loads them).
+        const auto refuse_source = [&text](const std::string& why) -> std::runtime_error {
+            return std::runtime_error("dsp artifact: sources: " + why + " in '" + text + "'");
+        };
+        const auto source_number = [&](const std::size_t at, const std::size_t limit, const char* what) {
+            std::size_t value = 0;
+            if (at >= words.size() || !whole(words[at], limit, value)) {
+                throw refuse_source(std::string(what) + " must be a whole number no larger than " + std::to_string(limit));
+            }
+            return value;
+        };
+        if (words.size() != 2 || words[0] != "sources") throw refuse_source("expected 'sources N'");
+        const std::size_t count = source_number(1, kMaxSources, "sources");
+        if (count == 0) throw refuse_source("a monitor section needs at least one source");
+        shape();
+        const std::size_t usb = topology.inputs_usb;
+        const std::size_t net = topology.inputs_net;
+        for (std::size_t index = 0; index < count; ++index) {
+            next("source");
+            if (words.size() != 5 || words[0] != "source") throw refuse_source("expected 'source ID DOMAIN WIDTH ROWS'");
+            if (!set_id_ok(words[1])) throw refuse_source("source ID must match [a-z][a-z0-9-]{0,31}");
+            if (topology.source_index(words[1]) != MonitorTopology::npos) throw refuse_source("duplicate source ID");
+            MonitorTopology::Source source;
+            source.id = words[1];
+            std::size_t low = 0;
+            std::size_t size = 0;
+            if (words[2] == "usb") {
+                source.domain = MonitorTopology::Domain::usb;
+                size = usb;
+            } else if (words[2] == "net") {
+                source.domain = MonitorTopology::Domain::net;
+                low = usb;
+                size = net;
+            } else {
+                throw refuse_source("source domain must be usb or net");
+            }
+            if (size == 0) throw refuse_source("a source on a side with no inputs");
+            source.width = source_number(3, size, "source width");
+            if (source.width == 0) throw refuse_source("a source has at least one channel");
+            const std::size_t rows = source_number(4, kMaxSourceRows, "source rows");
+            shape();
+            const std::string domain = words[2];
+            std::vector<bool> seen(kProgrammeChannels * (kUsbChannels + kMaxDanteRx), false);
+            for (std::size_t row = 0; row < rows; ++row) {
+                next("a source row");
+                if (words.size() != 3) throw refuse_source("expected 'DEST IN GAIN'");
+                MonitorTopology::SourceRow entry;
+                entry.dest = source_number(0, kProgrammeChannels - 1, "source destination");
+                entry.in = source_number(1, low + size - 1, "source input");
+                if (entry.in < low) {
+                    throw refuse_source("a " + domain + " source reads inputs " + std::to_string(low) + " to " +
+                                        std::to_string(low + size - 1));
+                }
+                const std::size_t pair = entry.dest * (kUsbChannels + kMaxDanteRx) + entry.in;
+                if (seen[pair]) throw refuse_source("a (DEST, IN) pair twice in one source");
+                seen[pair] = true;
+                double gain = 0.0;
+                std::size_t used = 0;
+                if (words[2].find_first_not_of("+-0123456789.eE") == std::string::npos) {
+                    try {
+                        gain = std::stod(words[2], &used);
+                    } catch (const std::exception&) {
+                        used = 0;
+                    }
+                }
+                if (used != words[2].size() || !std::isfinite(gain)) throw refuse_source("source gain must be a finite number");
+                entry.gain = gain;
+                source.rows.push_back(entry);
+                // The gain is a number, not shape: a source's level is a live edit.
+                section.shape.push_back(words[0] + " " + words[1]);
+            }
+            topology.sources.push_back(std::move(source));
+        }
+        // Source labels: zero or more, in source order. Not shape.
+        next("srclabel or offers");
+        bool any_source_label = false;
+        std::size_t last_source = 0;
+        while (!words.empty() && words[0] == "srclabel") {
+            if (words.size() < 3) throw refuse_source("expected 'srclabel ID TEXT'");
+            const std::size_t index = topology.source_index(words[1]);
+            if (index == MonitorTopology::npos) throw refuse_source("a srclabel for no source");
+            if (any_source_label && index <= last_source) throw refuse_source("srclabel lines must follow source order");
+            std::size_t at = text.find_first_not_of(" \t", 8);
+            at = text.find_first_of(" \t", at);
+            at = text.find_first_not_of(" \t", at);
+            const std::string label = at == std::string::npos ? std::string{} : text.substr(at);
+            if (label.empty() || label.size() > MonitorTopology::kMaxLabel ||
+                !std::all_of(label.begin(), label.end(), [](const char c) { return c >= ' ' && c <= '~'; })) {
+                throw refuse_source("a source label is 1 to 32 printable ASCII characters");
+            }
+            topology.sources[index].label = label;
+            last_source = index;
+            any_source_label = true;
+            next("srclabel or offers");
+        }
+        if (words.size() != 2 || words[0] != "offers") throw refuse_source("expected 'offers N'");
+        const std::size_t offers = source_number(1, sets * count, "offers");
+        shape();
+        for (std::size_t row = 0; row < offers; ++row) {
+            next("an offers row");
+            if (words.size() != 2) throw refuse_source("expected 'SET SOURCE'");
+            MonitorTopology::Offer offer;
+            offer.set_idx = source_number(0, sets - 1, "set index");
+            offer.src_idx = source_number(1, count - 1, "source index");
+            if (!topology.offers.empty()) {
+                const MonitorTopology::Offer& last = topology.offers.back();
+                if (offer.set_idx < last.set_idx || (offer.set_idx == last.set_idx && offer.src_idx <= last.src_idx)) {
+                    throw refuse_source("offers must ascend");
+                }
+            }
+            topology.offers.push_back(offer);
+            shape();
+        }
+        next("expandsets");
     }
 
     if (words.size() != 2 || words[0] != "expandsets") throw refuse("expected 'expandsets N'");
@@ -266,9 +401,12 @@ MonitorSection read_monitor_section(ArtifactReader& reader, const std::size_t ex
     section.expand_view.reserve(tagged);
     for (std::size_t row = 0; row < tagged; ++row) {
         next("an expandsets row");
-        if (words.size() != 1) throw refuse("expected a set index or '-'");
+        if (words.size() != 1) throw refuse(v2 ? "expected a set index" : "expected a set index or '-'");
+        // Version 2: every row names a set, headphones their own (whose view
+        // is the inputs while it sits on full, which a headphones set always
+        // does): no '-'.
         section.expand_view.push_back(
-            words[0] == "-" ? std::uint8_t{0} : static_cast<std::uint8_t>(number(0, sets - 1, "set index") + 1));
+            words[0] == "-" && !v2 ? std::uint8_t{0} : static_cast<std::uint8_t>(number(0, sets - 1, "set index") + 1));
         shape();
     }
 
@@ -340,9 +478,30 @@ std::size_t MonitorTopology::fold_index(const std::size_t set, const std::string
     return npos;
 }
 
+std::size_t MonitorTopology::source_index(const std::string_view id) const noexcept {
+    for (std::size_t index = 0; index < sources.size(); ++index) {
+        if (sources[index].id == id) return index;
+    }
+    return npos;
+}
+
+bool MonitorTopology::offered(const std::size_t set, const std::size_t source) const noexcept {
+    return std::any_of(offers.begin(), offers.end(), [set, source](const Offer& offer) {
+        return offer.set_idx == set && offer.src_idx == source;
+    });
+}
+
+bool DspStage::has_net_sources() const noexcept {
+    return std::any_of(monitor_.sources.begin(), monitor_.sources.end(), [](const MonitorTopology::Source& source) {
+        return source.domain == MonitorTopology::Domain::net;
+    });
+}
+
 DspStage::DspStage(DspStage&& other) noexcept
     : preset_(std::move(other.preset_)),
       shape_(std::move(other.shape_)),
+      in_channels_(other.in_channels_),
+      out_channels_(other.out_channels_),
       internal_channels_(other.internal_channels_),
       delay_samples_(other.delay_samples_),
       rate_(other.rate_),
@@ -387,6 +546,8 @@ DspStage& DspStage::operator=(DspStage&& other) noexcept {
     if (this != &other) {
         preset_ = std::move(other.preset_);
         shape_ = std::move(other.shape_);
+        in_channels_ = other.in_channels_;
+        out_channels_ = other.out_channels_;
         internal_channels_ = other.internal_channels_;
         delay_samples_ = other.delay_samples_;
         rate_ = other.rate_;
@@ -553,6 +714,9 @@ DspStage DspStage::load(const std::string_view text, const unsigned running_rate
         stage.fold_ramp_ = std::max<std::uint32_t>(monitor_ramp_frames_fast(stage.rate_), 1);
         stage.fold_step_ = 1.0 / static_cast<double>(stage.fold_ramp_);
         stage.views_.assign(stage.monitor_sets_ * kChannels, 0.0);
+        if (stage.monitor_.version == 2) {
+            stage.in_channels_ = stage.monitor_.inputs_usb + stage.monitor_.inputs_net + stage.monitor_.inputs_ext;
+        }
     } else if (closing != "end") {
         throw std::runtime_error("dsp artifact: expected 'end', found '" + closing + "'");
     }

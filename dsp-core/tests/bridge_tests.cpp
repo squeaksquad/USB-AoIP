@@ -1544,6 +1544,226 @@ void test_monitor_topology_accessors() {
     check(!plain.has_monitor() && plain.monitor().sets.empty(), "no section, no topology");
 }
 
+// Milestone A2: `monitor 2`, the Control Room's sources. The same section as
+// dsp-compiler/fixtures/pinned-sources-vector.dsp (the JS and Python tests
+// read that file and pin the same key).
+std::string dsp_pinned_sources_section() {
+    return
+           "monitor 2\n"
+           "inputs usb 16 net 16 ext 0\n"
+           "sets 3\n"
+           "set mains speakers\n"
+           "set near speakers\n"
+           "set phones headphones\n"
+           "outs 4\n"
+           "out 0 speaker 0\n"
+           "out 3 sub 0 1\n"
+           "out 5 speaker 1\n"
+           "out 14 speaker 2\n"
+           "label 0 Left  main\n"
+           "label 3 Sub\n"
+           "sources 3\n"
+           "source usb usb 12 12\n"
+           "0 0 1\n"
+           "1 1 1\n"
+           "2 2 1\n"
+           "3 3 1\n"
+           "4 4 1\n"
+           "5 5 1\n"
+           "6 6 1\n"
+           "7 7 1\n"
+           "8 8 1\n"
+           "9 9 1\n"
+           "10 10 1\n"
+           "11 11 1\n"
+           "source console net 6 6\n"
+           "0 16 0.5\n"
+           "1 17 0.5\n"
+           "2 18 0.5\n"
+           "3 19 0.5\n"
+           "4 20 0.5\n"
+           "5 21 0.5\n"
+           "source talk net 1 2\n"
+           "0 30 0.7071067811865476\n"
+           "1 30 0.7071067811865476\n"
+           "srclabel usb Computer 7.1.4\n"
+           "srclabel console Console 5.1\n"
+           "srclabel talk Talkback\n"
+           "offers 6\n"
+           "0 0\n"
+           "0 1\n"
+           "1 0\n"
+           "1 1\n"
+           "2 0\n"
+           "2 2\n"
+           "expandsets 2\n"
+           "0\n"
+           "2\n"
+           "folds 3\n"
+           "fold 0 stereo 2\n"
+           "0 0 1\n"
+           "0 2 0.7071067811865476\n"
+           "fold 0 off 1\n"
+           "0 0 0\n"
+           "fold 1 off 1\n"
+           "0 0 0\n";
+}
+
+const char* const kSourcesKey = "824a8bf79eeef5c33a1ec3d605dfa736ffac0fafda9e09c34df2a27bcb7edbdf";
+
+std::string replaced(std::string text, const std::string& from, const std::string& to) {
+    const std::size_t at = text.find(from);
+    check(at != std::string::npos, "the replacement target is in the vector: " + from);
+    if (at != std::string::npos) text.replace(at, from.size(), to);
+    return text;
+}
+
+void test_sources_section_shape_matches_the_pinned_vector() {
+    const std::string artifact = with_section(dsp_pinned_vector(), dsp_pinned_sources_section());
+    auto stage = usb16x16::DspStage::load(artifact);
+    check(stage.has_monitor() && stage.topology().version == 2, "a monitor 2 section loads");
+    check(stage.shape_key() == kSourcesKey, "the sources shape key matches the vector pinned in bridge-artifact.test.mjs");
+    check(stage.shape().find("\nsource talk net 1 2\n0 30\n1 30\noffers 6\n") != std::string::npos,
+          "source rows are DEST IN in the shape, no gain");
+    check(stage.shape().find("srclabel") == std::string::npos, "source labels are not shape");
+    const std::vector<std::pair<std::string, std::string>> same{
+        {"0 30 0.7071067811865476", "0 30 0.25"},
+        {"srclabel talk Talkback", "srclabel talk Talk to the room"},
+        {"srclabel talk Talkback\n", ""},
+        {"label 3 Sub", "label 3 Subwoofer"},
+        {"source talk net 1 2", "source  talk net\t1 2"},
+    };
+    for (const auto& [from, to] : same) {
+        check(usb16x16::DspStage::load(replaced(artifact, from, to)).shape_key() == kSourcesKey,
+              "not shape: " + from);
+    }
+    const std::vector<std::pair<std::string, std::string>> differs{
+        {"0 30 0.7071067811865476", "2 30 0.7071067811865476"},
+        {"0 30 0.7071067811865476\n1 30", "0 31 0.7071067811865476\n1 31"},
+        {"offers 6\n0 0\n0 1\n1 0\n1 1\n2 0\n2 2", "offers 5\n0 0\n0 1\n1 0\n2 0\n2 2"},
+        {"inputs usb 16 net 16 ext 0", "inputs usb 16 net 32 ext 0"},
+        {"source console net 6 6", "source console net 8 6"},
+        {"expandsets 2\n0\n2", "expandsets 2\n0\n1"},
+    };
+    for (const auto& [from, to] : differs) {
+        check(usb16x16::DspStage::load(replaced(artifact, from, to)).shape_key() != kSourcesKey, "shape: " + from);
+    }
+    // A gain or a source label is a live publish; DEST, IN or the offers are not.
+    std::string reason;
+    auto louder = usb16x16::DspStage::load(replaced(artifact, "0 16 0.5", "0 16 0.25"));
+    check(stage.publish(louder, reason), "a source gain is a live publish");
+    auto moved = usb16x16::DspStage::load(replaced(artifact, "0 16 0.5", "2 16 0.5"));
+    check(!stage.publish(moved, reason) && reason == "shape differs", "a source row's DEST is not");
+}
+
+void test_sources_vector_is_the_shared_fixture() {
+#ifdef USB16X16_SOURCES_FIXTURE
+    std::ifstream file(USB16X16_SOURCES_FIXTURE, std::ios::binary);
+    if (!file) {
+        std::cout << "note: " << USB16X16_SOURCES_FIXTURE << " not found; shared-fixture check skipped\n";
+        return;
+    }
+    std::ostringstream bytes;
+    bytes << file.rdbuf();
+    const std::string fixture = replaced(bytes.str(), "preset pinned sources vector\n", "preset pinned shape vector\n");
+    check(fixture == with_section(dsp_pinned_vector(), dsp_pinned_sources_section()),
+          "the inline sources vector is dsp-compiler/fixtures/pinned-sources-vector.dsp but its preset line");
+#else
+    std::cout << "note: USB16X16_SOURCES_FIXTURE not defined; shared-fixture check skipped\n";
+#endif
+}
+
+void test_sources_topology_and_widths() {
+    using Domain = usb16x16::MonitorTopology::Domain;
+    auto stage = usb16x16::DspStage::load(with_section(dsp_pinned_vector(), dsp_pinned_sources_section()));
+    const usb16x16::MonitorTopology& topology = stage.topology();
+    check(topology.inputs_usb == 16 && topology.inputs_net == 16 && topology.inputs_ext == 0, "the inputs line");
+    check(stage.in_channels() == 32 && stage.out_channels() == 16, "the stage's widths: usb + net in, 16 out");
+    check(stage.has_net_sources(), "two sources read the Dante side");
+    check(topology.sources.size() == 3, "three sources");
+    check(topology.sources[0].id == "usb" && topology.sources[0].domain == Domain::usb &&
+              topology.sources[0].width == 12 && topology.sources[0].rows.size() == 12,
+          "source 0: usb, 12 wide");
+    check(topology.sources[1].domain == Domain::net && topology.sources[1].rows[0].in == 16 &&
+              topology.sources[1].rows[0].gain == 0.5,
+          "a net source reads the inputs after the USB side");
+    check(topology.sources[2].label == "Talkback" && topology.sources[2].rows.size() == 2 &&
+              topology.sources[2].rows[1].dest == 1 && topology.sources[2].rows[1].in == 30,
+          "a mono source on L and R");
+    check(topology.source_index("console") == 1 && topology.source_index("mic") == usb16x16::MonitorTopology::npos,
+          "sources are found by ID");
+    check(topology.offered(2, 2) && !topology.offered(2, 1) && topology.offered(0, 1), "offers");
+    check(topology.sets[2].kind == usb16x16::MonitorTopology::Kind::headphones, "set 2 is the headphones");
+    auto v1 = usb16x16::DspStage::load(with_section(dsp_pinned_vector(), dsp_pinned_monitor_section()));
+    check(v1.topology().version == 1 && v1.in_channels() == 16 && !v1.has_net_sources() && v1.topology().sources.empty(),
+          "a version 1 section: 16 in, no sources");
+    auto plain = usb16x16::DspStage::load(dsp_pinned_vector());
+    check(plain.in_channels() == 16 && plain.out_channels() == 16, "no section: 16 and 16");
+}
+
+void test_sources_audio_is_unchanged_in_a2() {
+    // Milestone A2 loads the sources; the mix is A3. Until then the stage runs
+    // the 16 USB inputs as before, and a headphones set tagged with its own
+    // set (never on a fold) reads them exactly as '-' did.
+    const std::string v2 = with_section(dsp_pinned_vector(), dsp_pinned_sources_section());
+    const std::string v1 = with_section(dsp_pinned_vector(),
+        "monitor 1\nsets 3\nset mains speakers\nset near speakers\nset phones headphones\n"
+        "outs 4\nout 0 speaker 0\nout 3 sub 0 1\nout 5 speaker 1\nout 14 speaker 2\n"
+        "expandsets 2\n0\n-\n"
+        "folds 3\nfold 0 stereo 2\n0 0 1\n0 2 0.7071067811865476\nfold 0 off 1\n0 0 0\nfold 1 off 1\n0 0 0\n");
+    auto a = usb16x16::DspStage::load(v2);
+    auto b = usb16x16::DspStage::load(v1);
+    std::vector<float> x(16 * 256), y;
+    for (std::size_t i = 0; i < x.size(); ++i) x[i] = static_cast<float>(std::sin(0.37 * static_cast<double>(i)) * 0.5);
+    y = x;
+    a.process(x.data(), 256);
+    b.process(y.data(), 256);
+    check(x == y, "a monitor 2 artifact plays what its monitor 1 twin plays");
+}
+
+void test_sources_section_loader_refuses() {
+    const std::string good = with_section(dsp_pinned_vector(), dsp_pinned_sources_section());
+    check(!load_refused(good), "the pinned sources section loads");
+    const std::vector<std::pair<std::string, std::string>> mutations{
+        {"inputs usb 16 net 16 ext 0\n", ""},
+        {"inputs usb 16", "inputs usb 8"},
+        {"net 16 ext 0", "net 33 ext 0"},
+        {"ext 0\n", "ext 2\n"},
+        {"sources 3\n", "sources 0\n"},
+        {"sources 3\n", "sources 13\n"},
+        {"source talk net", "source Talk net"},
+        {"source talk net", "source console net"},
+        {"source talk net", "source talk dante"},
+        {"source talk net 1 2", "source talk net 0 2"},
+        {"source usb usb 12 12", "source usb usb 17 12"},
+        {"source talk net 1 2", "source talk net 1 65"},
+        {"source talk net 1 2", "source talk net 1 3"},
+        {"0 0 1\n1 1 1", "0 16 1\n1 1 1"},
+        {"0 16 0.5", "0 15 0.5"},
+        {"0 30 0.7071067811865476", "0 32 0.7071067811865476"},
+        {"0 30 0.7071067811865476", "16 30 0.7071067811865476"},
+        {"1 30 0.7071067811865476", "0 30 0.7071067811865476"},
+        {"0 30 0.7071067811865476", "0 30 0x1"},
+        {"srclabel usb Computer 7.1.4\nsrclabel console Console 5.1", "srclabel console Console 5.1\nsrclabel usb Computer 7.1.4"},
+        {"srclabel talk Talkback", "srclabel mic Talkback"},
+        {"srclabel talk Talkback", "srclabel talk Talkb\xc3\xa4" "ck"},
+        {"1 0\n1 1", "1 1\n1 0"},
+        {"2 2\nexpandsets", "2 3\nexpandsets"},
+        {"offers 6", "offers 19"},
+        {"expandsets 2\n0\n2", "expandsets 2\n0\n-"},
+    };
+    for (const auto& [from, to] : mutations) {
+        check(load_refused(replaced(good, from, to)), "refused: " + from + " -> " + to);
+    }
+    // The sources' refusals carry their own prefix, which the web service
+    // looks for in an owner binary to know it loads them.
+    try {
+        usb16x16::DspStage::load(replaced(good, "source talk net", "source talk dante"));
+    } catch (const std::runtime_error& error) {
+        check(std::string(error.what()).rfind("dsp artifact: sources: ", 0) == 0, "the sources error prefix");
+    }
+}
+
 void test_monitor_section_loader_refuses() {
     const std::string base = dsp_pinned_vector();
     const std::string good = dsp_pinned_monitor_section();
@@ -1949,6 +2169,11 @@ int main() {
     test_monitor_vector_is_the_shared_fixture();
     test_monitor_topology_accessors();
     test_monitor_section_loader_refuses();
+    test_sources_section_shape_matches_the_pinned_vector();
+    test_sources_vector_is_the_shared_fixture();
+    test_sources_topology_and_widths();
+    test_sources_audio_is_unchanged_in_a2();
+    test_sources_section_loader_refuses();
     test_monitor_full_is_bit_identical_to_no_section();
     test_monitor_fold_applies_its_matrix();
     test_monitor_crossfade_is_bounded_and_exact();

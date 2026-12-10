@@ -462,5 +462,161 @@ class WebEngineTests(monitor_tests.MonitorServerCase):
         self.assertIsNotNone(self.web.monitor_section_refusal([VECTOR.replace("monitor 1\n", "monitor 1\r\n")]))
 
 
+# ------------------------------------------------------------------ milestone A2: `monitor 2`, the sources
+
+# The vector bridge-artifact.test.mjs and bridge_tests.cpp pin the same key on.
+SOURCES_VECTOR = (REPO / "dsp-compiler/fixtures/pinned-sources-vector.dsp").read_text()
+SOURCES_KEY = "824a8bf79eeef5c33a1ec3d605dfa736ffac0fafda9e09c34df2a27bcb7edbdf"
+SOURCES_MARK = b"\x7fELF...dsp artifact: monitor: ...dsp artifact: sources: unexpected..."
+
+# bridge_tests.cpp, test_sources_section_loader_refuses.
+SOURCES_MUTATIONS = [
+    ("inputs usb 16 net 16 ext 0\n", ""),
+    ("inputs usb 16", "inputs usb 8"),
+    ("net 16 ext 0", "net 33 ext 0"),
+    ("ext 0\n", "ext 2\n"),
+    ("sources 3\n", "sources 0\n"),
+    ("sources 3\n", "sources 13\n"),
+    ("source talk net", "source Talk net"),
+    ("source talk net", "source console net"),
+    ("source talk net", "source talk dante"),
+    ("source talk net 1 2", "source talk net 0 2"),
+    ("source usb usb 12 12", "source usb usb 17 12"),
+    ("source talk net 1 2", "source talk net 1 65"),
+    ("source talk net 1 2", "source talk net 1 3"),
+    ("0 0 1\n1 1 1", "0 16 1\n1 1 1"),
+    ("0 16 0.5", "0 15 0.5"),
+    ("0 30 0.7071067811865476", "0 32 0.7071067811865476"),
+    ("0 30 0.7071067811865476", "16 30 0.7071067811865476"),
+    ("1 30 0.7071067811865476", "0 30 0.7071067811865476"),
+    ("0 30 0.7071067811865476", "0 30 0x1"),
+    ("0 30 0.7071067811865476", "0 30 nan"),
+    ("srclabel usb Computer 7.1.4\nsrclabel console Console 5.1", "srclabel console Console 5.1\nsrclabel usb Computer 7.1.4"),
+    ("srclabel talk Talkback", "srclabel mic Talkback"),
+    ("srclabel talk Talkback", "srclabel talk Talkbäck"),
+    ("1 0\n1 1", "1 1\n1 0"),
+    ("2 2\nexpandsets", "2 3\nexpandsets"),
+    ("offers 6", "offers 19"),
+    ("expandsets 2\n0\n2", "expandsets 2\n0\n-"),
+]
+
+
+class SourcesTests(ReaderMatrixTests):
+    """`monitor 2`: the three readers agree with the loader and pin its key."""
+
+    def keys(self, text):
+        applier, web = apply_module.shape_key(text), self.web.shape_key(text)
+        self.assertEqual(applier, web, "the applier and the web service agree")
+        return applier
+
+    def test_the_sources_vector_is_pinned(self):
+        self.assertTrue(self.accepted(SOURCES_VECTOR))
+        self.assertEqual(self.keys(SOURCES_VECTOR), SOURCES_KEY)
+        shape = apply_module.artifact_shape(SOURCES_VECTOR)
+        self.assertIn("\ninputs usb 16 net 16 ext 0\n", shape)
+        self.assertIn("\nsource talk net 1 2\n0 30\n1 30\noffers 6\n", shape, "rows are DEST IN, no gain")
+        self.assertNotIn("label", shape)
+        stats = apply_module.parse_artifact(SOURCES_VECTOR)
+        self.assertEqual((stats["monitorSets"], stats["monitorVersion"]), (3, 2))
+        self.assertEqual(apply_module.parse_artifact(VECTOR)["monitorVersion"], 1)
+        self.assertEqual(apply_module.parse_artifact(BASE)["monitorVersion"], 0)
+
+    def test_gains_and_labels_are_live_and_the_rest_is_shape(self):
+        for before, after in [("0 30 0.7071067811865476", "0 30 0.25"),
+                              ("srclabel talk Talkback", "srclabel talk Talk to the room"),
+                              ("srclabel talk Talkback\n", ""),
+                              ("label 3 Sub", "label 3 Subwoofer"),
+                              ("source talk net 1 2", "source  talk net\t1 2")]:
+            self.assertIn(before, SOURCES_VECTOR)
+            self.assertEqual(self.keys(SOURCES_VECTOR.replace(before, after, 1)), SOURCES_KEY, before)
+        for before, after in [("0 30 0.7071067811865476", "2 30 0.7071067811865476"),
+                              ("0 30 0.7071067811865476\n1 30", "0 31 0.7071067811865476\n1 31"),
+                              ("offers 6\n0 0\n0 1\n1 0\n1 1\n2 0\n2 2", "offers 5\n0 0\n0 1\n1 0\n2 0\n2 2"),
+                              ("inputs usb 16 net 16 ext 0", "inputs usb 16 net 32 ext 0"),
+                              ("source console net 6 6", "source console net 8 6"),
+                              ("expandsets 2\n0\n2", "expandsets 2\n0\n1")]:
+            self.assertIn(before, SOURCES_VECTOR)
+            self.assertNotEqual(self.keys(SOURCES_VECTOR.replace(before, after, 1)), SOURCES_KEY, before)
+
+    def test_every_sources_mutation_is_refused(self):
+        for before, after in SOURCES_MUTATIONS:
+            self.assertIn(before, SOURCES_VECTOR, before)
+            self.assertFalse(self.accepted(SOURCES_VECTOR.replace(before, after, 1)), after)
+
+    def test_the_sources_messages_carry_their_prefix(self):
+        with self.assertRaisesRegex(apply_module.Refused, r"^artifact: sources: source domain must be usb or net"):
+            apply_module.parse_artifact(SOURCES_VECTOR.replace("source talk net", "source talk dante"))
+
+    def test_a_source_gain_takes_part_in_the_gain_bound(self):
+        with self.assertRaisesRegex(apply_module.Refused, "over \\+40 dB"):
+            apply_module.parse_artifact(SOURCES_VECTOR.replace("0 16 0.5", "0 16 150"))
+
+
+class SourcesEngineGuardTests(DanteEngineGuardTests):
+    """The Dante applier refuses `monitor 2` when the owner knows only version 1."""
+
+    def setUp(self):
+        super().setUp()
+        lines = SOURCES_VECTOR
+        self.compiled = lines.encode()
+
+    def owner_knows(self, knows: bool):
+        self.owner.write_bytes(SOURCES_MARK if knows else b"\x7fELF owner c84e6a36")
+
+    # The inherited tests run on the sources vector against an owner with both
+    # marks; these say what changes.
+    def test_a_compiled_preset_with_a_section_installs_and_takes_live_edits(self):
+        self.owner_knows(True)
+        result = self.install()
+        self.assertEqual(result["state"], "done", result["error"])
+        self.assertEqual(result["stats"]["monitorVersion"], 2)
+
+    def test_an_owner_that_knows_only_version_1_refuses_sources(self):
+        self.owner.write_bytes(MARK)
+        result = self.install()
+        self.assertEqual(result["state"], "refused", result)
+        self.assertIn("Control Room sources", result["error"])
+        self.assertEqual((self.commands(), self.load_checks()), ([], []))
+
+    def test_the_mark_is_found_across_a_read_boundary(self):
+        self.owner.write_bytes(b"\0" * ((1 << 20) - 5) + SOURCES_MARK)
+        self.assertTrue(apply_module.binary_knows_sources(self.owner))
+        self.owner.write_bytes(MARK)
+        self.assertFalse(apply_module.binary_knows_sources(self.owner))
+
+    def regained(self, gain: str) -> bytes:
+        return SOURCES_VECTOR.replace("0 16 0.5", f"0 16 {gain}").encode()
+
+    def test_a_section_in_another_rates_artifact_is_refused_the_same_way(self):
+        pass
+
+
+class WebSourcesTests(monitor_tests.MonitorServerCase):
+    """control.monitor.sources and the early refusal of `monitor 2`."""
+
+    def post_route(self, route, body):
+        return self.post(body, route=route)
+
+    def test_sources_follow_the_owner_binary(self):
+        owner = Path(self.tmp.name) / "usb16x16-dante-owner"
+        self.web.DANTE_OWNER = owner
+        active = {"dante": {"state": "active"}}
+        self.assertFalse(self.web.monitor_control(True, active, True)["sources"], "no binary")
+        owner.write_bytes(MARK)
+        self.assertFalse(self.web.monitor_control(True, active, True)["sources"], "an owner of version 1")
+        self.assertIsNotNone(self.web.monitor_section_refusal([SOURCES_VECTOR]))
+        status, answer = self.post_route("/api/apply/preset", {"name": "Room", "artifact": SOURCES_VECTOR})
+        self.assertEqual(status, 400, answer)
+        self.assertIn("Control Room sources", answer["error"])
+        self.assertIsNone(self.web.monitor_section_refusal([VECTOR]), "version 1 still goes through")
+        owner.write_bytes(SOURCES_MARK + b"..")
+        self.assertTrue(self.web.monitor_control(True, active, True)["sources"], "an owner that knows sources")
+        self.assertFalse(self.web.monitor_control(False, {}, True)["sources"], "never on AES67")
+        self.assertIsNone(self.web.monitor_section_refusal([SOURCES_VECTOR]))
+        status, answer = self.post_route("/api/apply/preset", {"name": "Room", "artifact": SOURCES_VECTOR})
+        self.assertEqual(status, 202, answer)
+        self.assertTrue(self.web.owner_knows_monitor(), "the two marks are cached apart")
+
+
 if __name__ == "__main__":
     unittest.main()

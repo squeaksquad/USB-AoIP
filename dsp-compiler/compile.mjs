@@ -433,8 +433,12 @@ export function alsaDevices(captureDevice, playbackDevice, format = 'S24_3_LE', 
  * fold-downs. bridgeArtifact writes it as the artifact's `monitor` section.
  * Off, `result.monitor` is null and the artifact is what it was before the
  * section existed; the CamillaDSP configuration is the same either way.
+ *
+ * The section is version 2 (with the preset's sources) when the preset has
+ * sources other than the default one or Dante widths other than 16, or when
+ * `sources` is true; otherwise version 1, byte for byte as before.
  */
-export function compile(preset, devices, {shape = 'minimal', monitor = true} = {}) {
+export function compile(preset, devices, {shape = 'minimal', monitor = true, sources = false} = {}) {
   if (!SHAPES.includes(shape)) throw new Error(`Unknown shape ${shape}; use ${SHAPES.join(' or ')}`);
   const fixed = shape === 'fixed';
   const config = validateConfig(structuredClone(preset));
@@ -476,7 +480,7 @@ export function compile(preset, devices, {shape = 'minimal', monitor = true} = {
   return {
     config: camilla,
     plan,
-    monitor: monitor ? monitorTopology(config, plan) : null,
+    monitor: monitor ? monitorTopology(config, plan, {sources}) : null,
     report: {
       preset: config.name,
       shape,

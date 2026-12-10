@@ -55,6 +55,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import struct
 import subprocess
 import sys
@@ -304,10 +305,14 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+MONITOR_LINE = re.compile(r'monitor [12]')
+
+
 def artifact_has_monitor(artifact):
-    """Whether the artifact carries a monitor section (a line `monitor 1`), for the record only:
-    the exporter's loader decides what the owner does with it."""
-    return 'monitor 1' in Path(artifact).read_text(errors='replace').splitlines()
+    """Whether the artifact carries a monitor section (a line `monitor 1`, or `monitor 2` with the
+    Control Room's sources), for the record only: the exporter's loader decides what the owner does
+    with it."""
+    return any(MONITOR_LINE.fullmatch(line.strip()) for line in Path(artifact).read_text(errors='replace').splitlines())
 
 
 def export_reference(artifact, spans, work, rate, output_gain, monitor_state=None, monitor_limits=None):

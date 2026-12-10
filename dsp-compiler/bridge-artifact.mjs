@@ -15,6 +15,7 @@
 // multiply, not branch, on the audio path.
 
 import { bandBiquad, crossoverBiquads } from './coefficients.mjs';
+import { defaultIo, defaultSources, isDefaultUsbOnlySources, sourceRows } from '../web-ui/sources.mjs';
 
 export const ARTIFACT_VERSION = 1;
 // 10 ms at 48 kHz, the alignment delay ceiling model.mjs validates against.
@@ -199,9 +200,33 @@ export function bridgeArtifact(result, {presetName} = {}) {
 //
 // Everything but the label lines is shape (artifactShape), fold gains
 // included, so a live edit never changes the section.
+//
+// Version 2 (Control Room sources, milestone A2) is written when the preset
+// has sources other than the one default (all sixteen USB channels as they
+// are), or Dante widths other than 16, or the caller asks for it; otherwise
+// version 1, byte for byte as before. It adds, in this order:
+//
+//     monitor 2
+//     inputs usb U net R ext E   the stage's input width U + R + E; U = 16,
+//                                R 0..32 (the Dante receive side), E = 0
+//     sets / set / outs / out / label   as version 1
+//     sources M                  1..12
+//     source ID DOMAIN WIDTH ROWS     DOMAIN usb|net; ROWS 0..64, then ROWS of
+//     DEST IN GAIN               programme[DEST] += GAIN * in[IN]; IN is the
+//                                stage input (usb 0..U-1, net U..U+R-1)
+//     srclabel ID TEXT           zero or more, in source order; not shape
+//     offers K                   then K rows of
+//     SET SOURCE                 indices, ascending pairs: the set may play it
+//     expandsets / folds         as version 1, but every expand row names a
+//                                set (headphones their own; never '-')
+//
+// Shape: everything but `label` and `srclabel` lines, and a source row's
+// GAIN, so a source's level stays a live edit.
 
 export const MONITOR_VERSION = 1;
-export const MONITOR_LIMITS = Object.freeze({sets: 8, foldsPerSet: 4, foldRows: 256, label: 32});
+export const MONITOR_SOURCES_VERSION = 2;
+export const MONITOR_LIMITS = Object.freeze({sets: 8, foldsPerSet: 4, foldRows: 256, label: 32,
+  sources: 12, sourceRows: 64, usb: 16, net: 32, ext: 0});
 const SET_ID = /^[a-z][a-z0-9-]{0,31}$/;
 const FOLD_NAME = /^[a-z0-9.]{1,16}$/;
 
@@ -305,7 +330,7 @@ export const OFF_FOLD = Object.freeze({name: 'off', rows: Object.freeze([Object.
  * bass branch one). Folds per speakers set from what its speakers play, and
  * with more than one speakers set, each set's `off` last.
  */
-export function monitorTopology(model, plan) {
+export function monitorTopology(model, plan, {sources: forceSources = false} = {}) {
   const sets = model.buses.map(bus => ({id: bus.id, kind: bus.kind}));
   const busOfOutput = output => model.buses.findIndex(bus => bus.outputIds.includes(output));
   const feeds = plan.sets ?? [];
@@ -321,7 +346,14 @@ export function monitorTopology(model, plan) {
     const label = monitorLabel(spec.label);
     labels[index] = label || null;
   });
-  const channelSet = plan.channels.map(channel => (channel.kind === 'phones' ? null : channel.set));
+  const io = model.io ?? defaultIo();
+  const presetSources = model.sources ?? defaultSources();
+  const version = forceSources || !isDefaultUsbOnlySources(presetSources) || io.danteRx !== 16 || io.danteTx !== 16
+    ? MONITOR_SOURCES_VERSION : MONITOR_VERSION;
+  // Version 1: headphones read the inputs ('-'). Version 2: their own set,
+  // whose programme the sources make.
+  const channelSet = plan.channels.map(channel => (channel.kind !== 'phones' ? channel.set
+    : version === MONITOR_VERSION ? null : model.buses.findIndex(bus => bus.id === channel.busId)));
   const folds = [];
   const speakerSets = model.buses.filter(bus => bus.kind === 'speakers').length;
   model.buses.forEach((bus, set) => {
@@ -332,16 +364,43 @@ export function monitorTopology(model, plan) {
     if (speakerSets > 1) folds.push({set, name: OFF_FOLD.name, rows: OFF_FOLD.rows.map(row => [...row])});
   });
   // A set ID is the bus ID, which model.mjs validates against the same rule.
-  return {sets, outs, labels, channelSet, folds};
+  if (version === MONITOR_VERSION) return {version, sets, outs, labels, channelSet, folds};
+  const inputs = {usb: io.usb, net: io.danteRx, ext: 0};
+  const sources = presetSources.map(source => {
+    const offset = source.from === 'dante' ? io.usb : 0;
+    const rows = sourceRows(source, io).map(row => [row.dest, row.input + offset, row.gain]);
+    if (rows.length > MONITOR_LIMITS.sourceRows) {
+      throw new Error(`${source.label}: ${rows.length} mix rows, over the ${MONITOR_LIMITS.sourceRows} a source may have`);
+    }
+    return {id: source.id, domain: source.from === 'dante' ? 'net' : 'usb', width: source.width, rows,
+      label: monitorLabel(source.label) || null};
+  });
+  const offers = [];
+  model.buses.forEach((bus, set) => presetSources.forEach((source, index) => {
+    if (source.offered === null || source.offered.includes(bus.id)) offers.push([set, index]);
+  }));
+  return {version, inputs, sets, outs, labels, sources, offers, channelSet, folds};
 }
 
 /** The section's lines for a topology and one set tag per expand row. */
 export function monitorSection(topology, expandTags) {
-  const lines = [`monitor ${MONITOR_VERSION}`, `sets ${topology.sets.length}`];
+  const v2 = topology.version === MONITOR_SOURCES_VERSION;
+  const lines = [`monitor ${v2 ? MONITOR_SOURCES_VERSION : MONITOR_VERSION}`];
+  if (v2) lines.push(`inputs usb ${topology.inputs.usb} net ${topology.inputs.net} ext ${topology.inputs.ext}`);
+  lines.push(`sets ${topology.sets.length}`);
   for (const set of topology.sets) lines.push(`set ${set.id} ${set.kind}`);
   lines.push(`outs ${topology.outs.length}`);
   for (const out of topology.outs) lines.push(`out ${out.index} ${out.role} ${out.sets.join(' ')}`);
   topology.labels.forEach((label, index) => { if (label) lines.push(`label ${index} ${label}`); });
+  if (v2) {
+    lines.push(`sources ${topology.sources.length}`);
+    for (const source of topology.sources) {
+      lines.push(`source ${source.id} ${source.domain} ${source.width} ${source.rows.length}`);
+      for (const [dest, input, gain] of source.rows) lines.push(`${dest} ${input} ${number(gain)}`);
+    }
+    for (const source of topology.sources) if (source.label) lines.push(`srclabel ${source.id} ${source.label}`);
+    lines.push(`offers ${topology.offers.length}`, ...topology.offers.map(([set, source]) => `${set} ${source}`));
+  }
   lines.push(`expandsets ${expandTags.length}`, ...expandTags.map(tag => (tag === null ? '-' : String(tag))));
   lines.push(`folds ${topology.folds.length}`);
   for (const fold of topology.folds) {
@@ -387,11 +446,26 @@ function readMonitor(lines, at, expandRows) {
     return value;
   };
   next('monitor');
-  if (words.length !== 2 || words[0] !== 'monitor' || words[1] !== String(MONITOR_VERSION)) {
+  if (words.length !== 2 || words[0] !== 'monitor'
+      || (words[1] !== String(MONITOR_VERSION) && words[1] !== String(MONITOR_SOURCES_VERSION))) {
     throw refuse('unsupported monitor version');
   }
+  const version = Number(words[1]);
+  const v2 = version === MONITOR_SOURCES_VERSION;
   keep();
-  const section = {sets: [], outs: [], labels: Array(16).fill(null), expandSets: [], folds: []};
+  const section = {version, sets: [], outs: [], labels: Array(16).fill(null), expandSets: [], folds: []};
+  if (v2) {
+    next('inputs');
+    if (words.length !== 7 || words[0] !== 'inputs' || words[1] !== 'usb' || words[3] !== 'net' || words[5] !== 'ext') {
+      throw refuse("expected 'inputs usb U net R ext E'");
+    }
+    const usb = whole(2, MONITOR_LIMITS.usb, 'usb inputs');
+    if (usb !== MONITOR_LIMITS.usb) throw refuse(`the usb side has ${MONITOR_LIMITS.usb} inputs`);
+    const net = whole(4, MONITOR_LIMITS.net, 'net inputs');
+    const ext = whole(6, MONITOR_LIMITS.ext, 'ext inputs');
+    section.inputs = {usb, net, ext};
+    keep();
+  }
   const setCount = header('sets', MONITOR_LIMITS.sets);
   if (setCount === 0) throw refuse('a monitor section needs at least one set');
   for (let index = 0; index < setCount; index += 1) {
@@ -423,7 +497,8 @@ function readMonitor(lines, at, expandRows) {
     section.outs.push({index, role, sets});
     keep();
   }
-  next('label or expandsets');
+  const afterLabels = v2 ? 'sources' : 'expandsets';
+  next(`label or ${afterLabels}`);
   let lastLabel = -1;
   while (words[0] === 'label') {
     if (words.length < 3) throw refuse("expected 'label INDEX TEXT'");
@@ -436,7 +511,11 @@ function readMonitor(lines, at, expandRows) {
     }
     section.labels[index] = label;
     lastLabel = index;
-    next('label or expandsets');
+    next(`label or ${afterLabels}`);
+  }
+  if (v2) {
+    readSources();
+    next('expandsets');
   }
   if (words.length !== 2 || words[0] !== 'expandsets') throw refuse("expected 'expandsets N'");
   const tagged = whole(1, 16 * 48 + 1, 'expandsets');
@@ -446,8 +525,8 @@ function readMonitor(lines, at, expandRows) {
   keep();
   for (let row = 0; row < tagged; row += 1) {
     next('an expandsets row');
-    if (words.length !== 1) throw refuse("expected a set index or '-'");
-    section.expandSets.push(words[0] === '-' ? null : whole(0, setCount - 1, 'set index'));
+    if (words.length !== 1) throw refuse(v2 ? 'expected a set index' : "expected a set index or '-'");
+    section.expandSets.push(words[0] === '-' && !v2 ? null : whole(0, setCount - 1, 'set index'));
     keep();
   }
   const foldCount = header('folds', MONITOR_LIMITS.foldsPerSet * setCount);
@@ -483,6 +562,76 @@ function readMonitor(lines, at, expandRows) {
   next('end');
   if (words.length !== 1 || words[0] !== 'end') throw refuse("expected 'end'");
   return {section, shape, at: at - 1};
+
+  // Version 2: from the `sources` line (already read) through the offers.
+  function readSources() {
+    if (words.length !== 2 || words[0] !== 'sources') throw refuse("expected 'sources N'");
+    const count = whole(1, MONITOR_LIMITS.sources, 'sources');
+    if (count === 0) throw refuse('a monitor section needs at least one source');
+    keep();
+    const {usb, net} = section.inputs;
+    section.sources = [];
+    for (let index = 0; index < count; index += 1) {
+      next('source');
+      if (words.length !== 5 || words[0] !== 'source') throw refuse("expected 'source ID DOMAIN WIDTH ROWS'");
+      if (!SET_ID.test(words[1])) throw refuse('source ID must match [a-z][a-z0-9-]{0,31}');
+      const id = words[1];
+      if (section.sources.some(source => source.id === id)) throw refuse('duplicate source ID');
+      const domain = words[2];
+      if (domain !== 'usb' && domain !== 'net') throw refuse('source domain must be usb or net');
+      const [low, size] = domain === 'usb' ? [0, usb] : [usb, net];
+      if (size === 0) throw refuse('a source on a side with no inputs');
+      const width = whole(3, size, 'source width');
+      if (width === 0) throw refuse('a source has at least one channel');
+      const rowCount = whole(4, MONITOR_LIMITS.sourceRows, 'source rows');
+      keep();
+      const rows = [];
+      const seen = new Set();
+      for (let row = 0; row < rowCount; row += 1) {
+        next('a source row');
+        if (words.length !== 3) throw refuse("expected 'DEST IN GAIN'");
+        const dest = whole(0, 15, 'source destination');
+        const input = whole(1, low + size - 1, 'source input');
+        if (input < low) throw refuse(`a ${domain} source reads inputs ${low} to ${low + size - 1}`);
+        if (seen.has(dest * 64 + input)) throw refuse('a (DEST, IN) pair twice in one source');
+        seen.add(dest * 64 + input);
+        const gain = Number(words[2]);
+        if (!/^[-+0-9.eE]+$/.test(words[2]) || !Number.isFinite(gain)) throw refuse('source gain must be a finite number');
+        rows.push([dest, input, gain]);
+        shape.push(`${dest} ${input}`);
+      }
+      section.sources.push({id, domain, width, rows, label: null});
+    }
+    next('srclabel or offers');
+    let lastSource = -1;
+    while (words[0] === 'srclabel') {
+      if (words.length < 3) throw refuse("expected 'srclabel ID TEXT'");
+      const index = section.sources.findIndex(source => source.id === words[1]);
+      if (index < 0) throw refuse('a srclabel for no source');
+      if (index <= lastSource) throw refuse('srclabel lines must follow source order');
+      const label = text.replace(/^srclabel\s+\S+\s+/, '');
+      if (!label.length || label.length > MONITOR_LIMITS.label || !/^[\x20-\x7e]+$/.test(label)) {
+        throw refuse('a source label is 1 to 32 printable ASCII characters');
+      }
+      section.sources[index].label = label;
+      lastSource = index;
+      next('srclabel or offers');
+    }
+    if (words.length !== 2 || words[0] !== 'offers') throw refuse("expected 'offers N'");
+    const offerCount = whole(1, section.sets.length * count, 'offers');
+    keep();
+    section.offers = [];
+    for (let row = 0; row < offerCount; row += 1) {
+      next('an offers row');
+      if (words.length !== 2) throw refuse("expected 'SET SOURCE'");
+      const set = whole(0, section.sets.length - 1, 'set index');
+      const source = whole(1, count - 1, 'source index');
+      const last = section.offers.at(-1);
+      if (last && (set < last[0] || (set === last[0] && source <= last[1]))) throw refuse('offers must ascend');
+      section.offers.push([set, source]);
+      keep();
+    }
+  }
 }
 
 /**

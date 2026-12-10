@@ -14,7 +14,19 @@
 
 namespace usb16x16 {
 
-constexpr std::size_t kChannels = 16;
+// Widths (Control Room sources, milestone A2). The stage's pipeline works on
+// the 16-wide programme; what feeds it is the computer's USB playback and, from
+// a `monitor 2` artifact on, the Dante receive side. Capacities here, the
+// running widths on the loaded stage (DspStage::in_channels / out_channels).
+constexpr std::size_t kUsbChannels = 16;
+constexpr std::size_t kProgrammeChannels = 16;
+// The programme width, by its old name: everything before sources says this.
+constexpr std::size_t kChannels = kProgrammeChannels;
+constexpr std::size_t kMaxDanteRx = 32;
+constexpr std::size_t kMaxDanteTx = 32;
+constexpr std::size_t kMaxSources = 12;
+// Mix rows one source may carry (`source ID DOMAIN WIDTH ROWS`).
+constexpr std::size_t kMaxSourceRows = 64;
 constexpr double kNominalRate = 48000.0;
 
 // SHA-256 as lower-case hex. Self-contained so the core stays free of any
@@ -54,15 +66,51 @@ struct MonitorTopology {
         std::vector<std::size_t> sets;
     };
 
+    // Version 2 (`monitor 2`): the Control Room's sources. A source is a run
+    // of stage inputs laid onto a set's programme by its rows:
+    // programme[dest] += gain * in[in]. Stage inputs are the USB side first
+    // (0 .. inputs_usb - 1), then the Dante side (inputs_usb ..), then ext.
+    enum class Domain : std::uint8_t { usb, net };
+    struct SourceRow {
+        std::size_t dest{};
+        std::size_t in{};
+        double gain{};
+    };
+    struct Source {
+        std::string id;
+        Domain domain{};
+        std::size_t width{};
+        std::vector<SourceRow> rows;
+        // Empty when the artifact gives none. Not shape.
+        std::string label;
+    };
+    struct Offer {
+        std::size_t set_idx{};
+        std::size_t src_idx{};
+    };
+
+    // 1 or 2. A version 1 section has no inputs line, sources or offers; its
+    // headphone rows read the inputs ('-').
+    unsigned version{1};
+    std::size_t inputs_usb{kUsbChannels};
+    std::size_t inputs_net{};
+    std::size_t inputs_ext{};
+
     std::vector<Set> sets;
     // Ascending by index; an output not listed is in no set.
     std::vector<Out> outs;
     // Per output; empty when the artifact gives none.
     std::array<std::string, kChannels> labels{};
+    // Version 2 only; empty otherwise.
+    std::vector<Source> sources;
+    // Ascending (set_idx, src_idx): the set may play the source.
+    std::vector<Offer> offers;
 
     // npos when there is no such set or fold.
     [[nodiscard]] std::size_t set_index(std::string_view id) const noexcept;
     [[nodiscard]] std::size_t fold_index(std::size_t set, std::string_view name) const noexcept;
+    [[nodiscard]] std::size_t source_index(std::string_view id) const noexcept;
+    [[nodiscard]] bool offered(std::size_t set, std::size_t source) const noexcept;
 };
 
 // The DSP stage: 16 capture channels through the compiled pipeline and back to
@@ -202,6 +250,15 @@ public:
     // loaded artifact said; a live publish does not change them.
     [[nodiscard]] bool has_monitor() const noexcept { return has_monitor_; }
     [[nodiscard]] const MonitorTopology& monitor() const noexcept { return monitor_; }
+    [[nodiscard]] const MonitorTopology& topology() const noexcept { return monitor_; }
+    // The stage's input width: 16 (the USB side) for an artifact without a
+    // `monitor 2` section, else usb + net + ext as it declares. The output
+    // width is 16. Milestone A2 loads and checks the sources; process() still
+    // reads the 16 USB inputs (the source mix is milestone A3).
+    [[nodiscard]] std::size_t in_channels() const noexcept { return in_channels_; }
+    [[nodiscard]] std::size_t out_channels() const noexcept { return out_channels_; }
+    // Whether any source reads the Dante side.
+    [[nodiscard]] bool has_net_sources() const noexcept;
     // Ask for `set` to move to `fold` (0 = full). Control thread; no
     // allocation, no lock. False, and nothing stored, when there is no
     // monitor section or either index is out of range.
@@ -303,6 +360,8 @@ private:
 
     std::string preset_;
     std::string shape_;
+    std::size_t in_channels_{kUsbChannels};
+    std::size_t out_channels_{kChannels};
     std::size_t internal_channels_{};
     std::size_t delay_samples_{};
     unsigned rate_{};

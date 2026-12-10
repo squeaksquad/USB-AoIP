@@ -640,3 +640,142 @@ test('a malformed monitor section is refused, as the bridge refuses it', () => {
     assert.throws(() => artifactShape(text), /monitor|expected 'end'/, name);
   }
 });
+
+// Milestone A2: `monitor 2`, the Control Room's sources. The vector is shared
+// with the applier, the web service and the bridge (one file, one key).
+const SOURCES_KEY = '824a8bf79eeef5c33a1ec3d605dfa736ffac0fafda9e09c34df2a27bcb7edbdf';
+
+test('the sources shape key is pinned: the applier and the bridge must reproduce it', async () => {
+  const {readFileSync} = await import('node:fs');
+  const {artifactShape, artifactShapeKey} = await import('./bridge-artifact.mjs');
+  const artifact = readFileSync(new URL('./fixtures/pinned-sources-vector.dsp', import.meta.url), 'utf8');
+  assert.equal(await artifactShapeKey(artifact), SOURCES_KEY);
+  const shape = artifactShape(artifact);
+  assert.ok(shape.includes('\ninputs usb 16 net 16 ext 0\n'));
+  assert.ok(shape.includes('\nsource talk net 1 2\n0 30\n1 30\noffers 6\n'), 'rows are DEST IN, no gain');
+  assert.ok(!/srclabel|label /.test(shape), 'labels are not shape');
+  const same = {
+    'a source gain': ['0 30 0.7071067811865476', '0 30 0.25'],
+    'a source label': ['srclabel talk Talkback', 'srclabel talk Talk to the room'],
+    'no source label': ['srclabel talk Talkback\n', ''],
+    'an output label': ['label 3 Sub', 'label 3 Subwoofer'],
+    'spacing': ['source talk net 1 2', 'source  talk net\t1 2'],
+  };
+  for (const [name, [from, to]] of Object.entries(same)) {
+    assert.ok(artifact.includes(from), name);
+    assert.equal(await artifactShapeKey(artifact.replace(from, to)), SOURCES_KEY, `${name} is not shape`);
+  }
+  const differs = {
+    'a source DEST': ['0 30 0.7071067811865476', '2 30 0.7071067811865476'],
+    'a source IN': ['0 30 0.7071067811865476\n1 30', '0 31 0.7071067811865476\n1 31'],
+    'the offers': ['offers 6\n0 0\n0 1\n1 0\n1 1\n2 0\n2 2', 'offers 5\n0 0\n0 1\n1 0\n2 0\n2 2'],
+    'the inputs': ['inputs usb 16 net 16 ext 0', 'inputs usb 16 net 32 ext 0'],
+    'a source width': ['source console net 6 6', 'source console net 8 6'],
+    'a headphone tag': ['expandsets 2\n0\n2', 'expandsets 2\n0\n1'],
+  };
+  for (const [name, [from, to]] of Object.entries(differs)) {
+    assert.ok(artifact.includes(from), name);
+    assert.notEqual(await artifactShapeKey(artifact.replace(from, to)), SOURCES_KEY, `${name} is shape`);
+  }
+  const parsed = parseMonitorSection(artifact);
+  assert.equal(parsed.version, 2);
+  assert.deepEqual(parsed.inputs, {usb: 16, net: 16, ext: 0});
+  assert.deepEqual(parsed.sources.map(source => [source.id, source.domain, source.width, source.rows.length, source.label]),
+    [['usb', 'usb', 12, 12, 'Computer 7.1.4'], ['console', 'net', 6, 6, 'Console 5.1'], ['talk', 'net', 1, 2, 'Talkback']]);
+  assert.deepEqual(parsed.offers, [[0, 0], [0, 1], [1, 0], [1, 1], [2, 0], [2, 2]]);
+  assert.deepEqual(parsed.expandSets, [0, 2]);
+});
+
+test('a malformed sources section is refused, as the bridge refuses it', async () => {
+  const {readFileSync} = await import('node:fs');
+  const {artifactShape} = await import('./bridge-artifact.mjs');
+  const good = readFileSync(new URL('./fixtures/pinned-sources-vector.dsp', import.meta.url), 'utf8');
+  assert.doesNotThrow(() => artifactShape(good));
+  const bad = {
+    'no inputs': ['inputs usb 16 net 16 ext 0\n', ''],
+    'usb width': ['inputs usb 16', 'inputs usb 8'],
+    'net width': ['net 16 ext 0', 'net 33 ext 0'],
+    'ext': ['ext 0\n', 'ext 2\n'],
+    'no sources': ['sources 3\n', 'sources 0\n'],
+    'too many sources': ['sources 3\n', 'sources 13\n'],
+    'source id': ['source talk net', 'source Talk net'],
+    'duplicate id': ['source talk net', 'source console net'],
+    'domain': ['source talk net', 'source talk dante'],
+    'width': ['source talk net 1 2', 'source talk net 0 2'],
+    'wide': ['source usb usb 12 12', 'source usb usb 17 12'],
+    'rows': ['source talk net 1 2', 'source talk net 1 65'],
+    'row count': ['source talk net 1 2', 'source talk net 1 3'],
+    'usb row on net': ['0 0 1\n1 1 1', '0 16 1\n1 1 1'],
+    'net row on usb': ['0 16 0.5', '0 15 0.5'],
+    'past net': ['0 30 0.7071067811865476', '0 32 0.7071067811865476'],
+    'dest': ['0 30 0.7071067811865476', '16 30 0.7071067811865476'],
+    'pair twice': ['1 30 0.7071067811865476', '0 30 0.7071067811865476'],
+    'gain': ['0 30 0.7071067811865476', '0 30 0x1'],
+    'srclabel order': ['srclabel usb Computer 7.1.4\nsrclabel console Console 5.1', 'srclabel console Console 5.1\nsrclabel usb Computer 7.1.4'],
+    'srclabel of nothing': ['srclabel talk Talkback', 'srclabel mic Talkback'],
+    'srclabel char': ['srclabel talk Talkback', 'srclabel talk Talkbäck'],
+    'offers order': ['1 0\n1 1', '1 1\n1 0'],
+    'offers range': ['2 2\nexpandsets', '2 3\nexpandsets'],
+    'offers count': ['offers 6', 'offers 19'],
+    'a dash in version 2': ['expandsets 2\n0\n2', 'expandsets 2\n0\n-'],
+  };
+  for (const [name, [from, to]] of Object.entries(bad)) {
+    const at = good.indexOf(from);
+    assert.ok(at >= 0, `${name}: the target is in the artifact`);
+    const text = good.slice(0, at) + to + good.slice(at + from.length);
+    assert.throws(() => artifactShape(text), /monitor|expected 'end'/, name);
+  }
+});
+
+test('a preset with sources compiles to monitor 2; the default one stays monitor 1', async () => {
+  const {sourceRows} = await import('../web-ui/sources.mjs');
+  const plain = bridgeArtifact(build(phonesPreset()));
+  assert.ok(plain.includes('\nmonitor 1\n') && !plain.includes('inputs usb'), 'the default source: version 1');
+  const forced = bridgeArtifact(compile(phonesPreset(), fileDevices('in.raw', 'out.raw'), {sources: true}));
+  assert.ok(forced.includes('\nmonitor 2\ninputs usb 16 net 16 ext 0\n'), 'asked for: version 2');
+  assert.equal(forced.slice(0, forced.indexOf('monitor 2')), plain.slice(0, plain.indexOf('monitor 1')),
+               'everything before the section is the same');
+  const forcedSection = parseMonitorSection(forced);
+  assert.deepEqual(forcedSection.sources.map(source => [source.id, source.domain, source.width, source.rows.length]),
+    [['usb', 'usb', 16, 16]]);
+  assert.ok(!forcedSection.expandSets.includes(null), 'headphone rows carry their set');
+  const phones = forcedSection.sets.findIndex(set => set.kind === 'headphones');
+  assert.ok(phones >= 0 && forcedSection.expandSets.includes(phones));
+  parseMonitorSection(plain).expandSets.forEach((tag, row) => assert.ok(
+    tag === null ? forcedSection.sets[forcedSection.expandSets[row]].kind === 'headphones' : forcedSection.expandSets[row] === tag,
+    'the same rows, headphones tagged with their own set instead of reading the inputs'));
+
+  const wide = phonesPreset();
+  wide.io = {usb: 16, danteRx: 32, danteTx: 16};
+  assert.ok(bridgeArtifact(build(wide)).includes('\nmonitor 2\ninputs usb 16 net 32 ext 0\n'), '32 Dante: version 2');
+
+  const preset = phonesPreset();
+  const phonesBus = preset.buses.find(bus => bus.kind === 'headphones');
+  preset.sources = [
+    {id: 'usb', label: 'Computer', from: 'usb', first: 0, width: 16, layout: '16', map: null, levelDb: 0, offered: null, strip: null},
+    {id: 'console', label: 'Console «5.1»', from: 'dante', first: 2, width: 6, layout: '5.1', map: null, levelDb: -6, offered: null, strip: null},
+    {id: 'talk', label: 'Talkback', from: 'dante', first: 14, width: 1, layout: '1.0', map: null, levelDb: 0, offered: [phonesBus.id], strip: null},
+  ];
+  const artifact = bridgeArtifact(build(preset));
+  const section = parseMonitorSection(artifact);
+  assert.equal(section.version, 2);
+  assert.deepEqual(section.sources.map(source => source.label), ['Computer', 'Console ?5.1?', 'Talkback']);
+  assert.deepEqual(section.sources[1].rows, sourceRows(preset.sources[1]).map(row => [row.dest, row.input + 16, row.gain]),
+                   'net rows read the stage inputs after the sixteen USB ones');
+  assert.deepEqual(section.sources[2].rows.map(([dest, input]) => [dest, input]), [[0, 30], [1, 30]]);
+  const expected = [];
+  preset.buses.forEach((bus, set) => preset.sources.forEach((source, index) => {
+    if (source.offered === null || source.offered.includes(bus.id)) expected.push([set, index]);
+  }));
+  assert.deepEqual(section.offers, expected);
+  const {artifactShapeKey} = await import('./bridge-artifact.mjs');
+  const louder = structuredClone(preset);
+  louder.sources[1].levelDb = 3;
+  louder.sources[1].label = 'Desk';
+  assert.equal(await artifactShapeKey(bridgeArtifact(build(louder))), await artifactShapeKey(artifact),
+               'a source level or label is a live edit');
+  const moved = structuredClone(preset);
+  moved.sources[1].first = 3;
+  assert.notEqual(await artifactShapeKey(bridgeArtifact(build(moved))), await artifactShapeKey(artifact),
+                  'which channels a source reads is shape');
+});

@@ -776,6 +776,12 @@ _SECTION_SET_ID = re.compile(r"[a-z][a-z0-9-]{0,31}")
 _SECTION_FOLD_NAME = re.compile(r"[a-z0-9.]{1,16}")
 _FOLD_GAIN = re.compile(r"[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?")   # what std::stod takes whole
 _DBL_MIN = 2.2250738585072014e-308
+# Version 2 (`monitor 2`, the Control Room's sources): bridge_core.hpp's
+# kUsbChannels, kMaxDanteRx, kMaxSources and kMaxSourceRows.
+MONITOR_SECTION_USB = 16
+MONITOR_SECTION_NET = 32
+MONITOR_SECTION_SOURCES = 12
+MONITOR_SECTION_SOURCE_ROWS = 64
 
 
 def c_words(text: str) -> list[str]:
@@ -788,7 +794,8 @@ def read_monitor_section(version: str, lines: list[str], expand_rows: int) -> di
     Refused on anything DspStage::load refuses. Returns the shape lines (every
     line but the labels, as words joined by one space), the counts, and the
     largest fold gain."""
-    found = {"shape": [], "sets": 0, "outs": 0, "folds": 0, "maxGain": 0.0}
+    found = {"shape": [], "sets": 0, "outs": 0, "folds": 0, "maxGain": 0.0, "version": 1,
+             "inputs": None, "sources": [], "offers": []}
     text = "monitor " + version
     words = c_words(text)
     rest = iter(lines)
@@ -821,9 +828,125 @@ def read_monitor_section(version: str, lines: list[str], expand_rows: int) -> di
         shape()
         return value
 
-    if len(words) != 2 or words[1] != "1":
+    def read_sources() -> None:
+        """Version 2: from the `sources` line (already read) through the
+        offers. Refusals carry "artifact: sources: ", as the loader's
+        "dsp artifact: sources: "."""
+        nonlocal text, words
+
+        def refuse_source(why: str) -> Refused:
+            return Refused(f"artifact: sources: {why} in '{text[:80]}'")
+
+        def source_number(at: int, limit: int, what: str) -> int:
+            if at >= len(words) or not _WHOLE.fullmatch(words[at]) or int(words[at]) > limit:
+                raise refuse_source(f"{what} must be a whole number no larger than {limit}")
+            return int(words[at])
+
+        if len(words) != 2 or words[0] != "sources":
+            raise refuse_source("expected 'sources N'")
+        count = source_number(1, MONITOR_SECTION_SOURCES, "sources")
+        if count == 0:
+            raise refuse_source("a monitor section needs at least one source")
+        shape()
+        usb, net = found["inputs"]["usb"], found["inputs"]["net"]
+        sources = found["sources"]
+        for _ in range(count):
+            next_line("source")
+            if len(words) != 5 or words[0] != "source":
+                raise refuse_source("expected 'source ID DOMAIN WIDTH ROWS'")
+            if not _SECTION_SET_ID.fullmatch(words[1]):
+                raise refuse_source("source ID must match [a-z][a-z0-9-]{0,31}")
+            if any(source["id"] == words[1] for source in sources):
+                raise refuse_source("duplicate source ID")
+            ident, domain = words[1], words[2]
+            if domain == "usb":
+                low, size = 0, usb
+            elif domain == "net":
+                low, size = usb, net
+            else:
+                raise refuse_source("source domain must be usb or net")
+            if size == 0:
+                raise refuse_source("a source on a side with no inputs")
+            width = source_number(3, size, "source width")
+            if width == 0:
+                raise refuse_source("a source has at least one channel")
+            row_count = source_number(4, MONITOR_SECTION_SOURCE_ROWS, "source rows")
+            shape()
+            rows: list[tuple[int, int, float]] = []
+            seen: set[tuple[int, int]] = set()
+            for _ in range(row_count):
+                next_line("a source row")
+                if len(words) != 3:
+                    raise refuse_source("expected 'DEST IN GAIN'")
+                dest = source_number(0, ARTIFACT_CHANNELS - 1, "source destination")
+                inp = source_number(1, low + size - 1, "source input")
+                if inp < low:
+                    raise refuse_source(f"a {domain} source reads inputs {low} to {low + size - 1}")
+                if (dest, inp) in seen:
+                    raise refuse_source("a (DEST, IN) pair twice in one source")
+                seen.add((dest, inp))
+                gain = float(words[2]) if _FOLD_GAIN.fullmatch(words[2]) else None
+                if gain is None or gain != gain or gain in (float("inf"), float("-inf")) \
+                        or (abs(gain) < _DBL_MIN and any(c in "123456789" for c in words[2].lower().split("e")[0])):
+                    raise refuse_source("source gain must be a finite number")
+                found["maxGain"] = max(found["maxGain"], abs(gain))
+                rows.append((dest, inp, gain))
+                # The gain is a number, not shape: a source's level is a live edit.
+                found["shape"].append(f"{words[0]} {words[1]}")
+            sources.append({"id": ident, "domain": domain, "width": width, "rows": rows, "label": None})
+        # Source labels: zero or more, in source order. Not shape.
+        next_line("srclabel or offers")
+        last_source = -1
+        while words and words[0] == "srclabel":
+            if len(words) < 3:
+                raise refuse_source("expected 'srclabel ID TEXT'")
+            index = next((i for i, source in enumerate(sources) if source["id"] == words[1]), None)
+            if index is None:
+                raise refuse_source("a srclabel for no source")
+            if index <= last_source:
+                raise refuse_source("srclabel lines must follow source order")
+            label = None
+            at = next((i for i in range(8, len(text)) if text[i] not in " \t"), None)
+            at = next((i for i in range(at, len(text)) if text[i] in " \t"), None) if at is not None else None
+            at = next((i for i in range(at, len(text)) if text[i] not in " \t"), None) if at is not None else None
+            if at is not None:
+                label = text[at:]
+            if not label or len(label) > MONITOR_SECTION_LABEL or not all(" " <= c <= "~" for c in label):
+                raise refuse_source("a source label is 1 to 32 printable ASCII characters")
+            sources[index]["label"] = label
+            last_source = index
+            next_line("srclabel or offers")
+        if len(words) != 2 or words[0] != "offers":
+            raise refuse_source("expected 'offers N'")
+        offer_count = source_number(1, sets * count, "offers")
+        shape()
+        offers = found["offers"]
+        for _ in range(offer_count):
+            next_line("an offers row")
+            if len(words) != 2:
+                raise refuse_source("expected 'SET SOURCE'")
+            pair = (source_number(0, sets - 1, "set index"), source_number(1, count - 1, "source index"))
+            if offers and pair <= offers[-1]:
+                raise refuse_source("offers must ascend")
+            offers.append(pair)
+            shape()
+
+    if len(words) != 2 or words[1] not in ("1", "2"):
         raise refuse("unsupported monitor version")
+    v2 = words[1] == "2"
+    found["version"] = 2 if v2 else 1
     shape()
+    if v2:
+        next_line("inputs")
+        if len(words) != 7 or words[0] != "inputs" or words[1] != "usb" or words[3] != "net" or words[5] != "ext":
+            raise refuse("expected 'inputs usb U net R ext E'")
+        usb = number(2, MONITOR_SECTION_USB, "usb inputs")
+        if usb != MONITOR_SECTION_USB:
+            raise refuse(f"the usb side has {MONITOR_SECTION_USB} inputs")
+        net = number(4, MONITOR_SECTION_NET, "net inputs")
+        ext = number(6, 0, "ext inputs")
+        found["inputs"] = {"usb": usb, "net": net, "ext": ext}
+        shape()
 
     sets = header("sets", MONITOR_SECTION_SETS)
     if sets == 0:
@@ -870,8 +993,9 @@ def read_monitor_section(version: str, lines: list[str], expand_rows: int) -> di
         indices.append(index)
         shape()
 
-    # Labels: zero or more, then expandsets. Not shape.
-    next_line("label or expandsets")
+    # Labels: zero or more, then expandsets (version 2: sources). Not shape.
+    after_labels = "label or sources" if v2 else "label or expandsets"
+    next_line(after_labels)
     last_label = -1
     while words and words[0] == "label":
         if len(words) < 3:
@@ -892,7 +1016,11 @@ def read_monitor_section(version: str, lines: list[str], expand_rows: int) -> di
         if not label or len(label) > MONITOR_SECTION_LABEL or not all(" " <= c <= "~" for c in label):
             raise refuse("a label is 1 to 32 printable ASCII characters")
         last_label = index
-        next_line("label or expandsets")
+        next_line(after_labels)
+
+    if v2:
+        read_sources()
+        next_line("expandsets")
 
     if len(words) != 2 or words[0] != "expandsets":
         raise refuse("expected 'expandsets N'")
@@ -903,8 +1031,8 @@ def read_monitor_section(version: str, lines: list[str], expand_rows: int) -> di
     for _ in range(tagged):
         next_line("an expandsets row")
         if len(words) != 1:
-            raise refuse("expected a set index or '-'")
-        if words[0] != "-":
+            raise refuse("expected a set index" if v2 else "expected a set index or '-'")
+        if words[0] != "-" or v2:
             number(0, sets - 1, "set index")
         shape()
 
@@ -1024,9 +1152,11 @@ def parse_artifact(text: str, rate: int = NOMINAL_RATE) -> dict:
         read_sections(reader.count("output sections", ARTIFACT_MAX_SECTIONS))
     closing = reader.word("'end'")
     monitor_sets = 0
+    monitor_version = 0
     if closing == "monitor":
         section = read_monitor_section(reader.rest_of_line(), reader.lines[reader.line:], expand_rows)
         monitor_sets = section["sets"]
+        monitor_version = section["version"]
         # A fold gain is a mix gain at the stage's input: the same bound.
         max_gain = max(max_gain, section["maxGain"])
     elif closing != "end":
@@ -1036,7 +1166,7 @@ def parse_artifact(text: str, rate: int = NOMINAL_RATE) -> dict:
     if sections > MAX_BIQUADS:
         raise Refused(f"artifact: {sections} biquads, over the {MAX_BIQUADS} the loaded soak passed")
     return {"preset": preset, "internal": internal, "biquads": sections, "maxDelay": max_delay, "rate": rate,
-            "monitorSets": monitor_sets}
+            "monitorSets": monitor_sets, "monitorVersion": monitor_version}
 
 
 def artifact_shape(text: str) -> str:
@@ -1225,27 +1355,42 @@ def with_user_block(conf_text: str, slug: str, block: str | None) -> str:
 # will load the file, not from what it last wrote, so it holds while the unit
 # is stopped and after the binary alone is rolled back.
 MONITOR_LOADER_MARK = b"dsp artifact: monitor: "
+# Likewise for version 2 of the section (the Control Room's sources, `monitor
+# 2`): the loader's refusals for its sources, which no earlier build carries.
+SOURCES_LOADER_MARK = b"dsp artifact: sources: "
 ENGINE_BINARY_MAX = 1 << 27
 
 
-_BINARY_MONITOR_CACHE: dict[tuple[str, int, int, int, int], bool] = {}
+_BINARY_MONITOR_CACHE: dict[tuple, bool] = {}
 
 
 def binary_knows_monitor(path: Path) -> bool:
     """True when `path` is a regular file holding MONITOR_LOADER_MARK; False
     when it does not, or cannot be read (the safe side: a section is refused)."""
+    return binary_holds(path, MONITOR_LOADER_MARK)
+
+
+def binary_knows_sources(path: Path) -> bool:
+    """True when `path` is a regular file holding SOURCES_LOADER_MARK (its
+    loader reads `monitor 2`); False otherwise, or when it cannot be read."""
+    return binary_holds(path, SOURCES_LOADER_MARK)
+
+
+def binary_holds(path: Path, mark: bytes) -> bool:
+    """Whether the regular file `path` holds `mark`, read once per (file, mark)
+    while its mtime, size and inode stay; False when it cannot be read."""
     try:
         st = os.stat(path)
         if not stat.S_ISREG(st.st_mode):
             return False
-        fast_key = (str(path), st.st_mtime_ns, st.st_size, st.st_ino, st.st_dev)
+        fast_key = (str(path), st.st_mtime_ns, st.st_size, st.st_ino, st.st_dev, mark)
         if fast_key in _BINARY_MONITOR_CACHE:
             return _BINARY_MONITOR_CACHE[fast_key]
         with open(path, "rb") as handle:
             info = os.fstat(handle.fileno())
             if not stat.S_ISREG(info.st_mode):
                 return False
-            key = (str(path), info.st_mtime_ns, info.st_size, info.st_ino, info.st_dev)
+            key = (str(path), info.st_mtime_ns, info.st_size, info.st_ino, info.st_dev, mark)
             if key in _BINARY_MONITOR_CACHE:
                 return _BINARY_MONITOR_CACHE[key]
             found, tail, total = False, b"", 0
@@ -1253,10 +1398,10 @@ def binary_knows_monitor(path: Path) -> bool:
                 chunk = handle.read(1 << 20)
                 if not chunk:
                     break
-                if MONITOR_LOADER_MARK in tail + chunk:
+                if mark in tail + chunk:
                     found = True
                     break
-                tail, total = chunk[-len(MONITOR_LOADER_MARK):], total + len(chunk)
+                tail, total = chunk[-len(mark):], total + len(chunk)
     except OSError:
         return False
     _BINARY_MONITOR_CACHE[key] = found
@@ -1283,6 +1428,12 @@ class Applier:
             raise Refused(f"{what} has a monitor section and the installed {self.ENGINE} "
                           f"({self.engine_binary()}) predates it; compile without it (reload the page) "
                           f"or update the {self.ENGINE}")
+        # Version 2 (sources): an engine that knows only version 1 refuses
+        # the file at load ("unsupported monitor version").
+        if stats.get("monitorVersion") == 2 and not binary_knows_sources(self.engine_binary()):
+            raise Refused(f"{what} has Control Room sources (monitor section version 2) and the installed "
+                          f"{self.ENGINE} ({self.engine_binary()}) predates them; keep the preset to its one "
+                          f"default source or update the {self.ENGINE}")
 
     def __init__(self, inbox: Path = INBOX_DIR, state_dir: Path = STATE_DIR, conf_path: Path = CONF_PATH,
                  run_dir: Path = RUN_DIR, runner: Runner | None = None, supervisor: str = SUPERVISOR,
