@@ -8,6 +8,8 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <new>
+#include <tuple>
 #include <iostream>
 #include <stdexcept>
 #include <sstream>
@@ -15,6 +17,21 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+
+// Every allocation of the test binary is counted, so a test can say that a
+// call made none (the audio thread's contract).
+std::atomic<std::uint64_t> allocations{0};
+
+void* operator new(const std::size_t size) {
+    allocations.fetch_add(1, std::memory_order_relaxed);
+    if (void* const memory = std::malloc(size == 0 ? 1 : size)) return memory;
+    throw std::bad_alloc();
+}
+void* operator new[](const std::size_t size) { return operator new(size); }
+void operator delete(void* const memory) noexcept { std::free(memory); }
+void operator delete[](void* const memory) noexcept { std::free(memory); }
+void operator delete(void* const memory, std::size_t) noexcept { std::free(memory); }
+void operator delete[](void* const memory, std::size_t) noexcept { std::free(memory); }
 
 namespace {
 
@@ -1702,9 +1719,10 @@ void test_sources_topology_and_widths() {
 }
 
 void test_sources_audio_is_unchanged_in_a2() {
-    // Milestone A2 loads the sources; the mix is A3. Until then the stage runs
-    // the 16 USB inputs as before, and a headphones set tagged with its own
-    // set (never on a fold) reads them exactly as '-' did.
+    // Left on its default (the computer on every set), a monitor 2 artifact
+    // plays what its monitor 1 twin plays. The pinned vector's USB source is
+    // 12 wide, so this goes through the mix proper, not the passthrough; the
+    // 16-wide passthrough is test_sources_default_is_the_monitor_1_twin.
     const std::string v2 = with_section(dsp_pinned_vector(), dsp_pinned_sources_section());
     const std::string v1 = with_section(dsp_pinned_vector(),
         "monitor 1\nsets 3\nset mains speakers\nset near speakers\nset phones headphones\n"
@@ -2134,6 +2152,582 @@ void test_monitor_snap_folds() {
     check(plain.fold(0) == 0, "no section, nothing to snap");
 }
 
+
+// ------------------------------------------------------------ source mix
+//
+// Milestone A3: a `monitor 2` section's sources mixed onto each set's
+// programme, ahead of the fold-downs.
+
+struct SourceRowText {
+    std::size_t dest;
+    std::size_t in;
+    double gain;
+};
+
+std::string source_text(const std::string& id, const char* const domain, const std::size_t width,
+                        const std::vector<SourceRowText>& rows) {
+    std::ostringstream text;
+    text.precision(17);
+    text << "source " << id << ' ' << domain << ' ' << width << ' ' << rows.size() << '\n';
+    for (const SourceRowText& row : rows) text << row.dest << ' ' << row.in << ' ' << row.gain << '\n';
+    return text.str();
+}
+
+// The 16 USB inputs as they are: the default source.
+std::string usb_source(const double gain = 1.0) {
+    std::vector<SourceRowText> rows;
+    for (std::size_t channel = 0; channel < 16; ++channel) rows.push_back({channel, channel, gain});
+    return source_text("usb", "usb", 16, rows);
+}
+
+// A Dante source of `width` channels from Dante input `first`, onto the
+// programme slots `slots` in channel order.
+std::string net_source(const std::string& id, const std::size_t first, const std::vector<std::size_t>& slots,
+                       const double gain = 1.0) {
+    std::vector<SourceRowText> rows;
+    for (std::size_t channel = 0; channel < slots.size(); ++channel) {
+        rows.push_back({slots[channel], 16 + first + channel, gain});
+    }
+    return source_text(id, "net", slots.size(), rows);
+}
+
+// (id, headphones, width): the set plays programme slots 0 .. width - 1 on the
+// next `width` outputs, at unity, with nothing in the way. Every set is
+// offered every source.
+using SourceSet = std::tuple<std::string, bool, std::size_t>;
+
+std::string sources_artifact(const std::vector<SourceSet>& sets, const std::vector<std::string>& sources,
+                             const std::string& folds = "folds 0\n", const std::size_t net = 16) {
+    std::size_t outputs = 0;
+    for (const SourceSet& set : sets) outputs += std::get<2>(set);
+    std::string body = "expand " + std::to_string(outputs) + "\n";
+    std::string tags;
+    std::string outs;
+    std::size_t next = 0;
+    for (std::size_t index = 0; index < sets.size(); ++index) {
+        for (std::size_t slot = 0; slot < std::get<2>(sets[index]); ++slot, ++next) {
+            body += std::to_string(next) + " " + std::to_string(slot) + " 1\n";
+            tags += std::to_string(index) + "\n";
+            outs += "out " + std::to_string(next) + " speaker " + std::to_string(index) + "\n";
+        }
+    }
+    body += "branch 0\nassign " + std::to_string(outputs) + "\n";
+    for (std::size_t channel = 0; channel < outputs; ++channel) {
+        body += std::to_string(channel) + " " + std::to_string(channel) + " 1\n";
+    }
+    body += "output 0\n";
+    std::string section = "monitor 2\ninputs usb 16 net " + std::to_string(net) + " ext 0\nsets " +
+                          std::to_string(sets.size()) + "\n";
+    for (const SourceSet& set : sets) {
+        section += "set " + std::get<0>(set) + (std::get<1>(set) ? " headphones\n" : " speakers\n");
+    }
+    section += "outs " + std::to_string(outputs) + "\n" + outs;
+    section += "sources " + std::to_string(sources.size()) + "\n";
+    for (const std::string& source : sources) section += source;
+    section += "offers " + std::to_string(sets.size() * sources.size()) + "\n";
+    for (std::size_t set = 0; set < sets.size(); ++set) {
+        for (std::size_t source = 0; source < sources.size(); ++source) {
+            section += std::to_string(set) + " " + std::to_string(source) + "\n";
+        }
+    }
+    section += "expandsets " + std::to_string(outputs) + "\n" + tags + folds;
+    return dsp_artifact(body + section, outputs);
+}
+
+const double kRootHalf = 0.7071067811865476;
+
+// Mains on outputs 1-6 (programme L R C LFE Ls Rs), nearfields on 7-10,
+// headphones on 11-12. Sources: the computer; a 5.1 console on Dante 1-6 at
+// half level; a talkback microphone on Dante 15, to L and R at -3 dB. The
+// mains fold to stereo: the centre into L and R at one half.
+const char* const kRoomsFold = "folds 1\nfold 0 stereo 4\n0 0 1\n1 1 1\n0 2 0.5\n1 2 0.5\n";
+
+std::string rooms_artifact(const double console_gain = 0.5, const double usb_gain = 1.0) {
+    return sources_artifact(
+        {{"mains", false, 6}, {"near", false, 4}, {"phones", true, 2}},
+        {usb_source(usb_gain), net_source("console", 0, {0, 1, 2, 3, 4, 5}, console_gain),
+         source_text("talk", "net", 1, {{0, 30, kRootHalf}, {1, 30, kRootHalf}})},
+        kRoomsFold);
+}
+
+usb16x16::DspStage rooms_stage() {
+    return usb16x16::DspStage::load(rooms_artifact());
+}
+
+// `width` interleaved channels: a different sine on each, or DC.
+std::vector<float> wide_signal(const std::size_t frames, const std::size_t width, const bool dc = false) {
+    std::vector<float> block(frames * width);
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+        for (std::size_t channel = 0; channel < width; ++channel) {
+            block[frame * width + channel] = dc
+                ? 0.9F - 0.02F * static_cast<float>(channel)
+                : static_cast<float>(0.4 * std::sin(0.013 * static_cast<double>(frame * (channel + 3)) +
+                                                    0.3 * static_cast<double>(channel)));
+        }
+    }
+    return block;
+}
+
+std::vector<float> run_wide(usb16x16::DspStage& stage, const std::vector<float>& in, const std::size_t block = 48) {
+    const std::size_t width = stage.in_channels();
+    const std::size_t frames = in.size() / width;
+    std::vector<float> out(frames * 16, -9.0F);
+    for (std::size_t frame = 0; frame < frames; frame += block) {
+        stage.process(in.data() + frame * width, width, out.data() + frame * 16, std::min(block, frames - frame));
+    }
+    return out;
+}
+
+usb16x16::SourceGains gains_of(const std::vector<std::tuple<std::size_t, std::size_t, double>>& pairs,
+                               const std::size_t ramp = 1) {
+    usb16x16::SourceGains gains;
+    gains.ramp_frames = ramp;
+    for (const auto& [set, source, gain] : pairs) gains.gain[set][source] = gain;
+    return gains;
+}
+
+bool close_to(const float got, const double want) {
+    return std::abs(static_cast<double>(got) - want) <= 1.5e-7;
+}
+
+void test_sources_default_is_the_monitor_1_twin() {
+    // A real filter chain behind the default source: the `monitor 2` artifact
+    // must give the bytes its `monitor 1` twin gives, through both overloads.
+    std::string body = "expand 3\n0 0 0.5\n0 2 0.25\n1 1 -1\nbranch 1\n0 1\n";
+    body += std::string(kBellUp) + "\nassign 3\n0 0 1\n5 1 0.75\n6 0 0.5\noutput 1\n5 17 0.5 1\n";
+    body += std::string(kBellDown) + "\n";
+    const std::string v1 = "monitor 1\nsets 2\nset s speakers\nset h headphones\nouts 2\nout 0 speaker 0\nout 5 speaker 1\n"
+                           "expandsets 3\n0\n0\n-\nfolds 1\nfold 0 mono 2\n0 0 0.5\n0 1 0.5\n";
+    const std::string v2 = "monitor 2\ninputs usb 16 net 16 ext 0\nsets 2\nset s speakers\nset h headphones\n"
+                           "outs 2\nout 0 speaker 0\nout 5 speaker 1\nsources 2\n" + usb_source() +
+                           net_source("desk", 0, {0, 1}) + "offers 4\n0 0\n0 1\n1 0\n1 1\n"
+                           "expandsets 3\n0\n0\n1\nfolds 1\nfold 0 mono 2\n0 0 0.5\n0 1 0.5\n";
+    auto twin = usb16x16::DspStage::load(with_section(dsp_artifact(body, 2), v1));
+    auto in_place = usb16x16::DspStage::load(with_section(dsp_artifact(body, 2), v2));
+    auto wide = usb16x16::DspStage::load(with_section(dsp_artifact(body, 2), v2));
+    check(in_place.has_sources() && !twin.has_sources() && in_place.in_channels() == 32, "the twin has no sources");
+    check(in_place.source_gain(0, 0) == 1.0 && in_place.source_gain(1, 0) == 1.0 && in_place.source_gain(0, 1) == 0.0,
+          "at load every set plays the computer at unity and nothing else");
+    const std::vector<float> input = monitor_signal(2000);
+    std::vector<float> a = input;
+    std::vector<float> b = input;
+    // The same 16, with the Dante side carrying something that must not be heard.
+    std::vector<float> wide_in = wide_signal(2000, 32);
+    for (std::size_t frame = 0; frame < 2000; ++frame) {
+        std::copy(input.begin() + static_cast<std::ptrdiff_t>(frame * 16),
+                  input.begin() + static_cast<std::ptrdiff_t>((frame + 1) * 16),
+                  wide_in.begin() + static_cast<std::ptrdiff_t>(frame * 32));
+    }
+    for (std::size_t frame = 0; frame < 2000; frame += 100) {
+        // A fold-down on the way: the programme feeds the fold as the inputs did.
+        if (frame == 700) {
+            twin.set_fold(0, 1);
+            in_place.set_fold(0, 1);
+        }
+        twin.process(a.data() + frame * 16, 100);
+        in_place.process(b.data() + frame * 16, 100);
+    }
+    check(same_bytes(a, b), "monitor 2 on its default source is its monitor 1 twin, bit for bit (in place)");
+    std::vector<float> c(2000 * 16);
+    for (std::size_t frame = 0; frame < 2000; frame += 100) {
+        if (frame == 700) wide.set_fold(0, 1);
+        wide.process(wide_in.data() + frame * 32, 32, c.data() + frame * 16, 100);
+    }
+    check(same_bytes(a, c), "and through the wide overload, whatever the Dante side carries");
+    // The wide overload given only the 16: the rest is silence.
+    auto narrow = usb16x16::DspStage::load(with_section(dsp_artifact(body, 2), v2));
+    auto again = usb16x16::DspStage::load(with_section(dsp_artifact(body, 2), v1));
+    std::vector<float> d(500 * 16);
+    std::vector<float> e(input.begin(), input.begin() + 500 * 16);
+    narrow.process(input.data(), 16, d.data(), 500);
+    again.process(e.data(), 500);
+    check(same_bytes(d, e), "inputs the caller does not give read as silence");
+    // An unloaded stage through the wide overload is the first 16 channels.
+    usb16x16::DspStage none;
+    std::vector<float> through(4 * 16, 7.0F);
+    none.process(wide_in.data(), 32, through.data(), 4);
+    bool copied = true;
+    for (std::size_t i = 0; i < 4 * 16; ++i) copied = copied && through[i] == wide_in[(i / 16) * 32 + i % 16];
+    check(copied, "an unloaded stage copies the first 16 channels through");
+}
+
+void test_sources_layouts_map_onto_the_programme() {
+    // The standard layouts' rows, as web-ui/sources.mjs lays them, each as a
+    // Dante source on a set that plays all 16 programme slots, then through a
+    // fold-down. DC, a different level on every Dante input.
+    struct Layout {
+        const char* name;
+        std::vector<SourceRowText> rows;   // in: the source's channel, 0-based
+        std::size_t width;
+    };
+    const auto identity = [](const std::size_t width) {
+        std::vector<SourceRowText> rows;
+        for (std::size_t channel = 0; channel < width; ++channel) rows.push_back({channel, channel, 1.0});
+        return rows;
+    };
+    std::vector<SourceRowText> atmos916 = identity(8);
+    for (const auto& [channel, slot] : std::vector<std::pair<std::size_t, std::size_t>>{
+             {8, 12}, {9, 13}, {10, 8}, {11, 9}, {12, 14}, {13, 15}, {14, 10}, {15, 11}}) {
+        atmos916.push_back({slot, channel, 1.0});
+    }
+    const std::vector<Layout> layouts{
+        {"1.0", {{0, 0, kRootHalf}, {1, 0, kRootHalf}}, 1},
+        {"1.0-c", {{2, 0, 1.0}}, 1},
+        {"2.0", identity(2), 2},
+        {"5.1", identity(6), 6},
+        {"7.1.4", identity(12), 12},
+        {"9.1.4", identity(14), 14},
+        {"9.1.6", atmos916, 16},
+    };
+    const std::string fold = "folds 1\nfold 0 stereo 6\n0 0 1\n1 1 1\n0 2 0.5\n1 2 0.5\n0 4 0.25\n1 5 0.25\n";
+    for (const Layout& layout : layouts) {
+        // From Dante input 3 on (2 for the widest), so `first` is in play too.
+        const std::size_t first = layout.width > 13 ? 0 : 3;
+        std::vector<SourceRowText> rows = layout.rows;
+        for (SourceRowText& row : rows) row.in += 16 + first;
+        auto stage = usb16x16::DspStage::load(sources_artifact(
+            {{"room", false, 16}}, {usb_source(), source_text("desk", "net", layout.width, rows)}, fold));
+        check(stage.snap_source_gains(gains_of({{0, 1, 1.0}})), std::string("select the Dante source: ") + layout.name);
+        const std::vector<float> in = wide_signal(8, 32, true);
+        std::array<double, 16> programme{};
+        for (const SourceRowText& row : rows) programme[row.dest] += row.gain * static_cast<double>(in[row.in]);
+        std::vector<float> out = run_wide(stage, in);
+        bool mapped = true;
+        for (std::size_t slot = 0; slot < 16; ++slot) mapped = mapped && close_to(out[7 * 16 + slot], programme[slot]);
+        check(mapped, std::string("the layout reaches its programme slots: ") + layout.name);
+        // Folded: the programme, not the inputs, is what the fold reads.
+        stage.set_fold(0, 1);
+        stage.snap_folds();
+        out = run_wide(stage, in);
+        std::array<double, 16> folded{};
+        folded[0] = programme[0] + 0.5 * programme[2] + 0.25 * programme[4];
+        folded[1] = programme[1] + 0.5 * programme[2] + 0.25 * programme[5];
+        bool fold_ok = true;
+        for (std::size_t slot = 0; slot < 16; ++slot) fold_ok = fold_ok && close_to(out[7 * 16 + slot], folded[slot]);
+        check(fold_ok, std::string("and its fold-down reads the programme: ") + layout.name);
+    }
+}
+
+void test_sources_exclusive_switch_crossfades() {
+    // Mains from the computer to the console: one ramps out as the other
+    // ramps in, over 480 samples, with no step larger than the ramp allows.
+    auto stage = rooms_stage();
+    const std::size_t n = usb16x16::monitor_ramp_frames_fast(48000);
+    const std::vector<float> in = wide_signal(3 * n, 32, true);
+    check(stage.set_source_gains(gains_of({{0, 0, 0.0}, {0, 1, 1.0}, {1, 0, 1.0}, {2, 0, 1.0}}, n)), "the switch is accepted");
+    const std::vector<float> out = run_wide(stage, in, 37);
+    bool exact = true;
+    bool bounded = true;
+    bool others_still = true;
+    double worst = 0.0;
+    for (std::size_t slot = 0; slot < 6; ++slot) {
+        const double from = static_cast<double>(in[slot]);
+        const double to = 0.5 * static_cast<double>(in[16 + slot]);
+        double down = 1.0;
+        double up = 0.0;
+        for (std::size_t frame = 0; frame < 3 * n; ++frame) {
+            if (frame < n) {
+                down += (0.0 - 1.0) / static_cast<double>(n);
+                up += (1.0 - 0.0) / static_cast<double>(n);
+                if (frame == n - 1) {
+                    down = 0.0;
+                    up = 1.0;
+                }
+            }
+            const float got = out[frame * 16 + slot];
+            if (!close_to(got, down * from + up * to)) exact = false;
+            if (frame == 0) continue;
+            const double moved = std::abs(static_cast<double>(got) - static_cast<double>(out[(frame - 1) * 16 + slot]));
+            const double allowed = std::abs(to - from) / static_cast<double>(n) + 1.5e-7;
+            worst = std::max(worst, moved / allowed);
+            if (moved > allowed) bounded = false;
+        }
+        check(out[(n - 1) * 16 + slot] == static_cast<float>(to), "the Nth sample is the new source exactly");
+    }
+    for (std::size_t frame = 0; frame < 3 * n; ++frame) {
+        for (std::size_t output = 6; output < 12; ++output) {
+            // Nearfields and headphones stay on the computer: the inputs, untouched.
+            const std::size_t slot = output < 10 ? output - 6 : output - 10;
+            if (out[frame * 16 + output] != in[frame * 32 + slot]) others_still = false;
+        }
+    }
+    check(exact, "the crossfade is the documented arithmetic");
+    check(bounded && worst > 0.5, "no step exceeds |new - old| / N, and the bound has teeth");
+    check(others_still, "the sets that did not switch are bit-identical to their inputs throughout");
+    check(stage.source_gain(0, 0) == 0.0 && stage.source_gain(0, 1) == 1.0 && !stage.source_gains_ramping(0),
+          "and the pair ends on its target, at rest");
+
+    // A retarget mid-ramp starts from where the gain has got to: no jump.
+    auto again = rooms_stage();
+    again.set_source_gains(gains_of({{0, 0, 0.0}, {1, 0, 1.0}, {2, 0, 1.0}}, n));
+    std::vector<float> first = run_wide(again, std::vector<float>(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(100 * 32)));
+    check(again.source_gains_ramping(0) && !again.source_gains_ramping(1), "ramping, the mains only");
+    const double reached = again.source_gain(0, 0);
+    again.set_source_gains(gains_of({{0, 0, 1.0}, {1, 0, 1.0}, {2, 0, 1.0}}, n));
+    std::vector<float> second = run_wide(again, std::vector<float>(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(32)));
+    check(std::abs(reached - (1.0 - 100.0 / 480.0)) < 1e-12 &&
+              std::abs(static_cast<double>(second[0]) - static_cast<double>(first[99 * 16])) <=
+                  static_cast<double>(in[0]) / static_cast<double>(n) + 1.5e-7,
+          "a retarget mid-ramp continues from the gain it had reached");
+}
+
+void test_sources_sum_and_block_size() {
+    // Computer and console summed on the mains, talkback added on the way; the
+    // samples do not depend on how the blocks fall.
+    const std::vector<float> in = wide_signal(2400, 32);
+    const auto run = [&](const std::size_t block) {
+        auto stage = rooms_stage();
+        std::vector<float> out(2400 * 16);
+        for (std::size_t frame = 0; frame < 2400;) {
+            if (frame == 0) stage.snap_source_gains(gains_of({{0, 0, 0.5}, {0, 1, 0.25}, {1, 0, 1.0}, {2, 0, 1.0}}));
+            if (frame == 600) stage.set_source_gains(gains_of({{0, 0, 0.5}, {0, 1, 0.25}, {0, 2, 1.0}, {1, 0, 1.0}, {2, 0, 1.0}}, 480));
+            if (frame == 1500) stage.set_source_gains(gains_of({{0, 1, 1.0}, {1, 1, 0.5}, {2, 0, 1.0}}, 96));
+            std::size_t want = std::min<std::size_t>(block, 2400 - frame);
+            for (const std::size_t at : {std::size_t{600}, std::size_t{1500}}) {
+                if (frame < at) want = std::min(want, at - frame);
+            }
+            stage.process(in.data() + frame * 32, 32, out.data() + frame * 16, want);
+            frame += want;
+        }
+        return out;
+    };
+    const std::vector<float> whole = run(2400);
+    check(same_bytes(whole, run(7)) && same_bytes(whole, run(1)) && same_bytes(whole, run(64)) && same_bytes(whole, run(100)),
+          "source gains and their ramps give the same samples whatever the block size");
+    bool summed = true;
+    for (std::size_t frame = 0; frame < 600; ++frame) {
+        for (std::size_t slot = 0; slot < 6; ++slot) {
+            const double want = 0.5 * static_cast<double>(in[frame * 32 + slot]) +
+                                (0.25 * 0.5) * static_cast<double>(in[frame * 32 + 16 + slot]);
+            summed = summed && close_to(whole[frame * 16 + slot], want);
+        }
+    }
+    check(summed, "two sources on one set add, each at its gain times its rows'");
+    bool talk = true;
+    for (std::size_t frame = 1080; frame < 1500; ++frame) {
+        for (std::size_t slot = 0; slot < 6; ++slot) {
+            double want = 0.5 * static_cast<double>(in[frame * 32 + slot]) +
+                          (0.25 * 0.5) * static_cast<double>(in[frame * 32 + 16 + slot]);
+            if (slot < 2) want += kRootHalf * static_cast<double>(in[frame * 32 + 30]);
+            talk = talk && close_to(whole[frame * 16 + slot], want);
+        }
+    }
+    check(talk, "a mono source lands on L and R at -3 dB, on top of the others");
+}
+
+void test_sources_headphones_have_their_own_selection() {
+    // Mains on the computer; the headphones on the console with the talkback
+    // cued under it. Each set hears its own programme.
+    auto stage = rooms_stage();
+    check(stage.snap_source_gains(gains_of({{0, 0, 1.0}, {1, 0, 1.0}, {2, 1, 1.0}, {2, 2, 0.5}})), "the selection is accepted");
+    const std::vector<float> in = wide_signal(200, 32);
+    const std::vector<float> out = run_wide(stage, in);
+    bool mains = true;
+    bool phones = true;
+    for (std::size_t frame = 0; frame < 200; ++frame) {
+        for (std::size_t slot = 0; slot < 6; ++slot) mains = mains && out[frame * 16 + slot] == in[frame * 32 + slot];
+        for (std::size_t slot = 0; slot < 2; ++slot) {
+            const double want = 0.5 * static_cast<double>(in[frame * 32 + 16 + slot]) +
+                                (0.5 * kRootHalf) * static_cast<double>(in[frame * 32 + 30]);
+            phones = phones && close_to(out[frame * 16 + 10 + slot], want);
+        }
+    }
+    check(mains, "the mains still play the computer, bit for bit");
+    check(phones, "the headphones play their own sources at their own gains");
+    // Nothing selected: silence, exactly, and nothing else moves.
+    stage.snap_source_gains(gains_of({{0, 0, 1.0}, {1, 0, 1.0}}));
+    const std::vector<float> quiet = run_wide(stage, in);
+    bool silent = true;
+    for (std::size_t frame = 0; frame < 200; ++frame) {
+        silent = silent && quiet[frame * 16 + 10] == 0.0F && quiet[frame * 16 + 11] == 0.0F &&
+                 quiet[frame * 16] == in[frame * 32];
+    }
+    check(silent, "a set with nothing selected is silent");
+    // A fold-down asked for while a set is silent still completes.
+    stage.snap_source_gains(gains_of({{1, 0, 1.0}}));
+    stage.set_fold(0, 1);
+    run_wide(stage, in);
+    check(stage.fold_crossfading(0), "a silent set's crossfade runs");
+    run_wide(stage, wide_signal(300, 32));
+    check(stage.fold(0) == 1 && !stage.fold_crossfading(0), "and finishes");
+}
+
+void test_sources_gain_is_a_live_publish() {
+    auto stage = rooms_stage();
+    auto quieter = usb16x16::DspStage::load(rooms_artifact(0.125));
+    check(stage.shape_key() == quieter.shape_key(), "a source's level is not shape");
+    stage.snap_source_gains(gains_of({{0, 1, 1.0}, {1, 0, 1.0}, {2, 0, 1.0}}));
+    const std::vector<float> in = wide_signal(96, 32, true);
+    std::vector<float> out = run_wide(stage, in);
+    check(out[0] == static_cast<float>(0.5 * static_cast<double>(in[16])), "the console at the level the artifact gave");
+    std::string reason;
+    check(stage.publish(quieter, reason), "the new level publishes");
+    out = run_wide(stage, in);
+    check(out[0] == static_cast<float>(0.125 * static_cast<double>(in[16])) && stage.generation() == 1,
+          "and is what plays from the next block");
+    check(stage.source_gain(0, 1) == 1.0 && out[6] == in[0], "the selection is untouched by a publish");
+    // The default source's own level: off unity it is no longer the inputs
+    // themselves, and back at unity it is again.
+    auto trimmed = usb16x16::DspStage::load(rooms_artifact(0.125, 0.5));
+    check(stage.publish(trimmed, reason), "the computer's level publishes");
+    out = run_wide(stage, in);
+    check(out[6] == static_cast<float>(0.5 * static_cast<double>(in[0])), "the computer at half level");
+    check(stage.publish(quieter, reason), "and back");
+    out = run_wide(stage, in);
+    check(out[6] == in[0], "at unity it is the inputs again");
+}
+
+void test_sources_domain_fade_in() {
+    // The console plays on the mains and the headphones; the computer starts,
+    // summed onto the mains. Its side rises from silence over N; the console
+    // does not move.
+    const std::size_t n = usb16x16::monitor_ramp_frames_fast(48000);
+    const auto selection = gains_of({{0, 0, 1.0}, {0, 1, 1.0}, {1, 0, 1.0}, {2, 1, 1.0}});
+    const std::vector<float> in = wide_signal(2 * n, 32, true);
+    auto stage = rooms_stage();
+    auto steady = rooms_stage();
+    stage.snap_source_gains(selection);
+    steady.snap_source_gains(selection);
+    check(stage.domain_fade(usb16x16::SourceDomain::usb) == 1.0, "a side is at rest at 1");
+    stage.fade_in_domain(usb16x16::SourceDomain::usb, n);
+    check(stage.domain_fade(usb16x16::SourceDomain::usb) == 0.0, "a fade-in starts from silence");
+    const std::vector<float> out = run_wide(stage, in, 50);
+    const std::vector<float> reference = run_wide(steady, in, 50);
+    bool ramp = true;
+    bool bounded = true;
+    bool phones = true;
+    bool near = true;
+    double f = 0.0;
+    for (std::size_t frame = 0; frame < 2 * n; ++frame) {
+        if (frame < n) f = frame == n - 1 ? 1.0 : f + 1.0 / static_cast<double>(n);
+        for (std::size_t slot = 0; slot < 6; ++slot) {
+            const double usb = static_cast<double>(in[slot]);
+            const double net = 0.5 * static_cast<double>(in[16 + slot]);
+            ramp = ramp && close_to(out[frame * 16 + slot], f * usb + net);
+            if (frame > 0) {
+                const double moved = std::abs(static_cast<double>(out[frame * 16 + slot]) -
+                                              static_cast<double>(out[(frame - 1) * 16 + slot]));
+                bounded = bounded && moved <= usb / static_cast<double>(n) + 1.5e-7;
+            }
+        }
+        // The nearfields play the computer alone: the same ramp from nothing.
+        near = near && close_to(out[frame * 16 + 6], f * static_cast<double>(in[0]));
+        for (std::size_t output = 10; output < 12; ++output) {
+            phones = phones && out[frame * 16 + output] == reference[frame * 16 + output];
+        }
+    }
+    check(ramp, "the computer's inputs rise linearly from 0 to 1 over N under the console");
+    check(bounded, "with no step larger than 1/N of their level");
+    check(near, "on every set that plays them");
+    check(phones, "and a set on the Dante side alone is bit-identical to no fade at all");
+    check(same_bytes(std::vector<float>(out.begin() + static_cast<std::ptrdiff_t>(n * 16), out.end()),
+                     std::vector<float>(reference.begin() + static_cast<std::ptrdiff_t>(n * 16), reference.end())),
+          "after N samples the fade is not there");
+    check(stage.domain_fade(usb16x16::SourceDomain::usb) == 1.0, "and the side is at rest again");
+    // The Dante side fades the same way.
+    stage.fade_in_domain(usb16x16::SourceDomain::net, 4);
+    const std::vector<float> net_fade = run_wide(stage, in);
+    check(close_to(net_fade[10], 0.25 * 0.5 * static_cast<double>(in[16])) &&
+              net_fade[3 * 16 + 10] == reference[3 * 16 + 10],
+          "fade_in_domain(net) ramps the Dante inputs");
+}
+
+void test_sources_refusals_and_state() {
+    auto stage = rooms_stage();
+    const auto defaults = stage.default_source_gains();
+    check(defaults.gain[0][0] == 1.0 && defaults.gain[2][0] == 1.0 && defaults.gain[0][1] == 0.0 && defaults.gain[1][2] == 0.0,
+          "the default: the computer on every set that is offered it");
+    usb16x16::SourceGains bad = defaults;
+    bad.gain[1][1] = std::numeric_limits<double>::quiet_NaN();
+    check(!stage.set_source_gains(bad) && !stage.snap_source_gains(bad), "a NaN gain is refused");
+    bad.gain[1][1] = -0.5;
+    check(!stage.set_source_gains(bad), "a negative gain is refused");
+    bad.gain[1][1] = usb16x16::kMaxSourceGain * 1.01;
+    check(!stage.set_source_gains(bad), "a gain past the ceiling is refused");
+    bad.gain[1][1] = usb16x16::kMaxSourceGain;
+    bad.gain[7][11] = std::numeric_limits<double>::infinity();
+    check(stage.set_source_gains(bad), "the ceiling itself is accepted, and pairs past the artifact's are ignored");
+    // A snap drops a request not yet taken.
+    stage.snap_source_gains(defaults);
+    std::vector<float> in = wide_signal(48, 32);
+    run_wide(stage, in);
+    check(stage.source_gain(1, 1) == 0.0 && !stage.source_gains_ramping(1), "a snap drops the request before it");
+    // The newest request wins, and a zero-frame process takes it.
+    stage.set_source_gains(gains_of({{0, 1, 1.0}}, 480));
+    stage.set_source_gains(gains_of({{0, 2, 1.0}}, 480));
+    stage.process(nullptr, 0, nullptr, 0);
+    check(stage.source_gain_target(0, 2) == 1.0 && stage.source_gain_target(0, 1) == 0.0 &&
+              stage.source_gain_target(0, 0) == 0.0 && stage.source_gains_ramping(0),
+          "of two requests the audio thread takes the newer");
+    // reset() leaves the selection; a move carries it.
+    stage.reset();
+    check(stage.source_gain_target(0, 2) == 1.0 && stage.source_gains_ramping(0), "reset keeps the selection and its ramp");
+    usb16x16::DspStage moved = std::move(stage);
+    check(moved.has_sources() && !stage.has_sources(), "a move transfers the sources");
+    run_wide(moved, wide_signal(480, 32));
+    check(moved.source_gain(0, 2) == 1.0 && !moved.source_gains_ramping(0), "and the ramp in progress");
+    // An out-of-range read is 0; a stage without sources refuses.
+    check(moved.source_gain(3, 0) == 0.0 && moved.source_gain(0, 3) == 0.0 && !moved.source_gains_ramping(9), "out of range");
+    auto v1 = fold_stage();
+    check(!v1.has_sources() && !v1.set_source_gains(defaults) && !v1.snap_source_gains(defaults),
+          "a stage without sources takes no source gains");
+    v1.fade_in_domain(usb16x16::SourceDomain::usb, 480);
+    std::vector<float> block = fold_dc(4);
+    const std::vector<float> before = block;
+    v1.process(block.data(), 4);
+    check(block[0] == before[0], "and a fade-in does nothing to it");
+}
+
+void test_sources_process_does_not_allocate() {
+    auto stage = rooms_stage();
+    const std::vector<float> in = wide_signal(480, 32);
+    std::vector<float> out(480 * 16);
+    std::vector<float> narrow(480 * 16, 0.1F);
+    const auto a = gains_of({{0, 0, 0.5}, {0, 1, 0.5}, {1, 1, 1.0}, {2, 2, 0.25}}, 100);
+    const auto b = gains_of({{0, 0, 1.0}, {1, 0, 1.0}, {2, 0, 1.0}}, 100);
+    const std::uint64_t before = allocations.load();
+    for (std::size_t pass = 0; pass < 6; ++pass) {
+        stage.set_source_gains(pass % 2 == 0 ? a : b);
+        if (pass == 2) stage.fade_in_domain(usb16x16::SourceDomain::usb, 200);
+        if (pass == 3) stage.set_fold(0, 1);
+        if (pass == 4) stage.snap_source_gains(a);
+        stage.process(in.data(), 32, out.data(), 480);
+        stage.process(narrow.data(), 480);
+    }
+    check(allocations.load() == before, "process(), set_source_gains(), snap_source_gains() and fade_in_domain() allocate nothing");
+    std::vector<float> probe(16);
+    check(allocations.load() == before + 1, "the counter does see an allocation");
+}
+
+void test_sources_requests_cross_threads() {
+    // One thread asks, another plays: every gain the audio thread ever holds
+    // is one that was asked for, or on the way between two.
+    auto stage = rooms_stage();
+    // One request before the audio starts, so its first block is not the
+    // load-time default.
+    stage.set_source_gains(gains_of({}, 1));
+    std::atomic<bool> stop{false};
+    std::thread control([&]() {
+        for (std::size_t round = 0; !stop.load(std::memory_order_relaxed); ++round) {
+            const double g = (round % 5) * 0.25;
+            stage.set_source_gains(gains_of({{0, 0, g}, {0, 1, g}, {1, 0, g}, {2, 2, g}}, 1));
+        }
+    });
+    const std::vector<float> in = wide_signal(48, 32);
+    std::vector<float> out(48 * 16);
+    bool whole = true;
+    for (std::size_t block = 0; block < 20000; ++block) {
+        stage.process(in.data(), 32, out.data(), 48);
+        // A set is published whole: its four pairs always agree.
+        const double g = stage.source_gain(0, 0);
+        whole = whole && stage.source_gain(0, 1) == g && stage.source_gain(1, 0) == g && stage.source_gain(2, 2) == g &&
+                (g == 0.0 || g == 0.25 || g == 0.5 || g == 0.75 || g == 1.0);
+    }
+    stop.store(true);
+    control.join();
+    check(whole, "a set of gains reaches the audio thread whole, never torn");
+}
+
 } // namespace
 
 int main() {
@@ -2181,6 +2775,16 @@ int main() {
     test_monitor_request_during_crossfade_waits();
     test_monitor_set_fold_range_and_state();
     test_monitor_snap_folds();
+    test_sources_default_is_the_monitor_1_twin();
+    test_sources_layouts_map_onto_the_programme();
+    test_sources_exclusive_switch_crossfades();
+    test_sources_sum_and_block_size();
+    test_sources_headphones_have_their_own_selection();
+    test_sources_gain_is_a_live_publish();
+    test_sources_domain_fade_in();
+    test_sources_refusals_and_state();
+    test_sources_process_does_not_allocate();
+    test_sources_requests_cross_threads();
 
     test_level_meter_measures_a_window();
     test_level_meter_closes_windows_on_block_boundaries();

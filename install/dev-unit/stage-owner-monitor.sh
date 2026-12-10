@@ -50,10 +50,15 @@ mkdir -p "$out/src"
 for h in "${headers[@]}"; do copy_in "$por/$h" "$(bundle_path "$h")"; done
 copy_in "$por/bridge_core.cpp" dsp-core/src/bridge_core.cpp
 # The runner's other sources are not in the point of record: they are the live
-# files, unchanged since bb3cd6ca (the pinned list checks them).
-for f in dsp-core/CMakeLists.txt dsp-core/src/dsp_offline.cpp dsp-core/src/main.cpp dsp-core/src/meter_bench.cpp; do
+# files, unchanged since bb3cd6ca (the pinned list checks them). All but two
+# that moved on with the Control Room sources (2026-12): dsp_offline.cpp, which
+# now needs a bridge core this bundle does not carry, and the CMake file. The
+# ones this bundle was built from are kept in owner-monitor-src/.
+for f in dsp-core/src/main.cpp dsp-core/src/meter_bench.cpp; do
   copy_in "$f" "$f"
 done
+copy_in install/dev-unit/owner-monitor-src/CMakeLists.txt dsp-core/CMakeLists.txt
+copy_in install/dev-unit/owner-monitor-src/dsp_offline.cpp dsp-core/src/dsp_offline.cpp
 # The point of record's main.cpp is the source of the accepted owner bb3cd6ca, which carries
 # idle-phase.patch. This bundle is built from the source before it, 8c9bf80e: the patch is taken
 # back out of that frozen copy here, and the pinned list checks the result.

@@ -27,6 +27,13 @@
 // section): `FRAME fold SET NAME` asks set SET for fold NAME at that frame,
 // which the stage takes at the top of the block that starts there. A fold
 // event for an artifact without a monitor section is a script error.
+//
+// Sources (a `monitor 2` artifact). The stage then has more inputs than the
+// 16 of --in: --net-input gives the Dante side, as many channels as the
+// artifact's `inputs` line says, in the same format; without it, or past its
+// end, that side is silence. --source-script moves what each set plays, a
+// block boundary on each event's frame as for the monitor script, so the
+// result does not depend on --block either.
 
 #include "usb16x16/bridge_core.hpp"
 
@@ -110,7 +117,20 @@ int usage() {
         "  --bench-monitor GAIN   with --bench: also run the monitor block with every\n"
         "                         output at GAIN (at rest), inside the timed call\n"
         "  --bench-fold SET NAME  with --bench: put set SET on fold NAME (settled,\n"
-        "                         not crossfading) before timing\n";
+        "                         not crossfading) before timing\n"
+        "  --net-input FILE       the Dante side of a `monitor 2` artifact's inputs: as\n"
+        "                         many channels as it declares, in --format; silence\n"
+        "                         without it and past its end\n"
+        "  --source-script FILE   drive the source mix from FILE, one event a line:\n"
+        "                           FRAME ramp=N SET/SOURCE=GAIN...  set_source_gains: the pairs\n"
+        "                                                            named, the others as they were\n"
+        "                           FRAME snap SET/SOURCE=GAIN...    snap_source_gains, the same way\n"
+        "                           FRAME fade usb|net ramp=N        fade_in_domain\n"
+        "                         SET and SOURCE by index or ID; FRAME as in --monitor-script\n"
+        "  --bench-sources        time the source mix on built-in artifacts (no ARTIFACT):\n"
+        "                         passthrough, 2 sets x 2 sources x 12 channels, and\n"
+        "                         8 sets x 3 sources x 16 channels, at --block and --rate,\n"
+        "                         --bench N calls each (default 20000)\n";
     return 2;
 }
 
@@ -126,6 +146,23 @@ struct MonitorEvent {
     std::size_t fold_index{};
     usb16x16::MonitorGains::Targets targets{};
     std::uint32_t ramp{};
+};
+
+struct SourceEvent {
+    enum class Kind { gains, snap, fade };
+    std::uint64_t frame{};
+    std::size_t line{};
+    Kind kind{Kind::gains};
+    std::size_t ramp{};
+    usb16x16::SourceDomain domain{};
+    struct Pair {
+        std::string set;
+        std::string source;
+        double gain{};
+        std::size_t set_index{};
+        std::size_t source_index{};
+    };
+    std::vector<Pair> pairs;
 };
 
 // The whole of `text` as an unsigned integer, or false.
@@ -226,6 +263,98 @@ bool read_monitor_script(const std::string& path, std::vector<MonitorEvent>& eve
     return true;
 }
 
+// Reads the source script, or prints what is wrong with it and returns false.
+bool read_source_script(const std::string& path, std::vector<SourceEvent>& events) {
+    std::ifstream file(path);
+    if (!file) {
+        std::cerr << "cannot read " << path << '\n';
+        return false;
+    }
+    std::string line;
+    std::size_t number = 0;
+    const auto refuse = [&](const std::string& why) {
+        std::cerr << path << ':' << number << ": " << why << '\n';
+        return false;
+    };
+    while (std::getline(file, line)) {
+        ++number;
+        const std::size_t hash = line.find('#');
+        if (hash != std::string::npos) line.erase(hash);
+        std::istringstream words(line);
+        std::vector<std::string> fields;
+        for (std::string word; words >> word;) fields.push_back(word);
+        if (fields.empty()) continue;
+        SourceEvent event;
+        event.line = number;
+        if (!parse_unsigned(fields[0], event.frame)) return refuse("the first field must be a frame number");
+        if (!events.empty() && event.frame < events.back().frame) {
+            return refuse("frame " + fields[0] + " is before the previous event's");
+        }
+        const auto ramp = [&](const std::string& field) {
+            std::uint64_t frames = 0;
+            if (field.rfind("ramp=", 0) != 0 || !parse_unsigned(field.substr(5), frames) ||
+                frames > std::numeric_limits<std::uint32_t>::max()) {
+                return false;
+            }
+            event.ramp = static_cast<std::size_t>(frames);
+            return true;
+        };
+        if (fields.size() >= 2 && fields[1] == "fade") {
+            if (fields.size() != 4 || (fields[2] != "usb" && fields[2] != "net") || !ramp(fields[3])) {
+                return refuse("expected FRAME fade usb|net ramp=N");
+            }
+            event.kind = SourceEvent::Kind::fade;
+            event.domain = fields[2] == "net" ? usb16x16::SourceDomain::net : usb16x16::SourceDomain::usb;
+            events.push_back(event);
+            continue;
+        }
+        if (fields.size() >= 2 && fields[1] == "snap") {
+            event.kind = SourceEvent::Kind::snap;
+        } else if (fields.size() < 2 || !ramp(fields[1])) {
+            return refuse("expected ramp=N, snap or fade");
+        }
+        for (std::size_t at = 2; at < fields.size(); ++at) {
+            const std::size_t slash = fields[at].find('/');
+            const std::size_t equals = fields[at].find('=');
+            SourceEvent::Pair pair;
+            if (slash == std::string::npos || equals == std::string::npos || slash == 0 || equals < slash + 2 ||
+                !parse_double(fields[at].substr(equals + 1), pair.gain)) {
+                return refuse("expected SET/SOURCE=GAIN, found '" + fields[at] + "'");
+            }
+            if (!(pair.gain >= 0.0 && pair.gain <= usb16x16::kMaxSourceGain)) {
+                return refuse("gain in '" + fields[at] + "' is not a finite value in [0, 16]");
+            }
+            pair.set = fields[at].substr(0, slash);
+            pair.source = fields[at].substr(slash + 1, equals - slash - 1);
+            event.pairs.push_back(pair);
+        }
+        if (event.pairs.empty()) return refuse("expected at least one SET/SOURCE=GAIN");
+        events.push_back(event);
+    }
+    return true;
+}
+
+// A set and a source by index or ID, in the loaded stage's topology.
+bool resolve_pair(const usb16x16::DspStage& stage, SourceEvent::Pair& pair, std::string& why) {
+    const usb16x16::MonitorTopology& topology = stage.monitor();
+    std::uint64_t index = 0;
+    pair.set_index = parse_unsigned(pair.set, index)
+        ? (index < topology.sets.size() ? static_cast<std::size_t>(index) : usb16x16::MonitorTopology::npos)
+        : topology.set_index(pair.set);
+    if (pair.set_index == usb16x16::MonitorTopology::npos) {
+        why = "no set '" + pair.set + "'";
+        return false;
+    }
+    pair.source_index = parse_unsigned(pair.source, index)
+        ? (index < topology.sources.size() ? static_cast<std::size_t>(index) : usb16x16::MonitorTopology::npos)
+        : topology.source_index(pair.source);
+    if (pair.source_index == usb16x16::MonitorTopology::npos) {
+        why = "no source '" + pair.source + "'";
+        return false;
+    }
+    return true;
+}
+
 // A set by index or ID, and a fold by name, in the loaded stage's topology.
 bool resolve_fold(const usb16x16::DspStage& stage, const std::string& set_text, const std::string& name,
                   std::size_t& set, std::size_t& fold, std::string& why) {
@@ -302,6 +431,143 @@ int benchmark(usb16x16::DspStage& stage, usb16x16::MonitorGains* const monitor,
     return 0;
 }
 
+// --bench-sources: what the source mix costs, on artifacts built here so the
+// pipeline behind it is the least there can be (each set's programme summed
+// onto two outputs, no filter): the difference between a mixed case and the
+// passthrough with as many sets is the mix.
+struct BenchSource {
+    bool net{};
+    std::size_t first{};
+    std::size_t width{};
+};
+
+std::string bench_sources_artifact(const unsigned rate, const std::size_t sets,
+                                   const std::vector<BenchSource>& sources) {
+    std::size_t net = 0;
+    for (const BenchSource& source : sources) {
+        if (source.net) net = std::max(net, source.first + source.width);
+    }
+    net = net > 16 ? 32 : 16;
+    std::ostringstream text;
+    text << "usb16x16-dsp 1\npreset bench sources\nrate " << rate << "\nchannels 16\ninternal " << sets * 2
+         << "\nmaxdelay " << rate / 100 << "\nexpand " << sets * kChannels << '\n';
+    for (std::size_t set = 0; set < sets; ++set) {
+        for (std::size_t channel = 0; channel < kChannels; ++channel) {
+            text << set * 2 + channel % 2 << ' ' << channel << " 0.125\n";
+        }
+    }
+    text << "branch 0\nassign " << sets * 2 << '\n';
+    for (std::size_t channel = 0; channel < sets * 2; ++channel) text << channel << ' ' << channel << " 1\n";
+    text << "output 16\n";
+    for (std::size_t channel = 0; channel < kChannels; ++channel) text << channel << " 0 1 0\n";
+    text << "monitor 2\ninputs usb 16 net " << net << " ext 0\nsets " << sets << '\n';
+    for (std::size_t set = 0; set < sets; ++set) text << "set s" << set << " speakers\n";
+    text << "outs " << sets * 2 << '\n';
+    for (std::size_t channel = 0; channel < sets * 2; ++channel) text << "out " << channel << " speaker " << channel / 2 << '\n';
+    text << "sources " << sources.size() << '\n';
+    for (std::size_t index = 0; index < sources.size(); ++index) {
+        const BenchSource& source = sources[index];
+        text << "source b" << index << (source.net ? " net " : " usb ") << source.width << ' ' << source.width << '\n';
+        for (std::size_t channel = 0; channel < source.width; ++channel) {
+            text << channel << ' ' << (source.net ? kChannels : 0) + source.first + channel << " 1\n";
+        }
+    }
+    text << "offers " << sets * sources.size() << '\n';
+    for (std::size_t set = 0; set < sets; ++set) {
+        for (std::size_t index = 0; index < sources.size(); ++index) text << set << ' ' << index << '\n';
+    }
+    text << "expandsets " << sets * kChannels << '\n';
+    for (std::size_t set = 0; set < sets; ++set) {
+        for (std::size_t channel = 0; channel < kChannels; ++channel) text << set << '\n';
+    }
+    text << "folds 0\nend\n";
+    return text.str();
+}
+
+int benchmark_sources(const std::size_t block, const std::size_t runs, const unsigned rate) {
+    struct Case {
+        const char* name;
+        std::size_t sets;
+        std::vector<BenchSource> sources;
+        double gain;        // every pair; 0 leaves the load-time default (passthrough)
+        bool ramping;
+    };
+    const std::vector<BenchSource> one{{false, 0, 16}};
+    const std::vector<BenchSource> typical{{false, 0, 12}, {true, 0, 12}};
+    const std::vector<BenchSource> worst{{false, 0, 16}, {true, 0, 16}, {true, 16, 16}};
+    const std::vector<Case> cases{
+        {"passthrough-2-sets", 2, one, 0.0, false},
+        {"typical-2x2x12", 2, typical, 0.5, false},
+        {"passthrough-8-sets", 8, one, 0.0, false},
+        {"worst-8x3x16", 8, worst, 1.0 / 3.0, false},
+        {"worst-8x3x16-ramping", 8, worst, 1.0 / 3.0, true},
+    };
+    for (const Case& test : cases) {
+        usb16x16::DspStage stage;
+        try {
+            stage = usb16x16::DspStage::load(bench_sources_artifact(rate, test.sets, test.sources), rate);
+        } catch (const std::exception& error) {
+            std::cerr << "--bench-sources: " << test.name << ": " << error.what() << '\n';
+            return 4;
+        }
+        const std::size_t width = stage.in_channels();
+        std::size_t rows = 0;
+        if (test.gain != 0.0) {
+            usb16x16::SourceGains gains;
+            for (std::size_t set = 0; set < test.sets; ++set) {
+                for (std::size_t source = 0; source < test.sources.size(); ++source) gains.gain[set][source] = test.gain;
+            }
+            stage.snap_source_gains(gains);
+            for (const BenchSource& source : test.sources) rows += source.width * test.sets;
+            if (test.ramping) {
+                // A ramp longer than the run: every timed call is mid-ramp.
+                for (std::size_t set = 0; set < test.sets; ++set) {
+                    for (std::size_t source = 0; source < test.sources.size(); ++source) gains.gain[set][source] = 1.0;
+                }
+                gains.ramp_frames = std::numeric_limits<std::uint32_t>::max();
+                stage.set_source_gains(gains);
+            }
+        }
+        std::vector<float> in(block * width);
+        std::vector<float> out(block * kChannels);
+        for (std::size_t frame = 0; frame < block; ++frame) {
+            for (std::size_t channel = 0; channel < width; ++channel) {
+                in[frame * width + channel] = static_cast<float>(
+                    0.25 * std::sin(2.0 * M_PI * (55.0 * static_cast<double>(channel + 1)) *
+                                    static_cast<double>(frame) / static_cast<double>(rate)));
+            }
+        }
+        std::vector<double> spent;
+        spent.reserve(runs);
+        for (std::size_t run = 0; run < runs; ++run) {
+            const auto started = std::chrono::steady_clock::now();
+            stage.process(in.data(), width, out.data(), block);
+            const auto finished = std::chrono::steady_clock::now();
+            spent.push_back(std::chrono::duration<double, std::micro>(finished - started).count());
+        }
+        std::sort(spent.begin(), spent.end());
+        const double mean = std::accumulate(spent.begin(), spent.end(), 0.0) / static_cast<double>(runs);
+        const double audio_us = static_cast<double>(block) / static_cast<double>(rate) * 1.0e6;
+        std::cout << "{\"case\":\"" << test.name << "\",\"rate\":" << rate << ",\"block\":" << block
+                  << ",\"sets\":" << test.sets << ",\"sources\":" << test.sources.size()
+                  << ",\"in_channels\":" << width
+                  // Multiply-adds per frame in the mix (0 on the fast path).
+                  << ",\"mix_rows\":" << rows
+                  << ",\"runs\":" << runs
+                  << ",\"audio_us\":" << audio_us
+                  << ",\"min_us\":" << spent.front()
+                  << ",\"median_us\":" << spent[spent.size() / 2]
+                  << ",\"p99_us\":" << spent[static_cast<std::size_t>(static_cast<double>(spent.size()) * 0.99)]
+                  << ",\"max_us\":" << spent.back()
+                  << ",\"mean_us\":" << mean
+                  // The same, per millisecond of audio.
+                  << ",\"median_us_per_ms\":" << spent[spent.size() / 2] * 1000.0 / audio_us
+                  << ",\"mean_us_per_ms\":" << mean * 1000.0 / audio_us
+                  << "}\n";
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(const int argc, char** const argv) {
@@ -322,6 +588,9 @@ int main(const int argc, char** const argv) {
     double bench_gain = 1.0;
     std::string bench_fold_set;
     std::string bench_fold_name;
+    std::string net_path;
+    std::string source_path;
+    bool bench_sources = false;
 
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
@@ -343,6 +612,9 @@ int main(const int argc, char** const argv) {
         else if (argument == "--monitor-script") monitor_path = take();
         else if (argument == "--bench-monitor") { bench_monitor = true; bench_gain = std::stod(take()); }
         else if (argument == "--bench-fold") { bench_fold_set = take(); bench_fold_name = take(); }
+        else if (argument == "--net-input") net_path = take();
+        else if (argument == "--source-script") source_path = take();
+        else if (argument == "--bench-sources") bench_sources = true;
         else if (argument == "--format") {
             const std::string value = take();
             if (value == "s32le") format = Format::s32le;
@@ -352,11 +624,14 @@ int main(const int argc, char** const argv) {
         else if (!argument.empty() && argument.front() == '-') return usage();
         else artifact_path = argument;
     }
+    if (block == 0) { std::cerr << "--block must be positive\n"; return 2; }
+    if (bench_sources) return benchmark_sources(block, bench > 0 ? bench : 20000, rate);
     if (artifact_path.empty()) return usage();
     if (bench == 0 && !shape_only && (input_path.empty() || output_path.empty())) return usage();
-    if (block == 0) { std::cerr << "--block must be positive\n"; return 2; }
     std::vector<MonitorEvent> events;
     if (!monitor_path.empty() && !read_monitor_script(monitor_path, events)) return 6;
+    std::vector<SourceEvent> source_events;
+    if (!source_path.empty() && !read_source_script(source_path, source_events)) return 6;
 
     std::ifstream artifact_file(artifact_path, std::ios::binary);
     if (!artifact_file) {
@@ -384,6 +659,24 @@ int main(const int argc, char** const argv) {
             std::cerr << monitor_path << ':' << event.line << ": " << why << '\n';
             return 6;
         }
+    }
+    if (!source_events.empty() && !stage.has_sources()) {
+        std::cerr << source_path << ": the artifact has no sources (no `monitor 2` section)\n";
+        return 6;
+    }
+    for (SourceEvent& event : source_events) {
+        for (SourceEvent::Pair& pair : event.pairs) {
+            std::string why;
+            if (!resolve_pair(stage, pair, why)) {
+                std::cerr << source_path << ':' << event.line << ": " << why << '\n';
+                return 6;
+            }
+        }
+    }
+    const std::size_t net_channels = stage.has_sources() ? stage.monitor().inputs_net : 0;
+    if (!net_path.empty() && net_channels == 0) {
+        std::cerr << "--net-input: the artifact has no Dante inputs\n";
+        return 2;
     }
     usb16x16::DspStage update;
     if (swap) {
@@ -445,11 +738,25 @@ int main(const int argc, char** const argv) {
     std::ofstream output(output_path, std::ios::binary);
     if (!output) { std::cerr << "cannot write " << output_path << '\n'; return 3; }
 
+    std::ifstream net_input;
+    if (!net_path.empty()) {
+        net_input.open(net_path, std::ios::binary);
+        if (!net_input) { std::cerr << "cannot read " << net_path << '\n'; return 3; }
+    }
+
     const std::size_t width = bytes_per_sample(format);
     std::vector<unsigned char> raw(block * kChannels * width);
     std::vector<float> samples(block * kChannels);
+    // A stage with more than the 16 USB inputs is fed from this, the USB side
+    // first and the Dante side after it; otherwise the 16 run in place.
+    const std::size_t stage_width = stage.in_channels();
+    const bool wide = stage_width > kChannels;
+    std::vector<float> stage_in(wide ? block * stage_width : 0);
+    std::vector<unsigned char> net_raw(block * net_channels * width);
+    usb16x16::SourceGains source_gains = stage.default_source_gains();
     std::uint64_t frames_done = 0;
     std::size_t next_event = 0;
+    std::size_t next_source = 0;
 
     while (input) {
         // Every event due at this frame, in file order. Each publish is taken
@@ -473,10 +780,33 @@ int main(const int argc, char** const argv) {
                 monitor.process(nullptr, 0);
             }
         }
+        while (next_source < source_events.size() && source_events[next_source].frame == frames_done) {
+            const SourceEvent& event = source_events[next_source++];
+            if (event.kind == SourceEvent::Kind::fade) {
+                stage.fade_in_domain(event.domain, event.ramp);
+                continue;
+            }
+            for (const SourceEvent::Pair& pair : event.pairs) {
+                source_gains.gain[pair.set_index][pair.source_index] = pair.gain;
+            }
+            source_gains.ramp_frames = event.ramp;
+            const bool taken = event.kind == SourceEvent::Kind::snap ? stage.snap_source_gains(source_gains)
+                                                                     : stage.set_source_gains(source_gains);
+            if (!taken) {
+                std::cerr << source_path << ':' << event.line << ": refused\n";
+                return 6;
+            }
+            // Taken at once, so several events on one frame apply in turn.
+            stage.process(nullptr, 0, nullptr, 0);
+        }
         // A block boundary on the next event's frame.
         std::size_t want = block;
         if (next_event < events.size()) {
             want = static_cast<std::size_t>(std::min<std::uint64_t>(want, events[next_event].frame - frames_done));
+        }
+        if (next_source < source_events.size()) {
+            want = static_cast<std::size_t>(
+                std::min<std::uint64_t>(want, source_events[next_source].frame - frames_done));
         }
         input.read(reinterpret_cast<char*>(raw.data()),
                    static_cast<std::streamsize>(want * kChannels * width));
@@ -485,6 +815,25 @@ int main(const int argc, char** const argv) {
         if (frames == 0) break;
         for (std::size_t index = 0; index < frames * kChannels; ++index) {
             samples[index] = decode(raw.data() + index * width, format);
+        }
+        if (wide) {
+            std::size_t net_frames = 0;
+            if (net_input.is_open() && net_input) {
+                net_input.read(reinterpret_cast<char*>(net_raw.data()),
+                               static_cast<std::streamsize>(frames * net_channels * width));
+                net_frames = static_cast<std::size_t>(net_input.gcount()) / (net_channels * width);
+            }
+            for (std::size_t frame = 0; frame < frames; ++frame) {
+                float* const into = stage_in.data() + frame * stage_width;
+                std::copy(samples.data() + frame * kChannels, samples.data() + (frame + 1) * kChannels, into);
+                std::fill(into + kChannels, into + stage_width, 0.0F);
+                if (frame < net_frames) {
+                    for (std::size_t channel = 0; channel < net_channels; ++channel) {
+                        into[kChannels + channel] =
+                            decode(net_raw.data() + (frame * net_channels + channel) * width, format);
+                    }
+                }
+            }
         }
         if (swap && frames_done >= swap_frame) {
             // The first block boundary at or after the frame, once.
@@ -499,7 +848,8 @@ int main(const int argc, char** const argv) {
             swap = false;
         }
         if (!bypass) {
-            stage.process(samples.data(), frames);
+            if (wide) stage.process(stage_in.data(), stage_width, samples.data(), frames);
+            else stage.process(samples.data(), frames);
         }
         monitor.process(samples.data(), frames);
         for (std::size_t index = 0; index < frames * kChannels; ++index) {
@@ -516,6 +866,12 @@ int main(const int argc, char** const argv) {
                   << events[next_event].frame << " is past the end of the input\n";
         return 6;
     }
+    if (next_source < source_events.size()) {
+        std::cerr << source_path << ':' << source_events[next_source].line << ": event at frame "
+                  << source_events[next_source].frame << " is past the end of the input\n";
+        return 6;
+    }
     if (!events.empty()) std::cerr << "MONITOR events=" << events.size() << '\n';
+    if (!source_events.empty()) std::cerr << "SOURCES events=" << source_events.size() << '\n';
     return 0;
 }

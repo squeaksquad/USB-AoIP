@@ -533,13 +533,23 @@ DspStage::DspStage(DspStage&& other) noexcept
       fold_step_(other.fold_step_),
       fold_state_(other.fold_state_),
       views_(std::move(other.views_)),
-      tile_(std::move(other.tile_)) {
+      tile_(std::move(other.tile_)),
+      source_count_(other.source_count_),
+      source_rows_(std::move(other.source_rows_)),
+      source_spans_(other.source_spans_),
+      source_domain_(other.source_domain_),
+      source_state_(other.source_state_),
+      source_sets_(other.source_sets_),
+      source_back_(other.source_back_),
+      source_front_(other.source_front_),
+      source_middle_(other.source_middle_.load(std::memory_order_relaxed)) {
     for (std::size_t set = 0; set < fold_request_.size(); ++set) {
         fold_request_[set].store(other.fold_request_[set].load(std::memory_order_relaxed), std::memory_order_relaxed);
     }
     other.internal_channels_ = 0;
     other.has_monitor_ = false;
     other.monitor_sets_ = 0;
+    other.source_count_ = 0;
 }
 
 DspStage& DspStage::operator=(DspStage&& other) noexcept {
@@ -580,6 +590,15 @@ DspStage& DspStage::operator=(DspStage&& other) noexcept {
         fold_state_ = other.fold_state_;
         views_ = std::move(other.views_);
         tile_ = std::move(other.tile_);
+        source_count_ = other.source_count_;
+        source_rows_ = std::move(other.source_rows_);
+        source_spans_ = other.source_spans_;
+        source_domain_ = other.source_domain_;
+        source_state_ = other.source_state_;
+        source_sets_ = other.source_sets_;
+        source_back_ = other.source_back_;
+        source_front_ = other.source_front_;
+        source_middle_.store(other.source_middle_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         for (std::size_t set = 0; set < fold_request_.size(); ++set) {
             fold_request_[set].store(other.fold_request_[set].load(std::memory_order_relaxed),
                                      std::memory_order_relaxed);
@@ -587,6 +606,7 @@ DspStage& DspStage::operator=(DspStage&& other) noexcept {
         other.internal_channels_ = 0;
         other.has_monitor_ = false;
         other.monitor_sets_ = 0;
+        other.source_count_ = 0;
     }
     return *this;
 }
@@ -716,19 +736,42 @@ DspStage DspStage::load(const std::string_view text, const unsigned running_rate
         stage.views_.assign(stage.monitor_sets_ * kChannels, 0.0);
         if (stage.monitor_.version == 2) {
             stage.in_channels_ = stage.monitor_.inputs_usb + stage.monitor_.inputs_net + stage.monitor_.inputs_ext;
+            stage.source_count_ = stage.monitor_.sources.size();
+            for (std::size_t index = 0; index < stage.source_count_; ++index) {
+                const MonitorTopology::Source& source = stage.monitor_.sources[index];
+                stage.source_spans_[index] = {static_cast<std::uint32_t>(stage.source_rows_.size()),
+                                              static_cast<std::uint32_t>(source.rows.size())};
+                stage.source_domain_[index] = source.domain == MonitorTopology::Domain::net ? 1 : 0;
+                for (const MonitorTopology::SourceRow& row : source.rows) {
+                    stage.source_rows_.push_back({static_cast<std::uint16_t>(row.dest), static_cast<std::uint16_t>(row.in)});
+                    numbers.source_gain.push_back(row.gain);
+                }
+            }
+            const SourceGains initial = stage.default_source_gains();
+            for (std::size_t set = 0; set < stage.monitor_sets_; ++set) {
+                for (std::size_t source = 0; source < stage.source_count_; ++source) {
+                    Ramp& pair = stage.source_state_.pair[set][source];
+                    pair.gain = initial.gain[set][source];
+                    pair.target = pair.gain;
+                }
+            }
         }
     } else if (closing != "end") {
         throw std::runtime_error("dsp artifact: expected 'end', found '" + closing + "'");
     }
 
     stage.index_sections(numbers);
+    stage.index_sources(numbers);
     // The second set is sized now, so a publish never allocates.
     stage.sets_[1] = numbers;
     stage.states_.assign(numbers.sections.size(), State{});
     stage.inputs_.assign(stage.branches_.size() + kChannels, State{});
     stage.delay_lines_.assign(kChannels * stage.max_delay_, 0.0);
     stage.delay_write_.fill(0);
-    stage.tile_.assign((2 * kChannels + stage.internal_channels_) * kTile, 0.0);
+    // Two rows more with sources: each side's fade over a tile.
+    stage.tile_.assign((stage.in_channels_ + stage.internal_channels_ + kChannels + stage.monitor_sets_ * kChannels +
+                        (stage.source_count_ > 0 ? 2 : 0)) * kTile,
+                       0.0);
     stage.shape_ = shape_text(stage);
     return stage;
 }
@@ -805,6 +848,8 @@ bool DspStage::publish(const DspStage& other, std::string& reason) noexcept {
     std::copy(from.run_count.begin(), from.run_count.end(), inactive.run_count.begin());
     std::copy(from.expand_gain.begin(), from.expand_gain.end(), inactive.expand_gain.begin());
     std::copy(from.assign_gain.begin(), from.assign_gain.end(), inactive.assign_gain.begin());
+    std::copy(from.source_gain.begin(), from.source_gain.end(), inactive.source_gain.begin());
+    std::copy(from.source_unit.begin(), from.source_unit.end(), inactive.source_unit.begin());
     inactive.output_gain = from.output_gain;
     inactive.output_delay = from.output_delay;
     delay_samples_ = static_cast<std::size_t>(
@@ -836,6 +881,20 @@ void DspStage::index_sections(Coefficients& c) const {
     for (std::size_t row = 0; row < branches_.size(); ++row) chain(row, branches_[row].first, branches_[row].count);
     for (std::size_t channel = 0; channel < kChannels; ++channel) {
         chain(branches_.size() + channel, outputs_[channel].first, outputs_[channel].count);
+    }
+}
+
+void DspStage::index_sources(Coefficients& c) const {
+    c.source_unit.assign(source_count_, 0);
+    for (std::size_t source = 0; source < source_count_; ++source) {
+        const FoldSpan& span = source_spans_[source];
+        // No (DEST, IN) pair comes twice in a source, so 16 rows with
+        // dest == in are the 16 USB inputs, each once.
+        bool unit = span.count == kChannels;
+        for (std::uint32_t row = span.first; unit && row < span.first + span.count; ++row) {
+            unit = source_rows_[row].dest == source_rows_[row].in && c.source_gain[row] == 1.0;
+        }
+        c.source_unit[source] = unit ? 1 : 0;
     }
 }
 
@@ -1012,14 +1071,229 @@ const double* DspStage::fold_view(const std::size_t set, const double* const in)
     return view;
 }
 
+const double* DspStage::fold_tile(const std::size_t set, const double* const programme, double* const own,
+                                  const std::size_t frames) noexcept {
+    FoldState& state = fold_state_[set];
+    if (state.remaining == 0 && state.current == 0) return programme;
+    if (programme == nullptr) {
+        // Silence folds to silence; a crossfade still runs its course.
+        for (std::size_t frame = 0; frame < frames && state.remaining > 0; ++frame) {
+            state.a += fold_step_;
+            if (--state.remaining == 0) {
+                state.a = 1.0;
+                state.current = state.to;
+            }
+        }
+        return nullptr;
+    }
+    // The views advance a crossfade sample by sample, so this stays frame by
+    // frame. `own` may be `programme`: each frame is read whole before it is
+    // written.
+    std::array<double, kChannels> frame_in{};
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+        for (std::size_t channel = 0; channel < kChannels; ++channel) {
+            frame_in[channel] = programme[channel * kTile + frame];
+        }
+        const double* const view = fold_view(set, frame_in.data());
+        for (std::size_t channel = 0; channel < kChannels; ++channel) {
+            own[channel * kTile + frame] = view[channel];
+        }
+    }
+    return own;
+}
+
+// ------------------------------------------------------------- source mix
+
+SourceGains DspStage::default_source_gains() const noexcept {
+    SourceGains gains;
+    gains.ramp_frames = 1;
+    if (source_count_ == 0 || source_domain_[0] != 0) return gains;
+    for (std::size_t set = 0; set < monitor_sets_; ++set) {
+        if (monitor_.offered(set, 0)) gains.gain[set][0] = 1.0;
+    }
+    return gains;
+}
+
+bool DspStage::source_gains_ok(const SourceGains& targets) const noexcept {
+    if (source_count_ == 0) return false;
+    for (std::size_t set = 0; set < monitor_sets_; ++set) {
+        for (std::size_t source = 0; source < source_count_; ++source) {
+            const double g = targets.gain[set][source];
+            // Written so that NaN fails too: every comparison with it is false.
+            if (!(g >= 0.0 && g <= kMaxSourceGain)) return false;
+        }
+    }
+    return true;
+}
+
+bool DspStage::set_source_gains(const SourceGains& targets) noexcept {
+    if (!source_gains_ok(targets)) return false;
+    source_sets_[source_back_] = targets;
+    // The filled set becomes the middle one, marked; what was there (taken
+    // already, or an older request never taken) is the control thread's now.
+    source_back_ = source_middle_.exchange(source_back_ | kSourceDirty, std::memory_order_acq_rel) & 3U;
+    return true;
+}
+
+void DspStage::take_source_gains() noexcept {
+    if ((source_middle_.load(std::memory_order_relaxed) & kSourceDirty) == 0) return;
+    source_front_ = source_middle_.exchange(source_front_, std::memory_order_acq_rel) & 3U;
+    const SourceGains& targets = source_sets_[source_front_];
+    const std::uint32_t frames = static_cast<std::uint32_t>(
+        std::clamp<std::size_t>(targets.ramp_frames, 1, std::numeric_limits<std::uint32_t>::max()));
+    for (std::size_t set = 0; set < monitor_sets_; ++set) {
+        for (std::size_t source = 0; source < source_count_; ++source) {
+            Ramp& pair = source_state_.pair[set][source];
+            const double t = targets.gain[set][source];
+            if (t == pair.target) continue;
+            pair.target = t;
+            if (pair.gain == t) {
+                pair.remaining = 0;
+                continue;
+            }
+            pair.step = (t - pair.gain) / static_cast<double>(frames);
+            pair.remaining = frames;
+        }
+    }
+}
+
+bool DspStage::snap_source_gains(const SourceGains& targets) noexcept {
+    if (!source_gains_ok(targets)) return false;
+    // A request not yet taken is older than this one: drop it.
+    if ((source_middle_.load(std::memory_order_relaxed) & kSourceDirty) != 0) {
+        source_front_ = source_middle_.exchange(source_front_, std::memory_order_acq_rel) & 3U;
+    }
+    for (std::size_t set = 0; set < monitor_sets_; ++set) {
+        for (std::size_t source = 0; source < source_count_; ++source) {
+            Ramp& pair = source_state_.pair[set][source];
+            pair.gain = targets.gain[set][source];
+            pair.target = pair.gain;
+            pair.remaining = 0;
+        }
+    }
+    return true;
+}
+
+void DspStage::fade_in_domain(const SourceDomain domain, const std::size_t ramp_frames) noexcept {
+    Ramp& fade = source_state_.fade[domain == SourceDomain::net ? 1 : 0];
+    const std::uint32_t frames = static_cast<std::uint32_t>(
+        std::clamp<std::size_t>(ramp_frames, 1, std::numeric_limits<std::uint32_t>::max()));
+    fade.gain = 0.0;
+    fade.target = 1.0;
+    fade.step = 1.0 / static_cast<double>(frames);
+    fade.remaining = frames;
+}
+
+double DspStage::source_gain(const std::size_t set, const std::size_t source) const noexcept {
+    return set < monitor_sets_ && source < source_count_ ? source_state_.pair[set][source].gain : 0.0;
+}
+
+double DspStage::source_gain_target(const std::size_t set, const std::size_t source) const noexcept {
+    return set < monitor_sets_ && source < source_count_ ? source_state_.pair[set][source].target : 0.0;
+}
+
+bool DspStage::source_gains_ramping(const std::size_t set) const noexcept {
+    if (set >= monitor_sets_) return false;
+    for (std::size_t source = 0; source < source_count_; ++source) {
+        if (source_state_.pair[set][source].remaining > 0) return true;
+    }
+    return false;
+}
+
+double DspStage::domain_fade(const SourceDomain domain) const noexcept {
+    return source_state_.fade[domain == SourceDomain::net ? 1 : 0].gain;
+}
+
+const double* DspStage::mix_sources(const Coefficients& c, const std::size_t set, const double* const in,
+                                    double* const own, const std::size_t frames,
+                                    const double* const* const fades) noexcept {
+    Ramp* const pairs = source_state_.pair[set];
+    bool ramping = false;
+    std::size_t playing = 0;
+    std::size_t only = 0;
+    for (std::size_t source = 0; source < source_count_; ++source) {
+        if (pairs[source].remaining > 0) {
+            ramping = true;
+        } else if (pairs[source].gain != 0.0) {
+            ++playing;
+            only = source;
+        }
+    }
+    if (!ramping) {
+        if (playing == 0) return nullptr;
+        if (playing == 1 && pairs[only].gain == 1.0 && c.source_unit[only] != 0 && fades[0] == nullptr &&
+            source_state_.fade[0].gain == 1.0) {
+            return in;
+        }
+    }
+    for (std::size_t channel = 0; channel < kChannels; ++channel) {
+        std::fill(own + channel * kTile, own + channel * kTile + frames, 0.0);
+    }
+    for (std::size_t source = 0; source < source_count_; ++source) {
+        Ramp& pair = pairs[source];
+        const std::size_t domain = source_domain_[source];
+        const double* const fade = fades[domain];
+        const FoldSpan& span = source_spans_[source];
+        if (pair.remaining == 0 && fade == nullptr) {
+            // At rest: one factor for the tile.
+            const double factor = pair.gain * source_state_.fade[domain].gain;
+            if (pair.gain == 0.0) continue;
+            for (std::uint32_t row = span.first; row < span.first + span.count; ++row) {
+                const double weight = factor * c.source_gain[row];
+                const double* const from = in + source_rows_[row].in * kTile;
+                double* const into = own + source_rows_[row].dest * kTile;
+                for (std::size_t frame = 0; frame < frames; ++frame) into[frame] += weight * from[frame];
+            }
+            continue;
+        }
+        // Moving: the pair's gain times its side's fade, sample by sample. A
+        // local, so the compiler knows the rows below do not write it.
+        std::array<double, kTile> scale{};
+        const double rest = source_state_.fade[domain].gain;
+        for (std::size_t frame = 0; frame < frames; ++frame) {
+            if (pair.remaining > 0) {
+                pair.gain += pair.step;
+                if (--pair.remaining == 0) pair.gain = pair.target;
+            }
+            scale[frame] = pair.gain * (fade != nullptr ? fade[frame] : rest);
+        }
+        for (std::uint32_t row = span.first; row < span.first + span.count; ++row) {
+            const double gain = c.source_gain[row];
+            const double* const from = in + source_rows_[row].in * kTile;
+            double* const into = own + source_rows_[row].dest * kTile;
+            for (std::size_t frame = 0; frame < frames; ++frame) into[frame] += (scale[frame] * gain) * from[frame];
+        }
+    }
+    return own;
+}
+
 void DspStage::process(float* const interleaved, const std::size_t frames) noexcept {
     if (internal_channels_ == 0) {
         return;
     }
+    run(interleaved, kChannels, interleaved, frames);
+}
+
+void DspStage::process(const float* const in, const std::size_t in_channels, float* const out,
+                       const std::size_t frames) noexcept {
+    if (internal_channels_ == 0) {
+        // Direct mode is the absence of the stage: the first 16 channels, as they are.
+        if (in_channels == kChannels && in == out) return;
+        const std::size_t given = std::min(in_channels, kChannels);
+        for (std::size_t frame = 0; frame < frames; ++frame) {
+            for (std::size_t channel = 0; channel < kChannels; ++channel) {
+                out[frame * kChannels + channel] = channel < given ? in[frame * in_channels + channel] : 0.0F;
+            }
+        }
+        return;
+    }
+    run(in, in_channels, out, frames);
+}
+
+void DspStage::run(const float* const input, const std::size_t in_channels, float* const output,
+                   const std::size_t frames) noexcept {
     // Fold requests, once per block: a set that is not crossfading and is
-    // asked for another fold starts one here. Any set off full or crossfading
-    // makes this block read views; otherwise the expand loop is today's.
-    bool folding = false;
+    // asked for another fold starts one here.
     for (std::size_t set = 0; set < monitor_sets_; ++set) {
         FoldState& state = fold_state_[set];
         if (state.remaining == 0) {
@@ -1030,8 +1304,9 @@ void DspStage::process(float* const interleaved, const std::size_t frames) noexc
                 state.a = 0.0;
             }
         }
-        folding = folding || state.remaining > 0 || state.current != 0;
     }
+    // The source gains the control thread asked for, the same way.
+    if (source_count_ > 0) take_source_gains();
     // One acquire per block: this block runs on one set throughout. The
     // publish count is read after the index so the value seen is at least
     // the one that went with this set; recording it releases the other set
@@ -1067,49 +1342,68 @@ void DspStage::process(float* const interleaved, const std::size_t frames) noexc
     }
 
     // Planar scratch, kTile frames per row.
+    const std::size_t width = in_channels_;
+    const std::size_t given = std::min(in_channels, width);
     const std::size_t internal_channels = internal_channels_;
     const std::size_t branch_count = branches_.size();
     double* const in = tile_.data();
-    double* const internal = in + kChannels * kTile;
+    double* const internal = in + width * kTile;
     double* const out = internal + internal_channels * kTile;
+    double* const programmes = out + kChannels * kTile;
+    const bool tagged = !expand_view_.empty();
+    const bool mixing = source_count_ > 0;
+    // Inputs the caller does not carry are silence; nothing else writes these rows.
+    if (given < width) std::fill(in + given * kTile, in + width * kTile, 0.0);
 
     for (std::size_t start = 0; start < frames; start += kTile) {
         const std::size_t n = std::min(kTile, frames - start);
-        float* const block = interleaved + start * kChannels;
+        const float* const block_in = input + start * in_channels;
+        float* const block = output + start * kChannels;
         for (std::size_t frame = 0; frame < n; ++frame) {
-            const float* const source = block + frame * kChannels;
-            for (std::size_t channel = 0; channel < kChannels; ++channel) {
+            const float* const source = block_in + frame * in_channels;
+            for (std::size_t channel = 0; channel < given; ++channel) {
                 in[channel * kTile + frame] = static_cast<double>(source[channel]);
             }
         }
+        // Each set's view of this tile: its programme (the inputs, without
+        // sources) through its fold. Index 0 is the inputs, for an untagged row.
+        std::array<const double*, MonitorTopology::kMaxSets + 1> views{};
+        views[0] = in;
+        if (monitor_sets_ > 0) {
+            // With sources: each side's fade over this tile, where it is moving.
+            double* const ramps = programmes + monitor_sets_ * kChannels * kTile;
+            const double* fades[2] = {nullptr, nullptr};
+            if (mixing) {
+                for (std::size_t domain = 0; domain < 2; ++domain) {
+                    Ramp& fade = source_state_.fade[domain];
+                    if (fade.remaining == 0) continue;
+                    double* const tile = ramps + domain * kTile;
+                    for (std::size_t frame = 0; frame < n; ++frame) {
+                        if (fade.remaining > 0) {
+                            fade.gain += fade.step;
+                            if (--fade.remaining == 0) fade.gain = fade.target;
+                        }
+                        tile[frame] = fade.gain;
+                    }
+                    fades[domain] = tile;
+                }
+            }
+            for (std::size_t set = 0; set < monitor_sets_; ++set) {
+                double* const own = programmes + set * kChannels * kTile;
+                const double* const programme = mixing ? mix_sources(c, set, in, own, n, fades) : in;
+                views[set + 1] = fold_tile(set, programme, own, n);
+            }
+        }
         std::fill(internal, internal + internal_channels * kTile, 0.0);
-        if (folding) {
-            // The views advance a crossfade sample by sample, so this path
-            // stays frame by frame; it writes the same planar rows.
-            std::array<double, kChannels> frame_in{};
-            std::array<const double*, MonitorTopology::kMaxSets + 1> sources{};
-            sources[0] = frame_in.data();
-            for (std::size_t frame = 0; frame < n; ++frame) {
-                for (std::size_t channel = 0; channel < kChannels; ++channel) {
-                    frame_in[channel] = in[channel * kTile + frame];
-                }
-                for (std::size_t set = 0; set < monitor_sets_; ++set) {
-                    sources[set + 1] = fold_view(set, frame_in.data());
-                }
-                for (std::size_t row = 0; row < expand_.size(); ++row) {
-                    const MixEntry& entry = expand_[row];
-                    internal[entry.dest * kTile + frame] +=
-                        c.expand_gain[row] * sources[expand_view_[row]][entry.source];
-                }
-            }
-        } else {
-            for (std::size_t row = 0; row < expand_.size(); ++row) {
-                const MixEntry& entry = expand_[row];
-                const double gain = c.expand_gain[row];
-                const double* const source = in + entry.source * kTile;
-                double* const dest = internal + entry.dest * kTile;
-                for (std::size_t frame = 0; frame < n; ++frame) dest[frame] += gain * source[frame];
-            }
+        for (std::size_t row = 0; row < expand_.size(); ++row) {
+            const MixEntry& entry = expand_[row];
+            const double* const view = tagged ? views[expand_view_[row]] : in;
+            // A silent programme adds nothing.
+            if (view == nullptr) continue;
+            const double gain = c.expand_gain[row];
+            const double* const source = view + entry.source * kTile;
+            double* const dest = internal + entry.dest * kTile;
+            for (std::size_t frame = 0; frame < n; ++frame) dest[frame] += gain * source[frame];
         }
         // Branches in row order: two on one internal channel run one after the
         // other on it, as they did per frame.

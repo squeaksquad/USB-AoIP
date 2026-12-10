@@ -53,7 +53,7 @@ bash "$tmp/repo/install/dev-unit/stage-owner-monitor.sh" "$tmp/copy-bundle" >/de
 echo "// changed" >> "$tmp/repo/dante/owner/point-of-record/servo.hpp"
 bash "$tmp/repo/install/dev-unit/stage-owner-monitor.sh" "$tmp/copy-bundle" > "$tmp/changed.out" 2>&1 && bad "a changed header staged"
 grep -q 'servo.hpp' "$tmp/changed.out" || bad "the refusal does not name the changed file"
-cp "$repo/dante/owner/point-of-record/servo.hpp" "$tmp/repo/dante/owner/point-of-record/servo.hpp"; echo "// changed" >> "$tmp/repo/dsp-core/src/dsp_offline.cpp"
+cp "$repo/dante/owner/point-of-record/servo.hpp" "$tmp/repo/dante/owner/point-of-record/servo.hpp"; echo "// changed" >> "$tmp/repo/install/dev-unit/owner-monitor-src/dsp_offline.cpp"
 bash "$tmp/repo/install/dev-unit/stage-owner-monitor.sh" "$tmp/copy-bundle" >/dev/null 2>&1 && bad "a changed runner source staged"
 [ $fail = $before ] && ok "the bundle stages ($listed files, list $(sha "$tmp/bundle/owner-monitor.sha256" | cut -c1-8)), is the pinned one, and a changed source fails staging"
 
