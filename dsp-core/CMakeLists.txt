@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(usb16x16_bridge_core
     src/bridge_core.cpp
+    src/input_strip.cpp
 )
 target_include_directories(usb16x16_bridge_core PUBLIC include)
 target_compile_options(usb16x16_bridge_core PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -24,6 +25,11 @@ add_executable(usb16x16-meter-bench src/meter_bench.cpp)
 target_link_libraries(usb16x16-meter-bench PRIVATE usb16x16_bridge_core)
 target_compile_options(usb16x16-meter-bench PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
+# Standalone double-precision runner and micro-benchmark for StripBank (Phase B).
+add_executable(usb16x16-strip-verify src/strip_offline.cpp)
+target_link_libraries(usb16x16-strip-verify PRIVATE usb16x16_bridge_core)
+target_compile_options(usb16x16-strip-verify PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(usb16x16_bridge_tests tests/bridge_tests.cpp)
@@ -34,6 +40,11 @@ if(BUILD_TESTING)
         USB16X16_MONITOR_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/../dsp-compiler/fixtures/pinned-monitor-vector.dsp"
         USB16X16_SOURCES_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/../dsp-compiler/fixtures/pinned-sources-vector.dsp")
     add_test(NAME bridge_core COMMAND usb16x16_bridge_tests)
+
+    add_executable(usb16x16_strip_tests tests/strip_tests.cpp)
+    target_link_libraries(usb16x16_strip_tests PRIVATE usb16x16_bridge_core)
+    target_compile_options(usb16x16_strip_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME input_strip COMMAND usb16x16_strip_tests)
 endif()
 
 find_path(ALSA_INCLUDE_DIR alsa/asoundlib.h)
