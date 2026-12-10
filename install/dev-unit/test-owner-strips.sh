@@ -22,6 +22,7 @@ cmp -s "$tmp/bundle/owner-strips.sha256" "$repo/install/dev-unit/owner-strips.sh
 grep -q "^manifest_sha256=$(sha "$tmp/bundle/owner-strips.sha256")\$" "$tmp/bundle/install-owner-strips.sh" || bad "the installer does not carry the list's hash"
 for f in src/dante/owner/net_mix.hpp src/dante/owner/main.cpp src/dante/owner/dsp_path.hpp \
          src/dante/owner/dsp_live.hpp src/dante/owner/monitor_ctl.hpp src/dante/owner/meter_tap.hpp \
+         src/dante/owner/usb_return.hpp \
          src/dsp-core/include/usb16x16/bridge_core.hpp src/dsp-core/include/usb16x16/input_strip.hpp \
          src/dsp-core/src/bridge_core.cpp src/dsp-core/src/input_strip.cpp \
          src/dsp-core/src/dsp_offline.cpp src/dsp-core/src/strip_offline.cpp \

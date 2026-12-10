@@ -22,7 +22,7 @@ owner_conf=$root/etc/usb16x16/dante/owner.conf
 manifest_sha256=@MANIFEST@
 
 # The new binaries, built on the unit by build-owner-strips.sh from this list.
-OWNER_NEW=c3553a96cd4568f1ea5d834397bd421311d79e84d29b54c1446866f710006419
+OWNER_NEW=22f73f2fdc99cc5f0efe3fe6d8e03a19c0e0bb1c65c58376b79460eea74add67
 RUNNER_NEW=e3e5900f0752795b454cf57954d4dfaeab9b9a981abd28855dbd3b5691a0fdc5
 # What they replace (5f85ffc1 and fe0704d7 from install-owner-sources.sh, start wrapper 203c6fa5).
 OWNER_OLD=5f85ffc1f1280bfccc093d52bfe907bb44b250ef16908bc902a5fe2ac38ae797

@@ -14,13 +14,11 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 out=${1:-$repo/build/usb-aoip-owner-strips}
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -c1-64; else shasum -a 256 "$1" | cut -c1-64; fi; }
 
-# The owner's main.cpp this bundle was pinned on (c3553a96's source) is kept in
-# owner-strips-src/, so the development line in dante/owner/main.cpp can move on
-# (Milestone D2) without changing what this bundle builds.
-# Collect that main.cpp and every local header it includes (transitively),
-# placing usb16x16/* under dsp-core/include and the rest under dante/owner.
+# Collect live dante/owner/main.cpp (Phase B strips + Milestone D2 usb-return)
+# and every local header it includes transitively, placing usb16x16/* under
+# dsp-core/include and the rest under dante/owner.
 headers=()
-pending=(install/dev-unit/owner-strips-src/main.cpp)
+pending=(dante/owner/main.cpp)
 while [ ${#pending[@]} -gt 0 ]; do
   file=${pending[0]}; pending=("${pending[@]:1}")
   while IFS= read -r name; do
@@ -38,7 +36,7 @@ copy_in() { mkdir -p "$out/src/$(dirname "$2")"; cp "$repo/$1" "$out/src/$2"; }
 
 rm -rf "$out"
 mkdir -p "$out/src"
-copy_in install/dev-unit/owner-strips-src/main.cpp dante/owner/main.cpp
+copy_in dante/owner/main.cpp dante/owner/main.cpp
 for h in "${headers[@]}"; do copy_in "$h" "$h"; done
 for f in dsp-core/CMakeLists.txt dsp-core/src/bridge_core.cpp dsp-core/src/input_strip.cpp \
          dsp-core/src/dsp_offline.cpp dsp-core/src/strip_offline.cpp \

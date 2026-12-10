@@ -40,7 +40,8 @@ cp "$here/build/dsp-core/usb16x16-strip-verify" "$here/out/usb16x16-strip-verify
 owner=$here/out/usb16x16-dante-owner runner=$here/out/usb16x16-dsp-offline
 help=$("$owner" --help 2>&1 || true)
 for option in --monitor-state --monitor-saved --monitor-limits --monitor-status --no-monitor \
-              --dante-rx-channels --dante-tx-channels; do
+              --dante-rx-channels --dante-tx-channels \
+              --usb-return-file --usb-return-status --no-usb-return; do
   grep -q -- "$option" <<< "$help" || die "the owner's --help does not show $option"
 done
 # The applier and web service detect monitor 1, monitor 2 and strips 1 support
@@ -50,6 +51,7 @@ for binary in "$owner" "$runner"; do
   grep -q 'dsp artifact: sources: ' "$binary" || die "$(basename "$binary") does not carry the sources loader's messages"
   grep -q 'dsp artifact: strips: ' "$binary" || die "$(basename "$binary") does not carry the strips loader's messages"
 done
+grep -q 'usb16x16 usb-return v1' "$owner" || die "$(basename "$owner") does not carry the usb-return capability mark"
 
 fixture="$here/src/dsp-compiler/fixtures/pinned-strips-vector.dsp"
 bench=$("$runner" "$fixture" --bench 1 2>&1) || die "the runner refused the strips 1 artifact: $(echo "$bench" | head -2)"
