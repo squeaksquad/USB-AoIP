@@ -234,6 +234,34 @@ void test_wide_and_narrow_taps(const std::string& directory) {
           "a 32-wide snapshot carries both halves of one window");
 }
 
+void test_gr_meter_tap(const std::string& directory) {
+    const std::string path = directory + "/gr.txt";
+    auto meters = std::make_unique<OwnerMeters>(48000);
+    usb16x16::StripSpec s_mon;
+    s_mon.source_id = "usb";
+    s_mon.tap = usb16x16::StripTap::monitor;
+    s_mon.width = 2;
+    usb16x16::StripSpec s_print;
+    s_print.source_id = "console";
+    s_print.tap = usb16x16::StripTap::print;
+    s_print.width = 6;
+    meters->configure_strips({s_mon, s_print});
+    check(meters->strip_count() == 2, "two GR slots configured");
+
+    MeterPublisher publisher(*meters, path);
+    const auto block = block_of(48);
+    // Feed one 2400-frame window (50 blocks of 48) with worst-case GR midway through.
+    for (int n = 0; n < 50; ++n) {
+        meters->observe(block.data(), 48, meters->usb_capture);
+        meters->observe_monitor_gr(0, {n == 20 ? -12.4 : -1.0, n == 30 ? -6.5 : -2.0}, 48);
+        meters->observe_print_gr(0, {0.0, n == 10 ? -9.2 : -0.5}, 48);
+    }
+    check(publisher.poll(), "GR window closes and publishes");
+    const std::string text = slurp(path);
+    check(has(text, "GR source=usb seq=1 gate_db=-12.4 comp_db=-6.5\n"), "monitor GR line captures window min");
+    check(has(text, "GR source=console seq=1 gate_db=0.0 comp_db=-9.2\n"), "print GR line captures window min");
+}
+
 void test_unwritable() {
     auto meters = std::make_unique<OwnerMeters>();
     MeterPublisher publisher(*meters, "/nonexistent-directory/meters.txt");
@@ -256,6 +284,7 @@ int main() {
     test_monitor_in_tap(directory);
     test_window_follows_the_rate(directory);
     test_wide_and_narrow_taps(directory);
+    test_gr_meter_tap(directory);
     test_unwritable();
     std::printf(failures == 0 ? "meter_tap_test: all passed\n" : "meter_tap_test: %d FAILED\n", failures);
     return failures == 0 ? 0 : 1;

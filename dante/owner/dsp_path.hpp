@@ -41,13 +41,39 @@ public:
 
     // Throws what DspStage::load throws, which includes an artifact compiled
     // for a rate other than `rate`, the owner's --rate. Before the loop only.
-    void load(std::string_view artifact, unsigned rate = 48000) { stage_ = DspStage::load(artifact, rate); }
+    void load(std::string_view artifact, unsigned rate = 48000) {
+        stage_ = DspStage::load(artifact, rate);
+        std::vector<StripSpec> print_specs;
+        std::vector<StripParams> print_params;
+        const auto& specs = stage_.strip_specs();
+        const auto& params = stage_.strip_params();
+        for (std::size_t i = 0; i < specs.size(); ++i) {
+            if (specs[i].tap == StripTap::print) {
+                print_specs.push_back(specs[i]);
+                print_params.push_back(params[i]);
+            }
+        }
+        if (!print_specs.empty()) {
+            print_strips_.configure(std::move(print_specs), print_params, stage_.rate());
+        } else {
+            print_strips_ = StripBank{};
+        }
+    }
 
     [[nodiscard]] bool enabled() const noexcept { return stage_.loaded(); }
     [[nodiscard]] DspStage& stage() noexcept { return stage_; }
     [[nodiscard]] const DspStage& stage() const noexcept { return stage_; }
     [[nodiscard]] MonitorGains& monitor() noexcept { return monitor_; }
     [[nodiscard]] const MonitorGains& monitor() const noexcept { return monitor_; }
+    // Bank B: Dante RX print-tap input strips. Runs in place on Dante RX
+    // before NetSourceRing and service_rx so monitoring and DAW hear the print.
+    [[nodiscard]] bool has_print_strips() const noexcept { return !print_strips_.empty(); }
+    [[nodiscard]] StripBank& print_strips() noexcept { return print_strips_; }
+    [[nodiscard]] const StripBank& print_strips() const noexcept { return print_strips_; }
+    bool process_print(std::int32_t* interleaved, std::size_t stride, std::size_t frames) noexcept {
+        return print_strips_.process_interleaved_s32(interleaved, stride, frames);
+    }
+    void take_print() noexcept { print_strips_.take_params(); }
 
     // Filter state and delay lines to silence: at each prime, so a start never
     // carries the tail of whatever was playing before the gap.
@@ -189,6 +215,7 @@ private:
     }
 
     DspStage stage_;
+    StripBank print_strips_;
     MonitorGains monitor_;
     std::array<float, kMaxFrames * kChannels> float_{};
     // The wide path's scratch, sized once: no allocation in process_wide().

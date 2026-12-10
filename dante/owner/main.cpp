@@ -2055,6 +2055,12 @@ void run_dsp(UsbHalf& usb, std::int32_t* block, std::int64_t frames, Telemetry& 
     usb.meters->usb_capture.observe(usb.dsp->floats(), count);
     const std::int64_t t2 = now_ns();
     usb.dsp->filter(count);
+    if (!usb.dsp->stage().monitor_strips().empty()) {
+        const std::size_t n_mon = usb.dsp->stage().monitor_strips().count();
+        for (std::size_t i = 0; i < n_mon; ++i) {
+            usb.meters->observe_monitor_gr(i, usb.dsp->stage().monitor_strip_gr(i), count);
+        }
+    }
     // The monitor-in tap (pre-fader) between the stage and the monitor gains,
     // timed on its own so it counts as meter cost, not DSP cost; two clock
     // reads more a block, and only with a monitor section and meters.
@@ -2103,6 +2109,12 @@ void run_dsp_wide(UsbHalf& usb, const NetHalf& net, const std::int32_t* usb_bloc
     }
     dsp.to_float_wide(usb_block, ring, net.ring.channels(), frames);
     dsp.filter_wide(frames);
+    if (usb.meters != nullptr && !dsp.stage().monitor_strips().empty()) {
+        const std::size_t n_mon = dsp.stage().monitor_strips().count();
+        for (std::size_t i = 0; i < n_mon; ++i) {
+            usb.meters->observe_monitor_gr(i, dsp.stage().monitor_strip_gr(i), frames);
+        }
+    }
     if (usb.monitor_tap) {
         const std::int64_t before = now_ns();
         usb.meters->monitor_in.observe(dsp.wide_floats(), frames);
@@ -2553,6 +2565,33 @@ bool service(NetHalf& net, UsbHalf& usb, UsbHandles& handles, const Options& o, 
     // with a Dante source in the preset, played from the ring.
     const long received = take_capture(net, net.rx_scratch.data(), t);
     if (received < 0) return false;
+    // Bank B: Dante RX print strips run in place BEFORE NetSourceRing,
+    // dante_capture metering, and service_rx (Dante->USB), so both DAW
+    // recording and Control Room monitoring hear what is printed. When all
+    // print strips are settled bypassed, process_print() skips S32<->double
+    // conversion completely so Dante->USB stays bit-exact.
+    if (usb.dsp != nullptr && usb.dsp->has_print_strips()) {
+        if (received > 0) {
+            const std::int64_t p0 = now_ns();
+            const bool ran = usb.dsp->process_print(net.rx_scratch.data(), net.capture.channels,
+                                                    static_cast<std::size_t>(received));
+            if (ran) {
+                const std::int64_t spent = now_ns() - p0;
+                store_max(t.dsp_ns_max, spent);
+                t.dsp_ns_total.fetch_add(static_cast<std::uint64_t>(spent), std::memory_order_relaxed);
+                t.dsp_calls.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (usb.meters != nullptr) {
+                const std::size_t n_print = usb.dsp->print_strips().count();
+                for (std::size_t i = 0; i < n_print; ++i) {
+                    usb.meters->observe_print_gr(i, usb.dsp->print_strips().block_gr(i),
+                                                 static_cast<std::size_t>(received));
+                }
+            }
+        } else {
+            usb.dsp->take_print();
+        }
+    }
     if (marks != nullptr) marks[0] = now_ns();
 
     std::int64_t depth = 0;
@@ -2737,7 +2776,8 @@ int main(int argc, char** argv) {
     const pthread_t telemetry_thread = start_thread(telemetry_entry, &telemetry_context, "telemetry");
     pthread_t steward_thread{};
     if (!options.no_usb) steward_thread = start_thread(steward_entry, &steward_context, "steward");
-    usb16x16::owner::DspLive dsp_live(dsp.stage(), options.dsp_live_file, options.dsp_live_status, process_started);
+    usb16x16::owner::DspLive dsp_live(dsp.stage(), options.dsp_live_file, options.dsp_live_status, process_started,
+                                      dsp.has_print_strips() ? &dsp.print_strips() : nullptr);
     DspLiveContext dsp_live_context{&dsp_live, &dsp.stage(), &telemetry};
     pthread_t dsp_live_thread{};
     const bool live_enabled = dsp.enabled() && !options.dsp_live_file.empty();
@@ -2749,6 +2789,9 @@ int main(int argc, char** argv) {
     // With or without the USB half: the Dante capture tap is always observed.
     const bool meters_enabled = !options.meter_file.empty();
     meters.dante_capture.set_channels(options.dante_rx_channels);
+    if (dsp.enabled() && dsp.stage().has_strips()) {
+        meters.configure_strips(dsp.stage().strip_specs());
+    }
     if (meters_enabled) {
         usb.meters = &meters;
         meter_thread = start_thread(meter_entry, &meter_context, "meters");

@@ -451,6 +451,77 @@ void test_snap_sources() {
     check(!plain->stage().has_sources(), "without sources snap_sources does nothing");
 }
 
+void test_print_strips_bank_b_and_bit_exact_bypass() {
+    // Artifact with one print-tap compressor on Dante channels 2..3 (initially bypassed).
+    const std::string art_byp =
+        "usb16x16-dsp 1\npreset print-test\nrate 48000\nchannels 16\ninternal 2\nmaxdelay 480\n"
+        "expand 2\n0 0 1\n1 1 1\nbranch 0\nassign 2\n0 0 1\n1 1 1\noutput 0\n"
+        "strips 1\ncount 1\n"
+        "strip vox print 2\nch 2 3\nbypass 1\n"
+        "gate 0 expander peak -40 4 40 1 50 150\n"
+        "eq 0\n1 0 0 0 0\n1 0 0 0 0\n1 0 0 0 0\n1 0 0 0 0\n"
+        "comp 1 peak -18 4 0 1 20 0\n"
+        "monitor 2\ninputs usb 16 net 16 ext 0\n"
+        "sets 1\nset mains speakers\nouts 2\nout 0 speaker 0\nout 1 speaker 0\n"
+        "sources 2\nsource usb usb 16 16\n"
+        "0 0 1\n1 1 1\n2 2 1\n3 3 1\n4 4 1\n5 5 1\n6 6 1\n7 7 1\n"
+        "8 8 1\n9 9 1\n10 10 1\n11 11 1\n12 12 1\n13 13 1\n14 14 1\n15 15 1\n"
+        "source vox net 2 2\n0 18 1\n1 19 1\n"
+        "offers 2\n0 0\n0 1\nexpandsets 2\n0\n0\nfolds 0\nend\n";
+
+    auto dsp = std::make_unique<OutDsp>();
+    dsp->load(art_byp, 48000);
+    check(dsp->has_print_strips() && dsp->print_strips().count() == 1, "Bank B print strip configured");
+
+    // Settled hard bypass: process_print() returns false and touches zero bits (even low byte!).
+    auto rx = noise(48, 77);
+    for (auto& s : rx) s |= 0x5A; // deliberate low-byte tag to prove conversion is skipped
+    const auto before = rx;
+    check(!dsp->process_print(rx.data(), 16, 48), "settled bypassed print strip skips conversion");
+    check(rx == before, "settled bypassed print strip is 100% bit-exact");
+
+    // Live-engage print strip: channels 2..3 compress -6 dBFS DC by -9 dB; all other channels untouched!
+    auto updated = usb16x16::DspStage::load(art_byp.substr(0, art_byp.find("bypass 1")) + "bypass 0" +
+                                            art_byp.substr(art_byp.find("bypass 1") + 8), 48000);
+    std::string reason;
+    check(dsp->stage().publish(updated, reason), "stage publish on print strip toggle");
+    check(dsp->print_strips().publish_params({updated.strip_params()[0]}, reason), "print bank publish");
+
+    const std::int32_t dc = top24(static_cast<std::int32_t>(std::lrint(std::pow(10.0, -6.0 / 20.0) * 8388608.0)));
+    std::vector<std::int32_t> block(48 * 16, dc);
+    for (std::size_t i = 0; i < block.size(); ++i) {
+        if ((i % 16) != 2 && (i % 16) != 3) block[i] |= 0x3C;
+    }
+    const auto block_orig = block;
+    // Run 100 ms (100 blocks of 48) past 10 ms fade-in & comp attack.
+    for (int b = 0; b < 100; ++b) {
+        block = block_orig;
+        check(dsp->process_print(block.data(), 16, 48), "active print strip runs");
+    }
+    // Untouched channels retain exact bit pattern including low byte 0x3C!
+    bool others_exact = true;
+    for (std::size_t i = 0; i < block.size(); ++i) {
+        if ((i % 16) != 2 && (i % 16) != 3 && block[i] != block_orig[i]) others_exact = false;
+    }
+    check(others_exact, "non-printed Dante channels remain 100% bit-exact");
+    // Channels 2..3 compressed by ~ -9 dB with low byte zero.
+    const double ch2 = static_cast<double>(block[47 * 16 + 2] >> 8) / 8388608.0;
+    const double want = std::pow(10.0, -15.0 / 20.0);
+    check(std::abs(ch2 - want) < 1e-4 && (block[47 * 16 + 2] & 0xFF) == 0, "printed channel compressed -9 dB top24");
+    check(std::abs(dsp->print_strips().block_gr(0).comp_db - (-9.0)) < 0.05, "Bank B GR reads ~ -9 dB");
+
+    // Re-bypass live and run 10 ms (10 blocks of 48) -> returns to true hard bypass!
+    auto rebyp = usb16x16::DspStage::load(art_byp, 48000);
+    check(dsp->print_strips().publish_params({rebyp.strip_params()[0]}, reason), "print bank re-bypass");
+    for (int b = 0; b < 10; ++b) {
+        block = block_orig;
+        dsp->process_print(block.data(), 16, 48);
+    }
+    block = block_orig;
+    check(!dsp->process_print(block.data(), 16, 48), "after 10 ms fade-out Bank B returns to hard bypass");
+    check(block == block_orig, "after fade-out Bank B leaves buffer bit-exact");
+}
+
 int main(int argc, char** argv) {
     test_unloaded_is_inert();
     test_unity_is_bit_exact();
@@ -463,6 +534,7 @@ int main(int argc, char** argv) {
     test_prime_monitor();
     test_wide_path();
     test_snap_sources();
+    test_print_strips_bank_b_and_bit_exact_bypass();
     for (int i = 1; i < argc; ++i) run_artifact(argv[i]);
     std::printf(failures == 0 ? "dsp_path_test: all passed\n" : "dsp_path_test: %d FAILED\n", failures);
     return failures == 0 ? 0 : 1;

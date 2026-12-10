@@ -136,6 +136,35 @@ class StripsSectionTest(unittest.TestCase):
                 web_mod.DANTE_OWNER = orig
                 web_mod.stack = orig_stack
 
+    def test_parse_meters_reads_gr_lines_and_settles_stale_gr(self):
+        tap = "TAP stage=dante-capture seq=5 frames=2400 position=12000 peak_dbfs=" + ",".join(["-12.0"] * 16) + \
+              " rms_dbfs=" + ",".join(["-18.0"] * 16) + " clip=" + ",".join(["0"] * 16)
+        text = (
+            "METERS v=1 t_us=500000 window_frames=2400 writes=5\n"
+            + tap + "\n"
+            "GR source=usb seq=5 gate_db=-12.3 comp_db=-4.5\n"
+            "GR source=console seq=5 gate_db=0.0 comp_db=-8.2\n"
+        )
+        parsed = web_mod.parse_meters(text)
+        self.assertIsNotNone(parsed)
+        self.assertIn("gr", parsed)
+        self.assertEqual(parsed["gr"]["usb"], {"source": "usb", "sequence": 5, "gateDb": -12.3, "compDb": -4.5})
+        self.assertEqual(parsed["gr"]["console"], {"source": "console", "sequence": 5, "gateDb": 0.0, "compDb": -8.2})
+
+        # Without GR lines, `gr` is omitted so older meter snapshots keep exact shape.
+        plain = web_mod.parse_meters("METERS v=1 t_us=1 window_frames=2400 writes=1\n" + tap + "\n")
+        self.assertNotIn("gr", plain)
+
+        # Settle stale GR readings back to 0.0 dB after METERS_FRESH_S.
+        web_mod._gr_progress.clear()
+        fresh = web_mod.settle_gr(parsed["gr"], 100.0)
+        self.assertEqual(fresh["usb"]["compDb"], -4.5)
+        self.assertFalse(fresh["usb"].get("idle", False))
+        stale = web_mod.settle_gr(parsed["gr"], 100.0 + web_mod.METERS_FRESH_S + 1.0)
+        self.assertEqual(stale["usb"]["gateDb"], 0.0)
+        self.assertEqual(stale["usb"]["compDb"], 0.0)
+        self.assertTrue(stale["usb"]["idle"])
+
 
 if __name__ == "__main__":
     unittest.main()

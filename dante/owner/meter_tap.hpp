@@ -152,7 +152,68 @@ public:
         : usb_capture(window_frames_for(rate)),
           dante_playback(window_frames_for(rate)),
           dante_capture(window_frames_for(rate)),
-          monitor_in(window_frames_for(rate)) {}
+          monitor_in(window_frames_for(rate)),
+          gr_window_frames_(window_frames_for(rate)) {}
+
+    struct GrSnapshot {
+        std::uint64_t sequence{};
+        double gate_db{0.0};
+        double comp_db{0.0};
+    };
+
+    // Configure gain-reduction meter slots from the loaded artifact's strip
+    // specs (off the audio path, before the loop starts).
+    void configure_strips(const std::vector<StripSpec>& specs) {
+        strip_count_ = std::min(specs.size(), kMaxStrips);
+        monitor_gr_count_ = 0;
+        print_gr_count_ = 0;
+        for (std::size_t i = 0; i < strip_count_; ++i) {
+            auto& slot = gr_slots_[i];
+            slot.source_id = specs[i].source_id;
+            slot.frames_acc = 0;
+            slot.min_gate_db = 0.0;
+            slot.min_comp_db = 0.0;
+            slot.pub_seq = 0;
+            slot.pub_gate_db = 0.0;
+            slot.pub_comp_db = 0.0;
+            slot.version.store(0, std::memory_order_relaxed);
+            slot.seq_atomic.store(0, std::memory_order_relaxed);
+            if (specs[i].tap == StripTap::monitor) {
+                monitor_gr_slot_[monitor_gr_count_++] = i;
+            } else {
+                print_gr_slot_[print_gr_count_++] = i;
+            }
+        }
+    }
+
+    [[nodiscard]] std::size_t strip_count() const noexcept { return strip_count_; }
+    [[nodiscard]] const std::string& strip_source_id(std::size_t i) const noexcept { return gr_slots_[i].source_id; }
+    [[nodiscard]] std::uint64_t strip_sequence(std::size_t i) const noexcept {
+        return i < strip_count_ ? gr_slots_[i].seq_atomic.load(std::memory_order_acquire) : 0;
+    }
+    [[nodiscard]] bool read_strip_gr(std::size_t i, GrSnapshot& out) const noexcept {
+        if (i >= strip_count_) return false;
+        const auto& slot = gr_slots_[i];
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            const std::uint64_t v1 = slot.version.load(std::memory_order_acquire);
+            if ((v1 & 1U) != 0U) continue;
+            const GrSnapshot copy{slot.pub_seq, slot.pub_gate_db, slot.pub_comp_db};
+            const std::uint64_t v2 = slot.version.load(std::memory_order_acquire);
+            if (v1 == v2) {
+                out = copy;
+                return copy.sequence > 0;
+            }
+        }
+        return false;
+    }
+
+    // Audio thread: observe one block's min GR for Bank A (monitor) or Bank B (print).
+    void observe_monitor_gr(std::size_t bank_idx, StripGr gr, std::size_t frames) noexcept {
+        if (bank_idx < monitor_gr_count_) observe_gr_slot(monitor_gr_slot_[bank_idx], gr, frames);
+    }
+    void observe_print_gr(std::size_t bank_idx, StripGr gr, std::size_t frames) noexcept {
+        if (bank_idx < print_gr_count_) observe_gr_slot(print_gr_slot_[bank_idx], gr, frames);
+    }
 
     MeterTap usb_capture;
     MeterTap dante_playback;
@@ -170,6 +231,45 @@ public:
     }
 
 private:
+    struct GrSlot {
+        std::string source_id;
+        std::size_t frames_acc{0};
+        double min_gate_db{0.0};
+        double min_comp_db{0.0};
+        alignas(64) std::atomic<std::uint64_t> version{0};
+        std::uint64_t pub_seq{0};
+        double pub_gate_db{0.0};
+        double pub_comp_db{0.0};
+        std::atomic<std::uint64_t> seq_atomic{0};
+    };
+
+    void observe_gr_slot(std::size_t slot_idx, StripGr gr, std::size_t frames) noexcept {
+        if (frames == 0 || slot_idx >= strip_count_) return;
+        auto& slot = gr_slots_[slot_idx];
+        if (gr.gate_db < slot.min_gate_db) slot.min_gate_db = gr.gate_db;
+        if (gr.comp_db < slot.min_comp_db) slot.min_comp_db = gr.comp_db;
+        slot.frames_acc += frames;
+        if (slot.frames_acc >= gr_window_frames_) {
+            const std::uint64_t v = slot.version.load(std::memory_order_relaxed);
+            slot.version.store(v + 1U, std::memory_order_release);
+            ++slot.pub_seq;
+            slot.pub_gate_db = slot.min_gate_db;
+            slot.pub_comp_db = slot.min_comp_db;
+            slot.version.store(v + 2U, std::memory_order_release);
+            slot.seq_atomic.store(slot.pub_seq, std::memory_order_release);
+            slot.frames_acc = 0;
+            slot.min_gate_db = 0.0;
+            slot.min_comp_db = 0.0;
+        }
+    }
+
+    std::size_t gr_window_frames_{2400};
+    std::size_t strip_count_{0};
+    std::size_t monitor_gr_count_{0};
+    std::size_t print_gr_count_{0};
+    std::array<GrSlot, kMaxStrips> gr_slots_{};
+    std::array<std::size_t, kMaxStrips> monitor_gr_slot_{};
+    std::array<std::size_t, kMaxStrips> print_gr_slot_{};
     std::array<float, kMaxFrames * kMaxMeterChannels> float_{};
 };
 
@@ -205,6 +305,14 @@ public:
                 moved = true;
             }
         }
+        const std::size_t strips = meters_.strip_count();
+        for (std::size_t i = 0; i < strips; ++i) {
+            if (meters_.strip_sequence(i) == last_gr_sequence_[i]) continue;
+            if (meters_.read_strip_gr(i, gr_snapshots_[i]) && gr_snapshots_[i].sequence != last_gr_sequence_[i]) {
+                last_gr_sequence_[i] = gr_snapshots_[i].sequence;
+                moved = true;
+            }
+        }
         if (!moved) return false;
         ++writes_;
         timespec now{};
@@ -237,6 +345,13 @@ public:
             }
             text_ += '\n';
         }
+        for (std::size_t i = 0; i < strips; ++i) {
+            const auto& snap = gr_snapshots_[i];
+            const double g = snap.gate_db == 0.0 ? 0.0 : snap.gate_db;
+            const double c = snap.comp_db == 0.0 ? 0.0 : snap.comp_db;
+            append("GR source=%s seq=%" PRIu64 " gate_db=%.1f comp_db=%.1f\n",
+                   meters_.strip_source_id(i).c_str(), snap.sequence, g, c);
+        }
         if (!write_file_atomically(path_, text_)) ++failures_;
         return true;
     }
@@ -263,6 +378,8 @@ private:
     timespec born_{};
     std::array<MeterTap::Snapshot, kTaps> snapshots_{};
     std::array<std::uint64_t, kTaps> last_sequence_{};
+    std::array<OwnerMeters::GrSnapshot, kMaxStrips> gr_snapshots_{};
+    std::array<std::uint64_t, kMaxStrips> last_gr_sequence_{};
     std::uint64_t writes_{0};
     std::uint64_t failures_{0};
     std::string text_;

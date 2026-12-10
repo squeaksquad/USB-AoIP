@@ -358,14 +358,34 @@ METER_MAX_CHANNELS = 32
 
 
 def parse_meters(text: str) -> dict | None:
-    """Parse the bridge's meter snapshot file: a METERS header line and one
-    TAP line per stage, key=value with comma-separated per-channel lists."""
+    """Parse the bridge's meter snapshot file: a METERS header line, one TAP
+    line per stage (comma-separated per-channel lists), and optional GR lines
+    per input strip (`GR source=<id> seq=<n> gate_db=<x.x> comp_db=<x.x>`)."""
     lines = [line for line in text.splitlines() if line.strip()]
     if not lines or not lines[0].startswith("METERS "):
         return None
     header = parse_bridge_line(lines[0])
     taps: dict = {}
+    gr: dict = {}
     for line in lines[1:]:
+        if line.startswith("GR "):
+            fields: dict = {}
+            for token in line.split()[1:]:
+                key, _, value = token.partition("=")
+                fields[key] = value
+            src = fields.get("source")
+            if not src:
+                continue
+            try:
+                gr[src] = {
+                    "source": src,
+                    "sequence": int(fields.get("seq", 0)),
+                    "gateDb": float(fields.get("gate_db", 0.0)),
+                    "compDb": float(fields.get("comp_db", 0.0)),
+                }
+            except ValueError:
+                continue
+            continue
         if not line.startswith("TAP "):
             continue
         fields: dict = {}
@@ -397,13 +417,16 @@ def parse_meters(text: str) -> dict | None:
             continue
     if not taps:
         return None
-    return {
+    result = {
         "version": header.get("v"),
         "bridgeTimeUs": header.get("t_us"),
         "windowFrames": header.get("window_frames"),
         "writes": header.get("writes"),
         "taps": taps,
     }
+    if gr:
+        result["gr"] = gr
+    return result
 
 
 _meters_cache: dict = {"key": None, "body": None}
@@ -414,7 +437,21 @@ _meters_lock = threading.Lock()
 # tap that has had no frames keeps its last window in it: a file that is fresh
 # says nothing about a tap that is not. A tap is live while its sequence moves.
 _tap_progress: dict = {}
+_gr_progress: dict = {}
 METER_FLOOR_DB = -144.0
+
+
+def settle_gr(gr: dict, now: float) -> dict:
+    """Zero stale GR readings whose sequence has not moved for METERS_FRESH_S."""
+    settled = {}
+    for src, entry in gr.items():
+        seen = _gr_progress.get(src)
+        if seen is None or seen[0] != entry["sequence"]:
+            _gr_progress[src] = seen = (entry["sequence"], now)
+        if now - seen[1] > METERS_FRESH_S:
+            entry = {**entry, "idle": True, "gateDb": 0.0, "compDb": 0.0}
+        settled[src] = entry
+    return settled
 
 
 def settle_taps(taps: dict, now: float) -> tuple[dict, list[str]]:
@@ -460,7 +497,10 @@ def _read_meters_state(now: float | None = None) -> tuple[bool, bool, Path, obje
     if dante:
         with _meters_lock:
             taps, idle = settle_taps(body["taps"], now)
+            gr = settle_gr(body["gr"], now) if "gr" in body else None
         body = {**body, "taps": taps, "idleStages": idle}
+        if gr is not None:
+            body["gr"] = gr
     return dante, True, meters_file, info, body, idle, age
 
 
