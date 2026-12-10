@@ -827,6 +827,10 @@ test('clockFact and startCheckFact read each state plainly', () => {
   assert.equal(clockFact({state: 'no-leader'}).state, 'bad');
   assert.equal(clockFact({state: 'unknown', detail: 'socket unreadable'}).value, 'Clock state unknown · socket unreadable');
   assert.equal(clockFact({state: 'unknown'}).state, '', 'unknown is the usual answer on a running unit: neutral');
+  assert.deepEqual(clockFact({state: 'unknown', detail: 'Statime runs at loglevel warn, which does not log gaining or losing a clock leader'}, 'active'),
+    {value: 'Statime active · lock state not published', short: 'Running', state: '', title: 'The clock service is running. It does not report whether it is following a clock leader.'});
+  assert.equal(clockFact({state: 'unknown', detail: 'looking for a clock leader'}, 'active').value, 'Looking for a clock leader');
+  assert.deepEqual(['locked', 'no-leader'].map(state => clockFact({state}, 'active').short), ['Locked', 'No leader']);
   // The service's no-leader while its clock service is down or starting is about that service.
   assert.equal(clockFact({state: 'no-leader', detail: 'x'}, 'failed').value, 'No clock: the clock service is not running, so audio will not flow');
   assert.equal(clockFact({state: 'no-leader'}, 'activating').value, 'The clock service is starting');
@@ -938,6 +942,35 @@ test('statusCards: a healthy Dante device', () => {
   assert.equal(by.computer.value, 'Connected'); assert.match(by.computer.detail, /Sending audio: yes · receiving: yes/);
   assert.equal(by.network.state, 'ok'); assert.match(by.network.value, /Dante · 1000 Mbit\/s/);
   assert.equal(by.preset.value, 'Direct (no DSP)'); assert.match(by.preset.detail, /unchanged/);
+});
+
+test('statusCards: the clock card says Running, not Unknown, when Statime runs without publishing its port state', () => {
+  const clockOf = h => statusCards(h).find(c => c.id === 'clock');
+  const jargon = 'Statime runs at loglevel warn, which does not log gaining or losing a clock leader';
+  const run = (timestamps) => clockOf({...healthy, clock: {state: 'unknown', detail: jargon, ...(timestamps ? {timestamps} : {})}});
+  for (const [ts, detail] of [[{mode: 'hardware'}, 'Statime active · hardware timestamps'], [{mode: 'software'}, 'Statime active · software timestamps'],
+    [{mode: 'auto'}, 'Statime active · auto timestamps'], [undefined, 'Statime active · lock state not published'], [{mode: 'odd'}, 'Statime active · lock state not published']]) {
+    const c = run(ts);
+    assert.deepEqual([c.value, c.detail, c.state, c.stateText], ['Running', detail, '', ''], detail);
+    assert.doesNotMatch(JSON.stringify(c), /loglevel|unknown/i);
+  }
+  const locked = clockOf({...healthy, clock: {state: 'locked', detail: 'following leader 00-1d-c1'}});
+  assert.deepEqual([locked.value, locked.detail, locked.state], ['Locked', 'following leader 00-1d-c1', 'ok']);
+  const none = clockOf({...healthy, clock: {state: 'no-leader', detail: 'no clock leader has been heard on the network'}});
+  assert.deepEqual([none.value, none.state, none.stateText], ['No leader', 'bad', 'Problem']);
+  const looking = clockOf({...healthy, clock: {state: 'unknown', detail: 'looking for a clock leader', timestamps: {mode: 'hardware'}}});
+  assert.deepEqual([looking.value, looking.detail, looking.state], ['Searching', 'Looking for a clock leader', '']);
+  const port = clockOf({...healthy, clock: {state: 'unknown', detail: 'the PTP port is faulty'}});
+  assert.deepEqual([port.value, port.detail], ['Searching', 'Looking for a clock leader · the PTP port is faulty']);
+  const withStatime = state => ({...healthy, services: {...healthy.services, statime: {unit: 'u', state}}, clock: {state: 'no-leader'}});
+  assert.deepEqual([clockOf(withStatime('activating')).value, clockOf(withStatime('activating')).state], ['Starting', 'warn']);
+  assert.deepEqual([clockOf(withStatime('failed')).value, clockOf(withStatime('inactive')).value, clockOf(withStatime('failed')).state], ['Stopped', 'Stopped', 'bad']);
+  // Truly unknown: no clock reported, or the service's own state is not known.
+  assert.equal(clockOf({...healthy, clock: undefined}).value, 'Unknown');
+  assert.equal(clockOf({...withStatime('unknown'), clock: {state: 'unknown', detail: "Statime's service state is unknown"}}).value, 'Unknown');
+  // The System tab's Clock row reads the same way.
+  const row = systemFacts({...healthy, clock: {state: 'unknown', detail: jargon, timestamps: {mode: 'hardware'}}}).find(r => r.label === 'Clock');
+  assert.deepEqual([row.value, row.state], ['Statime active · hardware timestamps', '']);
 });
 
 test('statusCards: problems are named, unknowns are not shown as good', () => {

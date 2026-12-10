@@ -70,6 +70,22 @@ test('no view writes an inline style or an inline handler', () => {
   }
 });
 
+test('Status: the clock card of a running clock service that does not publish its lock reads Running, without jargon', () => {
+  const health = clock => ({stack: 'dante', services: {statime: {unit: 'u', state: 'active'}}, clock});
+  // The clock card alone: the other cards of this bare health say Unknown.
+  const draw = clock => statusView(state(createConfig(), {connected: true, dante: true, cards: statusCards(health(clock))})).split('data-card="rate"')[0];
+  const running = draw({state: 'unknown', detail: 'Statime runs at loglevel warn, which does not log gaining or losing a clock leader', timestamps: {mode: 'hardware'}});
+  assert.match(running, />Running</); assert.match(running, /Statime active · hardware timestamps/);
+  assert.doesNotMatch(running, /loglevel|Clock state unknown|>Unknown</);
+  assert.match(draw({state: 'unknown', detail: 'x', timestamps: {mode: 'software'}}), /Statime active · software timestamps/);
+  assert.match(draw({state: 'unknown', detail: 'x'}), /Statime active · lock state not published/);
+  const locked = draw({state: 'locked', detail: 'following leader 00-1d-c1'});
+  assert.match(locked, />Locked</); assert.match(locked, /following leader 00-1d-c1/);
+  assert.match(draw({state: 'no-leader', detail: 'no clock leader has been heard on the network'}), />No leader</);
+  const looking = draw({state: 'unknown', detail: 'looking for a clock leader'});
+  assert.match(looking, />Searching</); assert.match(looking, /Looking for a clock leader/);
+});
+
 test('what the engine lacks is left out, not shown disabled', () => {
   const all = everyView().join('\n');
   for (const absent of [/solo/i, /\bdim\b/i, /talkback/i, /calibration noise/i, /\bgate\b/i, /control room/i, /restart (audio|clock)\b(?! on)/i, /support bundle/i, /change password/i, /reboot/i, /sample rate.*<select/i]) {

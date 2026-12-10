@@ -494,20 +494,30 @@ export function systemFacts(health) {
   return rows;
 }
 
-/** The network clock in words: {value, state, title}. Absent means unknown.
+/** The network clock in words: {value, short, state, title}; `short` is the
+ *  Status card's headline. Absent means unknown.
  *  `statime` is the clock service's unit state: while it is not running, the
  *  missing leader is the service, not the network. */
 export function clockFact(clock, statime) {
   const detail = typeof clock?.detail === 'string' ? clock.detail : '';
-  if (statime === 'activating') return {value: 'The clock service is starting', state: 'warn', title: detail};
-  if (statime && statime !== 'active' && statime !== 'unknown') return {value: 'No clock: the clock service is not running, so audio will not flow', state: 'bad', title: detail};
+  if (statime === 'activating') return {value: 'The clock service is starting', short: 'Starting', state: 'warn', title: detail};
+  if (statime && statime !== 'active' && statime !== 'unknown') return {value: 'No clock: the clock service is not running, so audio will not flow', short: 'Stopped', state: 'bad', title: detail};
   switch (clock?.state) {
-    case 'locked': return {value: 'Locked to a leader', state: 'ok', title: detail};
-    case 'no-leader': return {value: 'No clock leader on the network: audio will not flow until another Dante device leads the clock', state: 'bad', title: detail};
-    // Unknown is the usual answer on a running unit (the clock service does
-    // not report lock at its installed log level): neutral, not a warning.
-    default: return {value: `Clock state unknown${detail ? ` · ${detail}` : ''}`, state: '', title: clock ? '' : 'This version of the device service does not report the clock'};
+    case 'locked': return {value: 'Locked to a leader', short: 'Locked', state: 'ok', title: detail};
+    case 'no-leader': return {value: 'No clock leader on the network: audio will not flow until another Dante device leads the clock', short: 'No leader', state: 'bad', title: detail};
   }
+  if (clock?.state === 'unknown' && statime === 'active') {
+    // The port is between states: said as it is, and it passes.
+    if (/^looking for/i.test(detail)) return {value: 'Looking for a clock leader', short: 'Searching', state: '', title: ''};
+    if (/^the PTP port is/i.test(detail)) return {value: `Looking for a clock leader · ${detail}`, short: 'Searching', state: '', title: ''};
+    // The usual answer on a running unit: the clock service runs but does not
+    // publish whether it follows a leader. Neutral: running, not proven locked.
+    const mode = clock.timestamps?.mode;
+    const what = ['hardware', 'software', 'auto'].includes(mode) ? `${mode} timestamps` : 'lock state not published';
+    return {value: `Statime active · ${what}`, short: 'Running', state: '',
+      title: 'The clock service is running. It does not report whether it is following a clock leader.'};
+  }
+  return {value: `Clock state unknown${detail ? ` · ${detail}` : ''}`, short: 'Unknown', state: '', title: clock ? '' : 'This version of the device service does not report the clock'};
 }
 
 /** The check made after each start of the Dante service, in words: {value, state, title}. */
@@ -1061,8 +1071,7 @@ export function statusCards(health) {
 
   if (dante) {
     const clock = clockFact(health.clock, unitState(health, 'statime'));
-    const short = clock.state === 'ok' ? 'Locked' : clock.state === 'bad' ? 'No clock' : clock.state === 'warn' ? 'Starting' : 'Unknown';
-    card('clock', 'Clock', short, clock.state === 'ok' ? (clock.title || 'Following the network clock leader') : clock.value, clock.state, words[clock.state] || '');
+    card('clock', 'Clock', clock.short, clock.state === 'ok' ? (clock.title || 'Following the network clock leader') : clock.value, clock.state, words[clock.state] || '');
   } else {
     const ptp = health.ptp?.status;
     card('clock', 'Clock', ptp === 'locked' ? 'Locked' : ptp ? (ptp === 'unavailable' ? 'Unknown' : ptp) : 'Unknown',
