@@ -133,12 +133,30 @@
 // the host measures (the rest is the gadget's, constant if the host numbers
 // its IN frames from the first). Nothing is changed in the audio path.
 //
+// The Control Room's Dante sources (milestone A5; net_mix.hpp, MONITOR-FILES.md
+// version 2). The Inferno capture is always taken into the owner, host or no
+// host, metered (dante-capture) and, with a preset whose monitor section has a
+// source on the Dante side, written into a ring by the playback position it is
+// to be played at (NetSourceRing, calibrated once on the first wake that
+// captures anything). While the monitor control says a Dante source is
+// audible (net_sources_active) the outgoing direction renders from that ring:
+// with the host idle, the silence that keeps the lead up becomes the stage's
+// output with the USB side silent; with the host streaming, each block is the
+// stage's output of the host's block and the ring's frames for the same
+// positions, and a prime keeps the stage running (no reset, the USB side
+// fading in over 10 ms) so the Dante side does not dip when the computer
+// starts. With no Dante source active every path is exactly what it was. The
+// return to the host never passes through any of this. --dante-rx-channels and
+// --dante-tx-channels (default 16, up to 32) are the Inferno PCMs' widths: the
+// host's return is the first 16 receive channels, and a transmit side wider
+// than 16 carries the stage's 16 and silence above them.
+//
 // Build on the Pi (the bridge core is the one source file DspStage lives in):
 //   g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -I ../../phase4-bridge/include
 //       -o usb16x16-dante-owner main.cpp ../../phase4-bridge/src/bridge_core.cpp -lasound -lpthread
 // (one line)
 // (the headers beside it; servo_test.cpp, dsp_path_test.cpp, dsp_live_test.cpp,
-// meter_tap_test.cpp, monitor_ctl_test.cpp, rate_check_test.cpp and chan_holes_test.cpp are their
+// meter_tap_test.cpp, monitor_ctl_test.cpp, net_mix_test.cpp, rate_check_test.cpp and chan_holes_test.cpp are their
 // tests and build anywhere; monitor_sim.cpp runs the monitor control and the stage without ALSA)
 
 #include <alsa/asoundlib.h>
@@ -148,6 +166,7 @@
 #include "dsp_path.hpp"
 #include "meter_tap.hpp"
 #include "monitor_ctl.hpp"
+#include "net_mix.hpp"
 #include "chan_holes.hpp"
 #include "rate_check.hpp"
 #include "seq_check.hpp"
@@ -263,6 +282,9 @@ struct Options {
     std::string monitor_limits{"/var/lib/usb16x16-apply/monitor-limits"};
     std::string monitor_status{"/run/usb16x16-dante/monitor.status"};
     bool no_monitor{false};
+    // The Inferno PCMs' widths (1..32; 16 is every installed config).
+    unsigned dante_rx_channels{16};
+    unsigned dante_tx_channels{16};
     // Where a host at another rate is turned into a request for the arbiter
     // (usb16x16-apply --rate-request). Empty: the refusal is only logged.
     std::string rate_request_file;
@@ -309,6 +331,7 @@ struct Options {
                "                     [--meter-file PATH] [--rate-request-file PATH] [--stall-at SECONDS --stall-ms MS]\n"
                "                     [--monitor-state PATH] [--monitor-saved PATH] [--monitor-limits PATH]\n"
                "                     [--monitor-status PATH] [--no-monitor]\n"
+               "                     [--dante-rx-channels 16] [--dante-tx-channels 16]\n"
                "                     [--gap-trace MICROSECONDS] [--event-trace] [--seq-check N] [--chan-holes N] [--open-phase] [--impulse-trace] [--prime-drop D]\n"
                "                     [--capture-drain]\n"
                "                     [--stack-prefault KILOBYTES]\n"
@@ -338,6 +361,9 @@ struct Options {
                "  --monitor-status   where what the monitor has in force is written\n"
                "                     (default /run/usb16x16-dante/monitor.status)\n"
                "  --no-monitor       no monitor thread, no status file, monitor gains never published\n"
+               "  --dante-rx-channels, --dante-tx-channels   the Inferno capture and playback widths (1 to 32,\n"
+               "                     default 16, as the Inferno config has them); the host's return is receive\n"
+               "                     channels 1-16, and transmit channels past 16 carry silence\n"
                "  --guard     frames behind the clock that are not cleared yet\n"
                "  --seconds   stop after this long; 0 runs until a signal\n"
                "  --stall-at, --stall-ms   test only: stall the loop once, MS long, SECONDS after it starts\n"
@@ -402,6 +428,8 @@ Options parse_options(int argc, char** argv) {
         else if (a == "--monitor-limits") o.monitor_limits = v;
         else if (a == "--monitor-status") o.monitor_status = v;
         else if (a == "--rate-request-file") o.rate_request_file = v;
+        else if (a == "--dante-rx-channels") o.dante_rx_channels = static_cast<unsigned>(parse_number(v, "--dante-rx-channels"));
+        else if (a == "--dante-tx-channels") o.dante_tx_channels = static_cast<unsigned>(parse_number(v, "--dante-tx-channels"));
         else if (a == "--stall-at") o.stall_at = static_cast<unsigned>(parse_number(v, "--stall-at"));
         else if (a == "--stall-ms") o.stall_ms = static_cast<unsigned>(parse_number(v, "--stall-ms"));
         else if (a == "--seq-check") o.seq_check = static_cast<unsigned>(parse_number(v, "--seq-check"));
@@ -438,6 +466,10 @@ Options parse_options(int argc, char** argv) {
     if (o.log_every < 1) usage("--log-every must be at least 1");
     if ((o.stall_at == 0) != (o.stall_ms == 0) || o.stall_ms > 500) usage("--stall-at and --stall-ms go together; at most 500 ms");
     if (o.stack_prefault_kb > 4096) usage("--stack-prefault is at most 4096");
+    if (o.dante_rx_channels < 1 || o.dante_rx_channels > usb16x16::kMaxDanteRx ||
+        o.dante_tx_channels < 1 || o.dante_tx_channels > usb16x16::kMaxDanteTx) {
+        usage("--dante-rx-channels and --dante-tx-channels must be 1 to 32");
+    }
     if (o.dsp_preset.empty() && (!o.dsp_live_file.empty() || !o.dsp_live_status.empty())) {
         usage("--dsp-live-file needs --dsp-preset: there is no stage to update");
     }
@@ -651,6 +683,15 @@ struct Telemetry {
     std::atomic<std::uint64_t> meter_ns_total{0};
     std::atomic<std::uint64_t> meter_calls{0};
     std::atomic<unsigned> stall_injected_ms{0};   // --stall-at fired; reported once
+    // The Dante source ring (net_mix.hpp): on only with a preset that has a Dante source.
+    alignas(64) std::atomic<bool> net_ring_enabled{false};
+    std::atomic<bool> net_ring_calibrated{false};
+    std::atomic<std::int64_t> net_ring_offset{0};
+    std::atomic<std::uint64_t> net_ring_underruns{0};
+    std::atomic<std::uint64_t> net_ring_overruns{0};
+    std::atomic<std::uint64_t> net_ring_late{0};
+    std::atomic<std::uint64_t> net_render_frames{0};      // frames rendered from the ring with the host idle
+    std::atomic<std::uint64_t> net_mix_frames{0};         // host frames mixed with the ring's
     // --open-phase: the last session's frames taken minus frames sent, over one second.
     std::atomic<std::uint64_t> open_phase_count{0};
     std::atomic<std::int64_t> open_phase_mean_milli{0};
@@ -939,6 +980,18 @@ void* telemetry_entry(void* argument) {
                                 static_cast<double>(calls),
                             calls);
             }
+            if (t.net_ring_enabled.load(std::memory_order_relaxed)) {
+                std::printf("NETRING t=%.1f calibrated=%d offset=%" PRId64 " net_ring_underruns=%" PRIu64
+                            " net_ring_overruns=%" PRIu64 " net_ring_late=%" PRIu64 " net_render=%" PRIu64
+                            " net_mix=%" PRIu64 "\n",
+                            seconds, t.net_ring_calibrated.load(std::memory_order_relaxed) ? 1 : 0,
+                            t.net_ring_offset.load(std::memory_order_relaxed),
+                            t.net_ring_underruns.load(std::memory_order_relaxed),
+                            t.net_ring_overruns.load(std::memory_order_relaxed),
+                            t.net_ring_late.load(std::memory_order_relaxed),
+                            t.net_render_frames.load(std::memory_order_relaxed),
+                            t.net_mix_frames.load(std::memory_order_relaxed));
+            }
             std::fflush(stdout);
             last_tx = txf;
             last_rx = rxf;
@@ -1064,6 +1117,8 @@ struct NetPcm {
     // The whole ring: one interleaved block of buffer * stride bytes.
     char* base{nullptr};
     std::size_t stride{0};
+    // Interleaved channels (--dante-rx-channels / --dante-tx-channels).
+    std::size_t channels{kChannels};
 };
 
 // Opens and configures one direction. hw_params leaves an ioplug prepared and
@@ -1083,10 +1138,11 @@ NetPcm open_net(const Options& o, snd_pcm_stream_t stream) {
     int dir = 0;
     pcm.period = o.period;
     pcm.buffer = o.buffer;
+    pcm.channels = stream == SND_PCM_STREAM_CAPTURE ? o.dante_rx_channels : o.dante_tx_channels;
     if ((rc = snd_pcm_hw_params_any(pcm.handle, hw)) < 0 ||
         (rc = snd_pcm_hw_params_set_access(pcm.handle, hw, SND_PCM_ACCESS_MMAP_INTERLEAVED)) < 0 ||
         (rc = snd_pcm_hw_params_set_format(pcm.handle, hw, SND_PCM_FORMAT_S32_LE)) < 0 ||
-        (rc = snd_pcm_hw_params_set_channels(pcm.handle, hw, kChannels)) < 0 ||
+        (rc = snd_pcm_hw_params_set_channels(pcm.handle, hw, static_cast<unsigned>(pcm.channels))) < 0 ||
         (rc = snd_pcm_hw_params_set_rate_near(pcm.handle, hw, &rate, &dir)) < 0 ||
         (rc = snd_pcm_hw_params_set_period_size_near(pcm.handle, hw, &pcm.period, &dir)) < 0 ||
         (rc = snd_pcm_hw_params_set_buffer_size_near(pcm.handle, hw, &pcm.buffer)) < 0) {
@@ -1122,16 +1178,19 @@ NetPcm open_net(const Options& o, snd_pcm_stream_t stream) {
     if ((rc = snd_pcm_mmap_begin(pcm.handle, &areas, &offset, &frames)) < 0) fail(std::string("mmap_begin ") + direction, rc);
     pcm.stride = areas[0].step / 8;
     pcm.base = static_cast<char*>(areas[0].addr) + areas[0].first / 8;
-    if (pcm.stride != kChannels * sizeof(std::int32_t) || offset != 0) {
+    if (pcm.stride != pcm.channels * sizeof(std::int32_t) || offset != 0) {
         std::printf("FATAL %s buffer layout: stride=%zu offset=%lu\n", direction, pcm.stride,
                     static_cast<unsigned long>(offset));
         std::exit(1);
     }
     // A fresh buffer is not silence on this plugin (RESULTS.md, part 3).
     std::memset(pcm.base, 0, pcm.buffer * pcm.stride);
-    std::printf("NETOPEN dir=%s period=%lu buffer=%lu hw_params_us=%" PRId64 " state=%s\n", direction,
+    std::printf("NETOPEN dir=%s period=%lu buffer=%lu hw_params_us=%" PRId64 " state=%s", direction,
                 static_cast<unsigned long>(pcm.period), static_cast<unsigned long>(pcm.buffer), hw_us,
                 snd_pcm_state_name(snd_pcm_state(pcm.handle)));
+    // The width only when it is not the 16 every earlier line implied.
+    if (pcm.channels != kChannels) std::printf(" channels=%zu", pcm.channels);
+    std::printf("\n");
     return pcm;
 }
 
@@ -1160,6 +1219,16 @@ struct NetHalf {
     std::uint64_t cleared_to{0};
     // Frames the capture pointer has moved since start (taken, discarded or lost).
     std::uint64_t taken{0};
+    // What each wake took from the capture, at its own width (net_mix.hpp's
+    // ring and the dante-capture tap read it; the host's return its first 16).
+    std::array<std::int32_t, kScratchFrames * usb16x16::kMaxDanteRx> rx_scratch{};
+    // The Dante source ring, on only with a preset that has a Dante source, and
+    // the wake's scratch for reading it and for the block rendered from it.
+    bool ring_enabled{false};
+    usb16x16::owner::NetSourceRing ring;
+    snd_pcm_uframes_t ring_margin{0};
+    std::array<std::int32_t, kScratchFrames * usb16x16::kMaxDanteRx> ring_block{};
+    Scratch render{};
 };
 
 void net_error(Telemetry& t, std::int64_t code) noexcept {
@@ -1184,8 +1253,18 @@ bool commit_playback(NetHalf& net, const std::int32_t* source, snd_pcm_uframes_t
         if (offset != net.appl % net.playback.buffer) {
             t.offset_mismatches.fetch_add(1, std::memory_order_relaxed);
         }
-        if (source != nullptr) {
+        if (source != nullptr && net.playback.channels == kChannels) {
             std::memcpy(net.playback.base + offset * net.playback.stride, source, run * net.playback.stride);
+            source += run * kChannels;
+        } else if (source != nullptr) {
+            // Another width: the 16 channels the owner makes, then silence (or the first channels only).
+            const std::size_t width = net.playback.channels;
+            const std::size_t carried = std::min<std::size_t>(width, kChannels);
+            for (snd_pcm_uframes_t frame = 0; frame < run; ++frame) {
+                auto* const row = reinterpret_cast<std::int32_t*>(net.playback.base + (offset + frame) * net.playback.stride);
+                std::memcpy(row, source + frame * kChannels, carried * sizeof(std::int32_t));
+                if (width > carried) std::memset(row + carried, 0, (width - carried) * sizeof(std::int32_t));
+            }
             source += run * kChannels;
         } else {
             std::memset(net.playback.base + offset * net.playback.stride, 0, run * net.playback.stride);
@@ -1212,8 +1291,9 @@ void skip_playback(NetHalf& net, snd_pcm_uframes_t frames) noexcept {
 }
 
 // Take what the Inferno capture has. With `keep` null everything is discarded;
-// otherwise the newest frames (at most kScratchFrames) are copied out and their
-// count returned. Above the buffer size the ring has been lapped, which the
+// otherwise the newest frames (at most kScratchFrames, at the capture's width)
+// are copied out and their count returned; the newest copied is capture
+// position net.taken - 1. Above the buffer size the ring has been lapped, which the
 // plugin does not report: it is counted and only the newest period is kept.
 // Returns -1 on a PCM error.
 long take_capture(NetHalf& net, std::int32_t* keep, Telemetry& t) noexcept {
@@ -1234,6 +1314,12 @@ long take_capture(NetHalf& net, std::int32_t* keep, Telemetry& t) noexcept {
         snd_pcm_forward(net.capture.handle, static_cast<snd_pcm_uframes_t>(lost));
         captured = static_cast<snd_pcm_sframes_t>(net.capture.period);
     }
+    if (keep != nullptr && static_cast<std::size_t>(captured) > kScratchFrames) {
+        // More than the scratch holds (a stall on a 2048-frame buffer): the oldest go.
+        const auto excess = static_cast<snd_pcm_uframes_t>(static_cast<std::size_t>(captured) - kScratchFrames);
+        snd_pcm_forward(net.capture.handle, excess);
+        captured = static_cast<snd_pcm_sframes_t>(kScratchFrames);
+    }
     if (keep == nullptr) {
         snd_pcm_forward(net.capture.handle, static_cast<snd_pcm_uframes_t>(captured));
         return 0;
@@ -1249,8 +1335,8 @@ long take_capture(NetHalf& net, std::int32_t* keep, Telemetry& t) noexcept {
             net_error(t, begin);
             return -1;
         }
-        std::memcpy(keep + static_cast<std::size_t>(kept) * kChannels, net.capture.base + offset * net.capture.stride,
-                    run * net.capture.stride);
+        std::memcpy(keep + static_cast<std::size_t>(kept) * net.capture.channels,
+                    net.capture.base + offset * net.capture.stride, run * net.capture.stride);
         const snd_pcm_sframes_t done = snd_pcm_mmap_commit(net.capture.handle, offset, run);
         if (done <= 0) {
             net_error(t, done);
@@ -1687,6 +1773,12 @@ struct UsbHalf {
     bool monitor_tap{false};
     // The fade from silence at each prime (10 ms at --rate); used only with a monitor section.
     std::uint32_t monitor_prime_frames{480};
+    // The monitor control, for net_sources_active(); null with --no-monitor.
+    const usb16x16::owner::monitor::MonitorControl* monitor_ctl{nullptr};
+    // The last block committed to Dante was the stage's output with the Dante
+    // side mixed in (an idle render or a mixed host block): the stage is
+    // running on the Dante side, so a prime keeps it going rather than reset it.
+    bool net_rendering{false};
     // --open-phase: frames the host sent since the outgoing direction left idle,
     // frames queued to the gadget since the last prime, and the sampling window.
     bool open_phase{false};
@@ -1987,6 +2079,66 @@ void run_dsp(UsbHalf& usb, std::int32_t* block, std::int64_t frames, Telemetry& 
     add_meter_cost(t, (t2 - t1) + tap + (t4 - t3));
 }
 
+// Whether this wake mixes the Dante side: a preset with a Dante source, the
+// ring calibrated, and the monitor control saying one is audible (or still
+// ramping down). Without it every path is the one it always was.
+bool net_mixing(const UsbHalf& usb, const NetHalf& net) noexcept {
+    return net.ring_enabled && usb.dsp != nullptr && usb.monitor_ctl != nullptr && net.ring.calibrated() &&
+           usb.monitor_ctl->net_sources_active();
+}
+
+// The wide path (dsp_path.hpp, process_wide): `frames` of the host's block
+// (`usb`, or null with the host idle) and the ring's frames for the same
+// playback positions (`ring`, net.ring.channels() wide) through the stage and
+// the monitor gains into 16 channels at `out` (which may be `usb`), past the
+// taps as run_dsp passes them. Only when usb.dsp->ready(frames).
+void run_dsp_wide(UsbHalf& usb, const NetHalf& net, const std::int32_t* usb_block, const std::int32_t* ring,
+                  std::int32_t* out, std::size_t frames, Telemetry& t) noexcept {
+    usb16x16::owner::OutDsp& dsp = *usb.dsp;
+    const std::int64_t t0 = now_ns();
+    std::int64_t taps = 0;
+    if (usb.meters != nullptr && usb_block != nullptr) {
+        usb.meters->observe(usb_block, frames, usb.meters->usb_capture);
+        taps += now_ns() - t0;
+    }
+    dsp.to_float_wide(usb_block, ring, net.ring.channels(), frames);
+    dsp.filter_wide(frames);
+    if (usb.monitor_tap) {
+        const std::int64_t before = now_ns();
+        usb.meters->monitor_in.observe(dsp.wide_floats(), frames);
+        taps += now_ns() - before;
+    }
+    dsp.monitor_gains_wide(frames);
+    if (usb.meters != nullptr) {
+        const std::int64_t before = now_ns();
+        usb.meters->dante_playback.observe(dsp.wide_floats(), frames);
+        taps += now_ns() - before;
+    }
+    dsp.from_float_wide(out, frames);
+    const std::int64_t spent = now_ns() - t0 - taps;
+    store_max(t.dsp_ns_max, spent);
+    t.dsp_ns_total.fetch_add(static_cast<std::uint64_t>(spent), std::memory_order_relaxed);
+    t.dsp_calls.fetch_add(1, std::memory_order_relaxed);
+    if (usb.meters != nullptr) add_meter_cost(t, taps);
+}
+
+// Commit `frames` at the Inferno pointer rendered from the ring with the host
+// silent (an idle top-up, or a prime's skip while the Dante side plays), in
+// blocks the stage takes. False only on an Inferno error.
+bool render_net(NetHalf& net, UsbHalf& usb, snd_pcm_uframes_t frames, Telemetry& t) noexcept {
+    const std::size_t most = std::min<std::size_t>(kScratchFrames, usb16x16::owner::OutDsp::kMaxFrames);
+    while (frames > 0) {
+        const std::size_t n = std::min<std::size_t>(frames, most);
+        net.ring.read(net.appl, net.ring_block.data(), n);
+        run_dsp_wide(usb, net, nullptr, net.ring_block.data(), net.render.data(), n, t);
+        if (!commit_playback(net, net.render.data(), static_cast<snd_pcm_uframes_t>(n), t)) return false;
+        t.net_render_frames.fetch_add(n, std::memory_order_relaxed);
+        frames -= static_cast<snd_pcm_uframes_t>(n);
+    }
+    usb.net_rendering = true;
+    return true;
+}
+
 constexpr std::uint32_t kHoleMinFrames = 8;
 constexpr std::uint32_t kHoleMaxFrames = 4800;
 
@@ -2132,20 +2284,42 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
             skip = std::max<std::int64_t>(0, floor - (depth + take));
             if (skip > 0) t.tx_unanchored.fetch_add(1, std::memory_order_relaxed);
         }
-        skip_playback(net, static_cast<snd_pcm_uframes_t>(skip));
+        // With a Dante source playing through a running stage (the host was idle and the
+        // ring was being rendered), the stage keeps running: no reset and no fade of the
+        // monitor from silence, which the Dante side would hear as a dip at every host
+        // start. The skip is rendered from the ring rather than skipped as silence, and
+        // the host's side rises over 10 ms instead.
+        const bool mixing = usb.dsp != nullptr && net_mixing(usb, net) && usb.dsp->ready(static_cast<std::size_t>(take));
+        const bool keep_running = mixing && usb.net_rendering;
+        if (keep_running && skip > 0) {
+            if (!render_net(net, usb, static_cast<snd_pcm_uframes_t>(skip), t)) return false;
+        } else {
+            skip_playback(net, static_cast<snd_pcm_uframes_t>(skip));
+        }
         std::int32_t* const primed = usb.tx_scratch.data() + static_cast<std::size_t>(frames - take) * kChannels;
-        if (usb.dsp != nullptr) {
+        if (keep_running) {
+            usb.dsp->stage().fade_in_domain(usb16x16::SourceDomain::usb, usb.monitor_prime_frames);
+        } else if (usb.dsp != nullptr) {
             // A prime follows a gap: the filters start from silence, not from the tail of what played before it.
             usb.dsp->reset();
             // And, with a monitor section, the monitor gains: they take the published targets and
             // rise to them from silence, so this block never goes out at MonitorGains' default unity.
             usb.dsp->prime_monitor(usb.monitor_prime_frames);
+            // And, with sources, their gains: straight to where they were last asked to be.
+            usb.dsp->snap_sources();
             t.dsp_resets.fetch_add(1, std::memory_order_relaxed);
         }
         if (usb.impulse_trace) {
             trace_sent(usb, primed, take, usb.out_count - take, static_cast<std::int64_t>(net.appl));
         }
-        run_dsp(usb, primed, take, t);
+        if (mixing) {
+            net.ring.read(net.appl, net.ring_block.data(), static_cast<std::size_t>(take));
+            run_dsp_wide(usb, net, primed, net.ring_block.data(), primed, static_cast<std::size_t>(take), t);
+            t.net_mix_frames.fetch_add(static_cast<std::uint64_t>(take), std::memory_order_relaxed);
+        } else {
+            run_dsp(usb, primed, take, t);
+        }
+        usb.net_rendering = mixing;
         if (!commit_playback(net, primed, static_cast<snd_pcm_uframes_t>(take), t)) {
             return false;
         }
@@ -2166,7 +2340,17 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
     if (usb.impulse_trace) {
         trace_sent(usb, usb.tx_scratch.data(), frames, usb.out_count - frames, static_cast<std::int64_t>(net.appl));
     }
-    run_dsp(usb, usb.tx_scratch.data(), frames, t);
+    if (usb.dsp != nullptr && net_mixing(usb, net) && usb.dsp->ready(static_cast<std::size_t>(frames))) {
+        // The ring's frames for the positions this block lands on, mixed in.
+        net.ring.read(net.appl, net.ring_block.data(), static_cast<std::size_t>(frames));
+        run_dsp_wide(usb, net, usb.tx_scratch.data(), net.ring_block.data(), usb.tx_scratch.data(),
+                     static_cast<std::size_t>(frames), t);
+        t.net_mix_frames.fetch_add(static_cast<std::uint64_t>(frames), std::memory_order_relaxed);
+        usb.net_rendering = true;
+    } else {
+        run_dsp(usb, usb.tx_scratch.data(), frames, t);
+        usb.net_rendering = false;
+    }
     if (!commit_playback(net, usb.tx_scratch.data(), static_cast<snd_pcm_uframes_t>(frames), t)) return false;
     depth += frames;
     t.usb_tx_frames.fetch_add(static_cast<std::uint64_t>(frames), std::memory_order_relaxed);
@@ -2174,10 +2358,10 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
     return true;
 }
 
-// Back, one wake: `frames` of Dante audio in the scratch, newest last.
+// Back, one wake: `frames` of Dante audio at `back` (16 channels), newest last.
 // `net_taken`: the Inferno capture position after this wake's frames (NetHalf::taken).
-void service_rx(UsbHalf& usb, UsbHandles& handles, const Options& o, long frames, std::uint64_t net_taken,
-                Telemetry& t) noexcept {
+void service_rx(UsbHalf& usb, UsbHandles& handles, const Options& o, const std::int32_t* back, long frames,
+                std::uint64_t net_taken, Telemetry& t) noexcept {
     if (usb.rx_holdoff > 0) {
         --usb.rx_holdoff;
         return;
@@ -2200,7 +2384,7 @@ void service_rx(UsbHalf& usb, UsbHandles& handles, const Options& o, long frames
         const std::int64_t real = std::min<std::int64_t>(frames, target);
         long rc = write_gadget(pcm, nullptr, static_cast<snd_pcm_uframes_t>(target - real));
         if (rc >= 0 && real > 0) {
-            rc = write_gadget(pcm, usb.rx_scratch.data() + static_cast<std::size_t>(frames - real) * kChannels,
+            rc = write_gadget(pcm, back + static_cast<std::size_t>(frames - real) * kChannels,
                               static_cast<snd_pcm_uframes_t>(real));
         }
         if (rc >= 0) rc = snd_pcm_start(pcm.handle);
@@ -2260,11 +2444,11 @@ void service_rx(UsbHalf& usb, UsbHandles& handles, const Options& o, long frames
             .fetch_add(static_cast<std::uint64_t>(frames - take), std::memory_order_relaxed);
     }
     if (usb.impulse_trace && usb.rx_flowing) {
-        trace_returned(usb, usb.rx_scratch.data(), frames, static_cast<std::int64_t>(net_taken) - frames, frames - take,
+        trace_returned(usb, back, frames, static_cast<std::int64_t>(net_taken) - frames, frames - take,
                        usb.in_written, t);
     }
     if (take > 0) {
-        const long rc = write_gadget(pcm, usb.rx_scratch.data() + static_cast<std::size_t>(frames - take) * kChannels,
+        const long rc = write_gadget(pcm, back + static_cast<std::size_t>(frames - take) * kChannels,
                                      static_cast<snd_pcm_uframes_t>(take));
         if (rc < 0) {
             playback_fault(usb, handles, rc, t);
@@ -2365,7 +2549,9 @@ bool service(NetHalf& net, UsbHalf& usb, UsbHandles& handles, const Options& o, 
     }
     if (usb.attached && t.usb_rate_changed.load(std::memory_order_acquire)) detach_usb(usb, kHostRateChanged, t);
 
-    const long received = take_capture(net, usb.attached ? usb.rx_scratch.data() : nullptr, t);
+    // The capture is always taken, host or no host: the Dante side is metered and,
+    // with a Dante source in the preset, played from the ring.
+    const long received = take_capture(net, net.rx_scratch.data(), t);
     if (received < 0) return false;
     if (marks != nullptr) marks[0] = now_ns();
 
@@ -2374,21 +2560,49 @@ bool service(NetHalf& net, UsbHalf& usb, UsbHandles& handles, const Options& o, 
     if (!observe_playback(net, depth, resynced, t)) return false;
     if (marks != nullptr) marks[1] = now_ns();
 
+    if (net.ring_enabled) {
+        // Everything below the pointer was played by whatever path committed it.
+        net.ring.advance(net.appl);
+        if (!net.ring.calibrated() && received > 0) {
+            const std::uint64_t clock = static_cast<std::uint64_t>(static_cast<std::int64_t>(net.appl) - depth);
+            if (net.ring.calibrate(net.taken, clock, net.lead, net.ring_margin)) {
+                t.net_ring_offset.store(net.ring.offset_frames(), std::memory_order_relaxed);
+                t.net_ring_calibrated.store(true, std::memory_order_relaxed);
+            }
+        }
+        if (received > 0) {
+            net.ring.write(net.taken - static_cast<std::uint64_t>(received), net.rx_scratch.data(),
+                           static_cast<std::size_t>(received));
+        }
+    }
+
     if (usb.attached && !service_tx(usb, handles, net, depth, resynced, t)) return false;
     if (marks != nullptr) marks[2] = now_ns();
+    if (usb.meters != nullptr && received > 0) {
+        const std::int64_t before = now_ns();
+        usb.meters->observe(net.rx_scratch.data(), static_cast<std::size_t>(received), usb.meters->dante_capture);
+        add_meter_cost(t, now_ns() - before);
+    }
     if (usb.attached) {
+        // The host's return: the first 16 receive channels, in place when the capture is 16 wide.
+        const std::int32_t* back = net.rx_scratch.data();
+        if (net.capture.channels != kChannels && received > 0) {
+            const std::size_t width = net.capture.channels;
+            const std::size_t carried = std::min<std::size_t>(width, kChannels);
+            for (std::size_t frame = 0; frame < static_cast<std::size_t>(received); ++frame) {
+                std::int32_t* const row = usb.rx_scratch.data() + frame * kChannels;
+                std::memcpy(row, net.rx_scratch.data() + frame * width, carried * sizeof(std::int32_t));
+                if (carried < kChannels) std::memset(row + carried, 0, (kChannels - carried) * sizeof(std::int32_t));
+            }
+            back = usb.rx_scratch.data();
+        }
         if (received > 0) {
-            observe_peaks(usb.rx_scratch.data(), received, t.back_peak_1, t.back_peak_2);
-            observe_holes(usb.rx_scratch.data(), received, usb.back_zero_run, t.back_holes, t.back_hole_max);
+            observe_peaks(back, received, t.back_peak_1, t.back_peak_2);
+            observe_holes(back, received, usb.back_zero_run, t.back_holes, t.back_hole_max);
         }
-        if (usb.seq_back.channels != 0) usb.seq_back.observe(usb.rx_scratch.data(), received, t.seq);
-        if (usb.holes_back.channels != 0) usb.holes_back.observe(usb.rx_scratch.data(), received, t.chan_holes);
-        if (usb.meters != nullptr && received > 0) {
-            const std::int64_t before = now_ns();
-            usb.meters->observe(usb.rx_scratch.data(), static_cast<std::size_t>(received), usb.meters->dante_capture);
-            add_meter_cost(t, now_ns() - before);
-        }
-        service_rx(usb, handles, o, received, net.taken, t);
+        if (usb.seq_back.channels != 0) usb.seq_back.observe(back, received, t.seq);
+        if (usb.holes_back.channels != 0) usb.holes_back.observe(back, received, t.chan_holes);
+        service_rx(usb, handles, o, back, received, net.taken, t);
     }
     if (marks != nullptr) marks[3] = now_ns();
     if (usb.attached) run_servos(usb, o, now, t);
@@ -2398,9 +2612,27 @@ bool service(NetHalf& net, UsbHalf& usb, UsbHandles& handles, const Options& o, 
     // published meanwhile, so the next live update is not left waiting for a host.
     if (usb.dsp != nullptr && usb.tx != TxState::flow) usb.dsp->take();
 
-    // With nothing flowing out, the lead is kept up with silence.
+    if (net.ring_enabled) {
+        t.net_ring_underruns.store(net.ring.underruns(), std::memory_order_relaxed);
+        t.net_ring_overruns.store(net.ring.overruns(), std::memory_order_relaxed);
+        t.net_ring_late.store(net.ring.late(), std::memory_order_relaxed);
+    }
+
+    // With nothing flowing out, the lead is kept up with silence; or, while a
+    // Dante source is audible, with the stage's output of the ring's frames.
     if (usb.tx != TxState::flow && depth < static_cast<std::int64_t>(net.lead)) {
-        return commit_playback(net, nullptr, static_cast<snd_pcm_uframes_t>(static_cast<std::int64_t>(net.lead) - depth), t);
+        const auto top_up = static_cast<snd_pcm_uframes_t>(static_cast<std::int64_t>(net.lead) - depth);
+        if (net_mixing(usb, net)) {
+            if (!usb.net_rendering) {
+                // Starting from silence: no tail of the last host session, and the monitor rises from silence.
+                usb.dsp->reset();
+                usb.dsp->prime_monitor(usb.monitor_prime_frames);
+                t.dsp_resets.fetch_add(1, std::memory_order_relaxed);
+            }
+            return render_net(net, usb, top_up, t);
+        }
+        usb.net_rendering = false;
+        return commit_playback(net, nullptr, top_up, t);
     }
     return true;
 }
@@ -2514,7 +2746,9 @@ int main(int argc, char** argv) {
     usb16x16::owner::MeterPublisher meter_publisher(meters, options.meter_file);
     MeterContext meter_context{&meter_publisher, &telemetry};
     pthread_t meter_thread{};
-    const bool meters_enabled = !options.meter_file.empty() && !options.no_usb;
+    // With or without the USB half: the Dante capture tap is always observed.
+    const bool meters_enabled = !options.meter_file.empty();
+    meters.dante_capture.set_channels(options.dante_rx_channels);
     if (meters_enabled) {
         usb.meters = &meters;
         meter_thread = start_thread(meter_entry, &meter_context, "meters");
@@ -2525,14 +2759,15 @@ int main(int argc, char** argv) {
     usb.monitor_prime_frames = usb16x16::monitor_ramp_frames_fast(options.rate);
     // The monitor: its first poll here, on this thread, after the preset is loaded and before
     // the loop exists, so a monitor-section preset's targets are published before any block
-    // can go out; the thread then owns every later poll. As the meters, not with --no-usb.
+    // can go out; the thread then owns every later poll. With or without the USB half.
     static usb16x16::owner::monitor::MonitorControl monitor_control(
         dsp.stage(), dsp.monitor(),
         {options.monitor_state, options.monitor_saved, options.monitor_limits, options.monitor_status}, options.rate);
     MonitorContext monitor_context{&monitor_control};
     pthread_t monitor_thread{};
-    const bool monitor_enabled = !options.no_monitor && !options.no_usb;
+    const bool monitor_enabled = !options.no_monitor;
     if (monitor_enabled) {
+        usb.monitor_ctl = &monitor_control;
         monitor_control.poll(now_ns());
         std::printf("MONITOR following state=%s saved=%s limits=%s status=%s sets=%zu\n", options.monitor_state.c_str(),
                     options.monitor_saved.c_str(), options.monitor_limits.c_str(), options.monitor_status.c_str(),
@@ -2543,11 +2778,26 @@ int main(int argc, char** argv) {
     thread_inventory("before-open", true);
 
     // 3. The Inferno device, at normal priority: its control threads inherit the opener's policy.
-    NetHalf net;
+    // Static: its scratch and the Dante source ring are too large for the loop's stack.
+    static NetHalf net;
     net.capture = open_net(options, SND_PCM_STREAM_CAPTURE);
     net.playback = open_net(options, SND_PCM_STREAM_PLAYBACK);
     net.lead = options.tx_lead;
     net.guard = options.guard;
+    // The Dante source ring: only for a preset with a source on the Dante side. Its margin
+    // over the lead covers a capture period of delivery and two host blocks of read-ahead.
+    if (dsp.enabled() && dsp.has_net_sources()) {
+        net.ring_enabled = net.ring.set_channels(net.capture.channels);
+        net.ring_margin = net.capture.period + 2 * options.usb_period + kResyncMargin;
+        telemetry.net_ring_enabled.store(net.ring_enabled, std::memory_order_relaxed);
+        std::printf("NETRING enabled=%d channels=%zu margin=%lu stage_net_inputs=%zu monitor=%d\n", net.ring_enabled ? 1 : 0,
+                    net.ring.channels(), static_cast<unsigned long>(net.ring_margin), dsp.stage().topology().inputs_net,
+                    monitor_enabled ? 1 : 0);
+        if (dsp.stage().topology().inputs_net > net.capture.channels) {
+            std::printf("NETRING warning: the preset reads %zu Dante inputs and the capture has %zu; the rest are silence\n",
+                        dsp.stage().topology().inputs_net, net.capture.channels);
+        }
+    }
     const std::int64_t opened = now_ns();
     const bool have_rx = wait_for_thread("flows RX", 3000);
     const bool have_tx = wait_for_thread("flows TX", 3000);
@@ -2703,6 +2953,12 @@ int main(int argc, char** argv) {
                     telemetry.pitch_write_errors.load(), telemetry.servo_rejected.load(), usb.tx_servo.integral(),
                     usb.rx_servo.integral(), telemetry.out_holes.load(), telemetry.out_hole_max.load(),
                     telemetry.back_holes.load(), telemetry.back_hole_max.load());
+    }
+    if (net.ring_enabled) {
+        std::printf("NETRINGSUMMARY calibrated=%d offset=%" PRId64 " net_ring_underruns=%" PRIu64 " net_ring_overruns=%" PRIu64
+                    " net_ring_late=%" PRIu64 " net_render=%" PRIu64 " net_mix=%" PRIu64 "\n",
+                    net.ring.calibrated() ? 1 : 0, net.ring.offset_frames(), net.ring.underruns(), net.ring.overruns(),
+                    net.ring.late(), telemetry.net_render_frames.load(), telemetry.net_mix_frames.load());
     }
     if (exit_code == 3) {
         std::printf("FATAL the Inferno PCM reported an error; with the stock plugin this is an underrun "

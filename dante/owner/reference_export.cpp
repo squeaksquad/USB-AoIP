@@ -29,6 +29,15 @@
 // MONITOR_STATE nothing of the monitor is touched: the output is what it was
 // before these arguments existed (the gains at their default unity, every set
 // on full).
+// A `monitor 2` artifact (the Control Room's sources, milestone A5): the state
+// (version 1 or 2) also resolves what each set plays of each source, and those
+// gains go onto the stage at once (snap_source_gains), as the owner's prime
+// puts them. The stimulus is the computer's side only; when the state makes a
+// source on the Dante side audible the owner mixes the far loop's return into
+// what it sends, which this reference does not have, so it refuses (exit 1,
+// "a Dante source is active") rather than give a reference the wire will not
+// match. Without MONITOR_STATE a `monitor 2` artifact plays its load-time
+// default (the computer on every set that is offered it).
 // RANGES: sorted, non-overlapping "first last" frame pairs (last exclusive)
 // of the stimulus, one per line. Stdout: little-endian int32 24-bit codes,
 // 16 per frame, the ranges in order.
@@ -102,6 +111,20 @@ void apply_monitor(usb16x16::owner::OutDsp& dsp, const char* state_path, const c
     targets.ramp_frames.fill(1);
     if (!dsp.monitor().publish(targets, reason)) throw std::runtime_error("monitor gains refused: " + reason);
     dsp.prime_monitor(1);
+    // The sources (a `monitor 2` artifact): what resolve() gives each (set, source), at once.
+    const bool sources = dsp.stage().has_sources();
+    if (sources) {
+        if (resolved.net) {
+            throw std::runtime_error("monitor state refused: a Dante source is active, and the reference has only the "
+                                     "computer's side (the far loop's return is not modelled)");
+        }
+        usb16x16::SourceGains gains;
+        gains.ramp_frames = 1;
+        for (std::size_t s = 0; s < usb16x16::kMaxMonitorSets; ++s) {
+            for (std::size_t i = 0; i < usb16x16::kMaxSources; ++i) gains.gain[s][i] = resolved.src_gain[s][i];
+        }
+        if (!dsp.stage().snap_source_gains(gains)) throw std::runtime_error("monitor source gains refused");
+    }
 
     std::ostringstream line;
     line << "MONITOR applied seq=" << state->seq << " active="
@@ -119,6 +142,15 @@ void apply_monitor(usb16x16::owner::OutDsp& dsp, const char* state_path, const c
     for (std::size_t n = 0; n < usb16x16::kChannels; ++n) {
         std::snprintf(number, sizeof number, "%s%.9g", n == 0 ? "" : ",", resolved.gain[n]);
         line << number;
+    }
+    if (sources) {
+        line << " sources=";
+        for (std::size_t s = 0; s < topology.sets.size(); ++s) {
+            for (std::size_t i = 0; i < topology.sources.size(); ++i) {
+                std::snprintf(number, sizeof number, "%.9g", resolved.src_gain[s][i]);
+                line << (s == 0 && i == 0 ? "" : ",") << topology.sets[s].id << '/' << topology.sources[i].id << ':' << number;
+            }
+        }
     }
     std::cerr << line.str() << '\n';
 }

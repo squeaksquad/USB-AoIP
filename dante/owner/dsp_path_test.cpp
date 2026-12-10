@@ -317,6 +317,140 @@ void test_prime_monitor() {
           "every frame of the rise is folded: outputs 0 and 1 are equal from the first frame");
 }
 
+// ---- the wide path (milestone A5) ------------------------------------------------------
+
+// One speakers set on outputs 1-16 playing its programme as it is; two sources,
+// the computer (the 16 USB inputs) and a 16-channel Dante desk on Dante 1-16,
+// onto the same programme slots. Both offered.
+std::string sources_artifact() {
+    std::string text = "usb16x16-dsp 1\npreset sources\nrate 48000\nchannels 16\ninternal 16\nmaxdelay 480\nexpand 16\n";
+    for (std::size_t c = 0; c < kChannels; ++c) text += std::to_string(c) + " " + std::to_string(c) + " 1\n";
+    text += "branch 0\nassign 16\n";
+    for (std::size_t c = 0; c < kChannels; ++c) text += std::to_string(c) + " " + std::to_string(c) + " 1\n";
+    text += "output 0\nmonitor 2\ninputs usb 16 net 16 ext 0\nsets 1\nset mains speakers\nouts 16\n";
+    for (std::size_t c = 0; c < kChannels; ++c) text += "out " + std::to_string(c) + " speaker 0\n";
+    text += "sources 2\nsource usb usb 16 16\n";
+    for (std::size_t c = 0; c < kChannels; ++c) text += std::to_string(c) + " " + std::to_string(c) + " 1\n";
+    text += "source desk net 16 16\n";
+    for (std::size_t c = 0; c < kChannels; ++c) text += std::to_string(c) + " " + std::to_string(16 + c) + " 1\n";
+    text += "offers 2\n0 0\n0 1\nexpandsets 16\n";
+    for (std::size_t c = 0; c < kChannels; ++c) text += "0\n";
+    return text + "folds 0\nend\n";
+}
+
+usb16x16::SourceGains gains(double usb, double desk) {
+    usb16x16::SourceGains g;
+    g.gain[0][0] = usb;
+    g.gain[0][1] = desk;
+    g.ramp_frames = 1;
+    return g;
+}
+
+// Small 24-bit values, so that a sum of two is exact in float.
+std::vector<std::int32_t> small(std::size_t frames, std::size_t channels, int seed) {
+    std::vector<std::int32_t> block(frames * channels);
+    for (std::size_t i = 0; i < block.size(); ++i) {
+        block[i] = top24(static_cast<std::int32_t>((i * 7919 + static_cast<std::size_t>(seed) * 104729) % 200001) - 100000);
+    }
+    return block;
+}
+
+void test_wide_path() {
+    auto legacy = std::make_unique<OutDsp>();
+    auto wide = std::make_unique<OutDsp>();
+    legacy->load(sources_artifact());
+    wide->load(sources_artifact());
+    check(wide->has_net_sources() && wide->stage().in_channels() == 32, "the fixture reads 16 USB and 16 Dante inputs");
+    check(!std::make_unique<OutDsp>()->has_net_sources(), "an unloaded adapter has no Dante sources");
+
+    // On its default (the computer at unity, the desk at 0) the legacy path is
+    // bit-exact, and the wide path with USB only gives the same bits.
+    for (const std::size_t frames : {std::size_t{1}, std::size_t{48}, std::size_t{63}, OutDsp::kMaxFrames}) {
+        auto sent = noise(frames, 60 + static_cast<unsigned>(frames));
+        const auto kept = sent;
+        legacy->process(sent.data(), frames);
+        check(sent == kept, "the legacy path on a sources artifact's default is bit-exact");
+        std::vector<std::int32_t> out(frames * kChannels, 1);
+        wide->process_wide(kept.data(), nullptr, 16, out.data(), frames);
+        check(out == kept, "the wide path with USB only gives the legacy path's bits");
+    }
+
+    // Dante only: the computer off, the desk on.
+    check(wide->stage().snap_source_gains(gains(0.0, 1.0)), "the desk alone");
+    const auto net = small(48, 16, 1);
+    std::vector<std::int32_t> out(48 * kChannels, 1);
+    wide->process_wide(nullptr, net.data(), 16, out.data(), 48);
+    check(out == net, "with USB null the desk's 16 channels play bit-exact on outputs 1-16");
+    // A 32-wide Dante side: the stage reads its own 16, the rest is ignored.
+    std::vector<std::int32_t> net32(48 * 32, top24(12345));
+    for (std::size_t f = 0; f < 48; ++f) {
+        for (std::size_t c = 0; c < 16; ++c) net32[f * 32 + c] = net[f * 16 + c];
+    }
+    wide->process_wide(nullptr, net32.data(), 32, out.data(), 48);
+    check(out == net, "a 32-channel Dante block plays its first 16 where the stage reads them");
+    // A narrower Dante side than the stage declares: the missing inputs are silence.
+    std::vector<std::int32_t> net8(48 * 8);
+    std::vector<std::int32_t> want(48 * kChannels, 0);
+    for (std::size_t f = 0; f < 48; ++f) {
+        for (std::size_t c = 0; c < 8; ++c) net8[f * 8 + c] = want[f * kChannels + c] = net[f * 16 + c];
+    }
+    wide->process_wide(nullptr, net8.data(), 8, out.data(), 48);
+    check(out == want, "an 8-channel Dante block plays on 1-8 and the rest is silence");
+    wide->process_wide(nullptr, nullptr, 16, out.data(), 48);
+    check(out == std::vector<std::int32_t>(48 * kChannels, 0), "both sides null is silence");
+
+    // Both: the programme is their sum.
+    check(wide->stage().snap_source_gains(gains(1.0, 1.0)), "both sources");
+    const auto usb = small(48, 16, 2);
+    wide->process_wide(usb.data(), net.data(), 16, out.data(), 48);
+    bool summed = true;
+    for (std::size_t i = 0; i < out.size(); ++i) summed = summed && (out[i] >> 8) == (usb[i] >> 8) + (net[i] >> 8);
+    check(summed, "USB and Dante together sum, sample for sample");
+
+    // The steps give what process_wide gives, and the pre-fader block is the stage's output.
+    wide->to_float_wide(usb.data(), net.data(), 16, 48);
+    wide->filter_wide(48);
+    check(wide->wide_floats()[0] == usb16x16::s32_to_float(out[0]), "the programme block after the stage");
+    wide->monitor_gains_wide(48);
+    std::vector<std::int32_t> stepped(48 * kChannels);
+    wide->from_float_wide(stepped.data(), 48);
+    check(stepped == out, "the steps are process_wide");
+
+    // The domain fade: the computer rises from silence while the desk keeps playing.
+    wide->stage().fade_in_domain(usb16x16::SourceDomain::usb, 48);
+    std::vector<std::int32_t> zeros(48 * 16, 0);
+    std::vector<std::int32_t> loud(48 * 16, top24(48000));
+    wide->process_wide(loud.data(), zeros.data(), 16, out.data(), 48);
+    check((out[0] >> 8) == 1000 && (out[47 * kChannels] >> 8) == 48000, "the USB side fades in over the ramp");
+
+    // Nothing for an oversized block or an unloaded adapter.
+    std::vector<std::int32_t> big((OutDsp::kMaxFrames + 1) * kChannels, 9);
+    const auto before = big;
+    wide->process_wide(nullptr, nullptr, 16, big.data(), OutDsp::kMaxFrames + 1);
+    check(big == before, "a block over kMaxFrames is left alone");
+    auto none = std::make_unique<OutDsp>();
+    std::vector<std::int32_t> untouched(48 * kChannels, 9);
+    none->process_wide(usb.data(), net.data(), 16, untouched.data(), 48);
+    check(untouched == std::vector<std::int32_t>(48 * kChannels, 9), "unloaded, process_wide does nothing");
+}
+
+// snap_sources: the legacy prime ends any source ramp on the targets last asked for.
+void test_snap_sources() {
+    auto dsp = std::make_unique<OutDsp>();
+    dsp->load(sources_artifact());
+    usb16x16::SourceGains asked = gains(0.25, 0.5);
+    asked.ramp_frames = 4800;
+    check(dsp->stage().set_source_gains(asked), "a ramped request from the control side");
+    dsp->snap_sources();
+    check(dsp->stage().source_gain(0, 0) == 0.25 && dsp->stage().source_gain(0, 1) == 0.5 &&
+              !dsp->stage().source_gains_ramping(0),
+          "snap_sources takes the request and lands on it with no ramp");
+    auto plain = std::make_unique<OutDsp>();
+    plain->load(straight(1.0));
+    plain->snap_sources();
+    check(!plain->stage().has_sources(), "without sources snap_sources does nothing");
+}
+
 int main(int argc, char** argv) {
     test_unloaded_is_inert();
     test_unity_is_bit_exact();
@@ -327,6 +461,8 @@ int main(int argc, char** argv) {
     test_monitor_default_is_bit_exact();
     test_monitor_gain_scales();
     test_prime_monitor();
+    test_wide_path();
+    test_snap_sources();
     for (int i = 1; i < argc; ++i) run_artifact(argv[i]);
     std::printf(failures == 0 ? "dsp_path_test: all passed\n" : "dsp_path_test: %d FAILED\n", failures);
     return failures == 0 ? 0 : 1;

@@ -17,6 +17,14 @@
 // float samples before the converter saturates them, which is the stage
 // driving its output past full scale.
 //
+// Widths (Control Room sources, milestone A5): each tap has its own channel
+// count, 1..kMaxMeterChannels (32), 16 by default; the Dante capture tap is as
+// wide as the Dante receive side. A TAP line lists as many values as its tap
+// has channels, so a file whose taps are all 16 wide is byte for byte the file
+// it always was. A tap wider than 16 is two of the bridge core's 16-channel
+// LevelMeters side by side, fed the same frames, so their windows close
+// together and the reader takes both halves of one window or neither.
+//
 // Real-time contract, as LevelMeter's: observe() on the loop thread, fixed
 // storage, no allocation, lock or syscall. MeterPublisher is for a thread
 // that is never the loop.
@@ -42,9 +50,98 @@
 
 namespace usb16x16::owner {
 
-class OwnerMeters {
+constexpr std::size_t kMaxMeterChannels = 32;
+
+// One tap: up to kMaxMeterChannels channels on one or two LevelMeters.
+class MeterTap {
 public:
     static constexpr std::size_t kMaxFrames = 1024;
+
+    struct Snapshot {
+        std::uint64_t sequence{};
+        std::uint64_t position{};
+        std::uint32_t frames{};
+        std::size_t channels{kChannels};
+        std::array<float, kMaxMeterChannels> peak{};
+        std::array<double, kMaxMeterChannels> sum_squares{};
+        std::array<std::uint64_t, kMaxMeterChannels> clipped{};
+    };
+
+    explicit MeterTap(std::size_t window_frames = LevelMeter::kDefaultWindowFrames, std::size_t channels = kChannels) noexcept
+        : low_(window_frames), high_(window_frames) {
+        set_channels(channels);
+    }
+
+    // Before the loop. False, and nothing changed, outside 1..kMaxMeterChannels.
+    bool set_channels(std::size_t channels) noexcept {
+        if (channels == 0 || channels > kMaxMeterChannels) return false;
+        channels_ = channels;
+        return true;
+    }
+    [[nodiscard]] std::size_t channels() const noexcept { return channels_; }
+
+    // `frames` interleaved frames of channels() floats. At 16 channels the
+    // block goes to the LevelMeter as it is, as it always did.
+    void observe(const float* interleaved, std::size_t frames) noexcept {
+        if (channels_ == kChannels) {
+            low_.observe(interleaved, frames);
+            return;
+        }
+        if (frames == 0 || frames > kMaxFrames) return;
+        const std::size_t low = std::min(channels_, kChannels);
+        for (std::size_t frame = 0; frame < frames; ++frame) {
+            const float* const row = interleaved + frame * channels_;
+            float* const a = low_block_.data() + frame * kChannels;
+            float* const b = high_block_.data() + frame * kChannels;
+            for (std::size_t c = 0; c < kChannels; ++c) {
+                a[c] = c < low ? row[c] : 0.0F;
+                b[c] = kChannels + c < channels_ ? row[kChannels + c] : 0.0F;
+            }
+        }
+        low_.observe(low_block_.data(), frames);
+        if (channels_ > kChannels) high_.observe(high_block_.data(), frames);
+    }
+
+    // The last published window, both halves of the same one. False until one
+    // has been published or when a consistent copy could not be taken.
+    [[nodiscard]] bool read(Snapshot& out) const noexcept {
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            LevelMeter::Snapshot a{};
+            if (!low_.read(a)) return false;
+            LevelMeter::Snapshot b{};
+            if (channels_ > kChannels && (!high_.read(b) || b.sequence != a.sequence)) continue;
+            out.sequence = a.sequence;
+            out.position = a.position;
+            out.frames = a.frames;
+            out.channels = channels_;
+            for (std::size_t c = 0; c < kMaxMeterChannels; ++c) {
+                const LevelMeter::Snapshot& half = c < kChannels ? a : b;
+                const std::size_t at = c % kChannels;
+                const bool used = c < channels_;
+                out.peak[c] = used ? half.peak[at] : 0.0F;
+                out.sum_squares[c] = used ? half.sum_squares[at] : 0.0;
+                out.clipped[c] = used ? half.clipped[at] : 0;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] std::size_t window_frames() const noexcept { return low_.window_frames(); }
+    [[nodiscard]] std::uint64_t sequence() const noexcept { return low_.sequence(); }
+
+private:
+    std::size_t channels_{kChannels};
+    LevelMeter low_;
+    LevelMeter high_;
+    // Only for a tap that is not 16 wide: its block split into two 16-wide ones.
+    std::array<float, kMaxFrames * kChannels> low_block_{};
+    std::array<float, kMaxFrames * kChannels> high_block_{};
+};
+
+class OwnerMeters {
+public:
+    static constexpr std::size_t kMaxFrames = MeterTap::kMaxFrames;
 
     // A window is 50 ms at whatever rate the owner runs (--rate): 2400 frames
     // at 48 kHz, as the bridge's, 4800 at 96 kHz, 2205 at 44.1 kHz. The page
@@ -57,31 +154,32 @@ public:
           dante_capture(window_frames_for(rate)),
           monitor_in(window_frames_for(rate)) {}
 
-    LevelMeter usb_capture;
-    LevelMeter dante_playback;
-    LevelMeter dante_capture;
-    LevelMeter monitor_in;
+    MeterTap usb_capture;
+    MeterTap dante_playback;
+    MeterTap dante_capture;
+    MeterTap monitor_in;
 
-    // A block of the owner's integers into one meter, or two when both see the same samples.
-    void observe(const std::int32_t* interleaved, std::size_t frames, LevelMeter& first, LevelMeter* second = nullptr) noexcept {
+    // A block of the owner's integers into one tap, or two when both see the
+    // same samples (they must be as wide: the first tap's width is the block's).
+    void observe(const std::int32_t* interleaved, std::size_t frames, MeterTap& first, MeterTap* second = nullptr) noexcept {
         if (frames == 0 || frames > kMaxFrames) return;
-        const std::size_t samples = frames * kChannels;
+        const std::size_t samples = frames * first.channels();
         for (std::size_t i = 0; i < samples; ++i) float_[i] = s32_to_float(interleaved[i]);
         first.observe(float_.data(), frames);
-        if (second != nullptr) second->observe(float_.data(), frames);
+        if (second != nullptr && second->channels() == first.channels()) second->observe(float_.data(), frames);
     }
 
 private:
-    std::array<float, kMaxFrames * kChannels> float_{};
+    std::array<float, kMaxFrames * kMaxMeterChannels> float_{};
 };
 
 class MeterPublisher {
 public:
     MeterPublisher(const OwnerMeters& meters, std::string path) : meters_(meters), path_(std::move(path)) {
         clock_gettime(CLOCK_MONOTONIC, &born_);
-        // Four TAP lines of sixteen values three ways fit with room: after the
-        // first write the text is built in place, with no allocation.
-        text_.reserve(8192);
+        // Four TAP lines of up to 32 values three ways fit with room: after
+        // the first write the text is built in place, with no allocation.
+        text_.reserve(16384);
     }
 
     // 10 log10 of a mean square in dBFS (the RMS level without the square
@@ -93,7 +191,7 @@ public:
 
     // Write the file if any tap has closed a window since the last write. True when it wrote.
     bool poll() {
-        const LevelMeter* const taps[kTaps] = {&meters_.usb_capture, &meters_.dante_playback, &meters_.dante_capture,
+        const MeterTap* const taps[kTaps] = {&meters_.usb_capture, &meters_.dante_playback, &meters_.dante_capture,
                                                &meters_.monitor_in};
         // monitor-in only once it has been observed (a monitor-section preset).
         const std::size_t count = meters_.monitor_in.sequence() > 0 ? kTaps : kTaps - 1;
@@ -119,20 +217,22 @@ public:
         append("METERS v=1 t_us=%lld window_frames=%zu writes=%" PRIu64 "\n", elapsed_us, taps[0]->window_frames(),
                writes_);
         for (std::size_t tap = 0; tap < count; ++tap) {
-            const LevelMeter::Snapshot& snapshot = snapshots_[tap];
+            const MeterTap::Snapshot& snapshot = snapshots_[tap];
+            // The tap's own width, also for a tap that has published nothing yet.
+            const std::size_t channels = taps[tap]->channels();
             append("TAP stage=%s seq=%" PRIu64 " frames=%" PRIu32 " position=%" PRIu64 " peak_dbfs=", kStages[tap],
                    snapshot.sequence, snapshot.frames, snapshot.position);
-            for (std::size_t channel = 0; channel < kChannels; ++channel) {
+            for (std::size_t channel = 0; channel < channels; ++channel) {
                 append(channel == 0 ? "%.1f" : ",%.1f", amplitude_to_dbfs(snapshot.peak[channel]));
             }
             text_ += " rms_dbfs=";
-            for (std::size_t channel = 0; channel < kChannels; ++channel) {
+            for (std::size_t channel = 0; channel < channels; ++channel) {
                 const double mean_square =
                     snapshot.frames == 0 ? 0.0 : snapshot.sum_squares[channel] / static_cast<double>(snapshot.frames);
                 append(channel == 0 ? "%.1f" : ",%.1f", mean_square_to_dbfs(mean_square));
             }
             text_ += " clip=";
-            for (std::size_t channel = 0; channel < kChannels; ++channel) {
+            for (std::size_t channel = 0; channel < channels; ++channel) {
                 append(channel == 0 ? "%" PRIu64 : ",%" PRIu64, snapshot.clipped[channel]);
             }
             text_ += '\n';
@@ -161,7 +261,7 @@ private:
     const OwnerMeters& meters_;
     std::string path_;
     timespec born_{};
-    std::array<LevelMeter::Snapshot, kTaps> snapshots_{};
+    std::array<MeterTap::Snapshot, kTaps> snapshots_{};
     std::array<std::uint64_t, kTaps> last_sequence_{};
     std::uint64_t writes_{0};
     std::uint64_t failures_{0};

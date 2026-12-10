@@ -25,6 +25,7 @@
 
 #include "usb16x16/bridge_core.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -68,6 +69,30 @@ public:
         monitor_.start_from_silence(frames);
     }
 
+    // At a prime on the legacy path, with an artifact that has sources: the
+    // source gains go straight to where the control thread last asked them to
+    // be, with no ramp, so a start does not fade every source in from wherever
+    // the gains stood when the last session ended. Takes a pending request
+    // first. Reads only the stage's own state, so it is safe on the loop
+    // thread (the monitor control's copy of the gains is the control
+    // thread's). Without sources it does nothing.
+    void snap_sources() noexcept {
+        if (!stage_.has_sources()) return;
+        stage_.process(nullptr, 0, nullptr, 0);   // takes what was published
+        SourceGains targets;
+        const std::size_t sets = std::min(stage_.monitor().sets.size(), kMaxMonitorSets);
+        const std::size_t sources = std::min(stage_.monitor().sources.size(), kMaxSources);
+        for (std::size_t set = 0; set < sets; ++set) {
+            for (std::size_t source = 0; source < sources; ++source) {
+                targets.gain[set][source] = stage_.source_gain_target(set, source);
+            }
+        }
+        stage_.snap_source_gains(targets);
+    }
+
+    // Whether the loaded stage reads the Dante side at all.
+    [[nodiscard]] bool has_net_sources() const noexcept { return stage_.loaded() && stage_.has_net_sources(); }
+
     // Take a published coefficient set, and the monitor's published targets,
     // without filtering anything: for the wakes on which no block goes out, so
     // a live update is not left waiting for audio (dsp_live.hpp). As cheap as
@@ -108,10 +133,66 @@ public:
     // filter (the monitor-in tap, pre-fader) and then after monitor_gains.
     [[nodiscard]] const float* floats() const noexcept { return float_.data(); }
 
+    // The wide path: `frames` of the 16 USB channels (`usb`, or silence when
+    // null) and of `net_channels` Dante channels (`net`, or silence when null)
+    // through the stage and the monitor gains into 16 interleaved channels at
+    // `out`. Dante channels past the stage's declared width are ignored; the
+    // stage's inputs the caller has none for read as silence. Does nothing
+    // unloaded or over kMaxFrames. Same contract as process().
+    void process_wide(const std::int32_t* usb, const std::int32_t* net, std::size_t net_channels, std::int32_t* out,
+                      std::size_t frames) noexcept {
+        if (!ready(frames)) return;
+        to_float_wide(usb, net, net_channels, frames);
+        filter_wide(frames);
+        monitor_gains_wide(frames);
+        from_float_wide(out, frames);
+    }
+
+    // process_wide() in its steps, as process()'s, for the owner's taps.
+    void to_float_wide(const std::int32_t* usb, const std::int32_t* net, std::size_t net_channels,
+                       std::size_t frames) noexcept {
+        const std::size_t width = wide_inputs();
+        const std::size_t net_width = std::min(width - kUsbChannels, net == nullptr ? std::size_t{0} : net_channels);
+        for (std::size_t frame = 0; frame < frames; ++frame) {
+            float* const row = in_float_.data() + frame * width;
+            if (usb != nullptr) {
+                const std::int32_t* const source = usb + frame * kUsbChannels;
+                for (std::size_t c = 0; c < kUsbChannels; ++c) row[c] = s32_to_float(source[c]);
+            } else {
+                for (std::size_t c = 0; c < kUsbChannels; ++c) row[c] = 0.0F;
+            }
+            std::size_t c = kUsbChannels;
+            if (net_width != 0) {
+                const std::int32_t* const source = net + frame * net_channels;
+                for (std::size_t n = 0; n < net_width; ++n, ++c) row[c] = s32_to_float(source[n]);
+            }
+            for (; c < width; ++c) row[c] = 0.0F;
+        }
+    }
+    void filter_wide(std::size_t frames) noexcept {
+        stage_.process(in_float_.data(), wide_inputs(), out_float_.data(), frames);
+    }
+    void monitor_gains_wide(std::size_t frames) noexcept { monitor_.process(out_float_.data(), frames); }
+    void from_float_wide(std::int32_t* out, std::size_t frames) noexcept {
+        const std::size_t samples = frames * kProgrammeChannels;
+        for (std::size_t i = 0; i < samples; ++i) out[i] = float_to_s32_top24(out_float_[i]);
+    }
+    // The 16-wide programme block of the wide path: after filter_wide (pre-
+    // fader) and then after monitor_gains_wide.
+    [[nodiscard]] const float* wide_floats() const noexcept { return out_float_.data(); }
+
 private:
+    // The stage's input width, bounded by the scratch (16 USB, the Dante side's capacity).
+    [[nodiscard]] std::size_t wide_inputs() const noexcept {
+        return std::clamp(stage_.in_channels(), kUsbChannels, kUsbChannels + kMaxDanteRx);
+    }
+
     DspStage stage_;
     MonitorGains monitor_;
     std::array<float, kMaxFrames * kChannels> float_{};
+    // The wide path's scratch, sized once: no allocation in process_wide().
+    std::array<float, kMaxFrames * (kUsbChannels + kMaxDanteRx)> in_float_{};
+    std::array<float, kMaxFrames * kProgrammeChannels> out_float_{};
 };
 
 }  // namespace usb16x16::owner

@@ -533,5 +533,99 @@ class MonitorTests(unittest.TestCase):
             self.assertEqual(sr.main(args[:-1] + [str(good)]), 0)
 
 
+# Milestone A5: a `monitor 2` artifact (the Control Room's sources). The same set and fold as
+# MONITOR_SECTION, every expand row on the set's programme, and two sources: the computer (the 16
+# USB inputs as they are) and a 2-channel Dante desk on Dante 1-2 onto L and R.
+SOURCES_SECTION = ("monitor 2\ninputs usb 16 net 16 ext 0\nsets 1\nset main speakers\nouts 4\nout 0 speaker 0\n"
+                   "out 1 speaker 0\nout 2 speaker 0\nout 3 sub 0\nlabel 0 L\nlabel 1 R\nsources 2\n"
+                   "source usb usb 16 16\n" + ''.join(f'{c} {c} 1\n' for c in range(16)) +
+                   "source desk net 2 2\n0 16 1\n1 17 1\nsrclabel usb Computer\nsrclabel desk Desk\n"
+                   "offers 2\n0 0\n0 1\nexpandsets 16\n" + '0\n' * 16 +
+                   "folds 1\nfold 0 swap 4\n0 1 1\n1 0 1\n2 2 1\n3 3 1\nend\n")
+
+
+def sources_artifact(directory):
+    text = (HERE / 'config' / 'dsp-unity.dsp').read_text()
+    text = text.replace('\n2 0 1 0\n', f'\n2 0 {QUIET} 0\n')
+    path = Path(directory) / 'sources.dsp'
+    path.write_text(text[:-len('end\n')] + SOURCES_SECTION)
+    return path
+
+
+def sources_state(directory, name, sels, usb_trim='0.0', level='-12.0', sum_='0'):
+    lines = ['MONITOR-STATE v=2 seq=9', 'active=main', 'dim_db=-20.0', 'subs=on',
+             f'set id=main level_db={level} trim_db=0.0 dim=0 mute=0 fold=full sum={sum_} follow=0',
+             f'src id=usb trim_db={usb_trim}', 'src id=desk trim_db=0.0']
+    lines += [f'sel set=main src={src} cue_db=0.0' for src in sels]
+    lines += ['solo=' + ','.join('0' * 16), 'mute=' + ','.join('0' * 16), 'end']
+    path = Path(directory) / f'{name}.txt'
+    path.write_text('\n'.join(lines) + '\n')
+    return path
+
+
+class SourcesTests(unittest.TestCase):
+    """Milestone A5: a `monitor 2` artifact's reference, the computer's side only."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.scratch = tempfile.TemporaryDirectory()
+        d = cls.scratch.name
+        cls.artifact = sources_artifact(d)
+        cls.v1_artifact = monitor_artifact(d)
+        cls.unity, _ = exported_rows(cls.v1_artifact, d)
+        cls.minus12, _ = exported_rows(cls.v1_artifact, d, monitor_state(d))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.scratch.cleanup()
+
+    def test_the_computer_alone_plays_as_its_monitor_1_twin(self):
+        d = self.scratch.name
+        self.assertTrue(sr.artifact_has_monitor(self.artifact))
+        plain, provenance = exported_rows(self.artifact, d)
+        self.assertEqual(plain, self.unity, 'no state: the load-time default, the computer on the set')
+        self.assertNotIn('monitorResolved', provenance)
+        rows, provenance = exported_rows(self.artifact, d, sources_state(d, 'usb', ['usb']))
+        self.assertEqual(rows, self.minus12, 'a v2 state on the computer: the v1 twin at -12 dB')
+        self.assertIn('sources=main/usb:1,main/desk:0', provenance['monitorResolved'])
+        # A version 1 state on a sources artifact is read as v2 with the computer selected.
+        rows, provenance = exported_rows(self.artifact, d, monitor_state(d))
+        self.assertEqual(rows, self.minus12)
+        self.assertIn('sources=main/usb:1,main/desk:0', provenance['monitorResolved'])
+        self.assertEqual(judge(rows, rows)['status'], 'matched-events')
+
+    def test_the_source_trim_is_applied(self):
+        d = self.scratch.name
+        rows, provenance = exported_rows(self.artifact, d, sources_state(d, 'trim', ['usb'], usb_trim='-6.0'))
+        self.assertIn('sources=main/usb:0.501187234,', provenance['monitorResolved'])
+        for frame in (SPAN[0], SPAN[0] + 999):
+            # Output 5 is outside the monitor's outputs: the trim alone. Output 1: the trim and -12 dB.
+            self.assertAlmostEqual(rows[frame][4], self.unity[frame][4] * 10 ** (-6 / 20), delta=1)
+            self.assertAlmostEqual(rows[frame][0], self.unity[frame][0] * 10 ** (-18 / 20), delta=1)
+        self.assertEqual(judge(self.minus12, rows)['status'], 'mismatch', 'a capture without the trim does not match it')
+
+    def test_an_active_dante_source_cannot_decide(self):
+        d = self.scratch.name
+        rep = Path(d) / 'net.json'
+        rep.write_text(json.dumps(report(real_events(self.minus12))))
+        gain = gain_file(d, 1.0, GAIN)
+        for name, sels, sum_ in (('desk', ['desk'], '0'), ('both', ['usb', 'desk'], '1')):
+            state = sources_state(d, name, sels, sum_=sum_)
+            with self.assertRaises(subprocess.CalledProcessError) as raised:
+                sr.export_reference(self.artifact, [SPAN], Path(d), 48000, 1.0, state)
+            self.assertIn(b'a Dante source is active', raised.exception.stderr)
+            result = sr.analyze(rep, self.artifact, Path(d), gain, monitor_state=state)
+            self.assertEqual(result['status'], 'inconclusive', name)
+            self.assertIn('a Dante source is active', result['reason'], name)
+        # Selected but summed away (sum=0 plays the first: the computer): the reference decides.
+        state = sources_state(d, 'first', ['usb', 'desk'])
+        result = sr.analyze(rep, self.artifact, Path(d), gain, monitor_state=state)
+        self.assertEqual(result['status'], 'matched-events', result.get('reason'))
+        args = [str(rep), str(self.artifact), '--host-gain', str(gain), '--monitor-state',
+                str(sources_state(d, 'desk2', ['desk']))]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(sr.main(args), 2)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -44,6 +44,13 @@ monitor-section artifact and no state, the reference is the monitor at unity
 on every fold `full`, as before this option; the result says so, since a
 capture taken off unity then cannot match.
 
+The Control Room's sources (milestone A5). With a `monitor 2` artifact the
+state (version 1 or 2) also says what each set plays of each source; the
+exporter puts those gains on the stage at rest as the owner's prime does.
+The stimulus is the computer's side only: a state that makes a source on the
+Dante side audible (the owner then mixes the far loop's return into what it
+sends) is evidence this cannot decide, and the export refuses it.
+
   soak_reference.py REPORT.json ARTIFACT.dsp --host-gain GAIN.json [--output DIR]
                     [--loop-channels N] [--monitor-state FILE [--monitor-limits FILE]]
 
@@ -75,7 +82,8 @@ POLICY = {'id': 'dante-event-reference-v2', 'maximumErrorLSB': 2.0, 'maximumSear
           'maximumSeconds': 3600,
           'monitorModel': "none, or with --monitor-state the steady state resolved by the owner's monitor_ctl "
                           'from the state and limits files, at rest from the first frame (assumes the monitor '
-                          'did not change during the capture)'}
+                          'did not change during the capture); with a monitor 2 artifact the source gains it resolves, '
+                          'the computer only (a state with a Dante source audible is refused)'}
 DANTE_RATES = (44100, 48000, 88200, 96000, 176400, 192000)
 
 

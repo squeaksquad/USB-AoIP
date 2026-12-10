@@ -285,7 +285,32 @@ class MetersTests(unittest.TestCase):
     def test_parse_meters_refuses_what_it_cannot_read(self):
         self.assertIsNone(self.web.parse_meters(""))
         self.assertIsNone(self.web.parse_meters("BRIDGE ppm=1\n"))
-        self.assertIsNone(self.web.parse_meters("METERS v=1\nTAP stage=usb-capture peak_dbfs=1,2 rms_dbfs=1,2 clip=0,0\n"))
+        # Lists of different lengths, or more than 32 channels, are not a tap.
+        self.assertIsNone(self.web.parse_meters("METERS v=1\nTAP stage=usb-capture peak_dbfs=1,2 rms_dbfs=1,2 clip=0\n"))
+        wide = ",".join(["-1.0"] * 33)
+        self.assertIsNone(self.web.parse_meters(
+            f"METERS v=1\nTAP stage=dante-capture peak_dbfs={wide} rms_dbfs={wide} clip={','.join(['0'] * 33)}\n"))
+
+    def test_parse_meters_reads_taps_of_any_width_to_32(self):
+        # Milestone A5: the owner's Dante capture tap is as wide as the receive side.
+        def tap(stage, width, peak):
+            values = ",".join([peak] * width)
+            return f"TAP stage={stage} seq=2 frames=2400 position=4800 peak_dbfs={values} rms_dbfs={values} clip={','.join(['0'] * width)}\n"
+        text = "METERS v=1 t_us=1 window_frames=2400 writes=2\n" + tap("usb-capture", 16, "-12.0") + \
+            tap("dante-playback", 16, "-6.0") + tap("dante-capture", 32, "-3.0")
+        body = self.web.parse_meters(text)
+        self.assertEqual(len(body["taps"]["usb-capture"]["peakDb"]), 16)
+        self.assertEqual(body["taps"]["dante-capture"]["peakDb"], [-3.0] * 32)
+        self.assertEqual(body["taps"]["dante-capture"]["clipped"], [0] * 32)
+        one = self.web.parse_meters("METERS v=1\n" + tap("dante-capture", 1, "-20.0"))
+        self.assertEqual(one["taps"]["dante-capture"]["rmsDb"], [-20.0])
+        settled, idle = self.web.settle_taps(body["taps"], time.time())
+        self.assertEqual(idle, [])
+        later, idle = self.web.settle_taps(body["taps"], time.time() + 60)
+        self.assertEqual(idle, ["dante-capture", "dante-playback", "usb-capture"])
+        self.assertEqual(later["dante-capture"]["peakDb"], [self.web.METER_FLOOR_DB] * 32,
+                         "an idle 32-wide tap is silent on all 32")
+        self.assertEqual(later["usb-capture"]["clipped"], [0] * 16)
 
     def test_read_meters_missing_stale_and_fresh(self):
         self.assertFalse(self.web.read_meters()["available"])

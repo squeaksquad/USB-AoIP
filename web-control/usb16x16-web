@@ -352,6 +352,9 @@ METER_STAGES = {
 }
 
 
+METER_MAX_CHANNELS = 32
+
+
 def parse_meters(text: str) -> dict | None:
     """Parse the bridge's meter snapshot file: a METERS header line and one
     TAP line per stage, key=value with comma-separated per-channel lists."""
@@ -374,7 +377,9 @@ def parse_meters(text: str) -> dict | None:
             peaks = [float(v) for v in fields.get("peak_dbfs", "").split(",")]
             rms = [float(v) for v in fields.get("rms_dbfs", "").split(",")]
             clipped = [int(v) for v in fields.get("clip", "").split(",")]
-            if not (len(peaks) == len(rms) == len(clipped) == 16):
+            # Each tap lists one value per channel: 16 on every tap but the
+            # owner's Dante capture, which is as wide as the receive side (up to 32).
+            if not (len(peaks) == len(rms) == len(clipped)) or not 1 <= len(peaks) <= METER_MAX_CHANNELS:
                 continue
             taps[stage] = {
                 "stage": stage,
@@ -423,8 +428,9 @@ def settle_taps(taps: dict, now: float) -> tuple[dict, list[str]]:
             _tap_progress[stage] = seen = (tap["sequence"], now)
         if now - seen[1] > METERS_FRESH_S:
             idle.append(stage)
-            tap = {**tap, "idle": True, "peakDb": [METER_FLOOR_DB] * 16,
-                   "rmsDb": [METER_FLOOR_DB] * 16, "clipped": [0] * 16}
+            width = len(tap["peakDb"])
+            tap = {**tap, "idle": True, "peakDb": [METER_FLOOR_DB] * width,
+                   "rmsDb": [METER_FLOOR_DB] * width, "clipped": [0] * width}
         settled[stage] = tap
     return settled, sorted(idle)
 

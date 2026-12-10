@@ -13,6 +13,7 @@
 #include <vector>
 
 using usb16x16::owner::MeterPublisher;
+using usb16x16::owner::MeterTap;
 using usb16x16::owner::OutDsp;
 using usb16x16::owner::OwnerMeters;
 
@@ -171,6 +172,68 @@ void test_window_follows_the_rate(const std::string& directory) {
     check(has(slurp(directory + "/meters96.txt"), "window_frames=4800"), "the file says the window it was measured over");
 }
 
+// Milestone A5: a tap as wide as the Dante receive side, up to 32.
+void test_wide_and_narrow_taps(const std::string& directory) {
+    const std::string path = directory + "/wide.txt";
+    auto meters = std::make_unique<OwnerMeters>();
+    check(meters->dante_capture.channels() == 16, "every tap is 16 wide by default");
+    check(!meters->dante_capture.set_channels(0) && !meters->dante_capture.set_channels(33), "0 and 33 are refused");
+    check(meters->dante_capture.set_channels(32) && meters->dante_capture.channels() == 32, "the Dante capture tap is 32 wide");
+    MeterPublisher publisher(*meters, path);
+
+    // 32 channels: channel 1 at half scale, channel 17 at a quarter, channel 32 at an eighth.
+    std::vector<std::int32_t> wide(48 * 32, 0);
+    for (std::size_t frame = 0; frame < 48; ++frame) {
+        wide[frame * 32] = top24(4194304);
+        wide[frame * 32 + 16] = top24(2097152);
+        wide[frame * 32 + 31] = top24(1048576);
+    }
+    for (int n = 0; n < 50; ++n) meters->observe(wide.data(), 48, meters->dante_capture);
+    check(publisher.poll(), "the 32-wide tap closed a window");
+    const std::string text = slurp(path);
+    const std::size_t at = text.find("TAP stage=dante-capture");
+    const std::string line = text.substr(at, text.find('\n', at) - at);
+    const std::string peaks = line.substr(line.find("peak_dbfs=") + 10, line.find(" rms_dbfs=") - line.find("peak_dbfs=") - 10);
+    check(std::count(peaks.begin(), peaks.end(), ',') == 31, "its TAP line lists 32 peaks");
+    check(peaks.rfind("-6.0,", 0) == 0 && has(peaks, ",-12.0,") && peaks.size() > 6 &&
+              peaks.substr(peaks.size() - 6) == ",-18.1",
+          "channel 1, 17 and 32 read in their places");
+    const std::string clips = line.substr(line.find("clip=") + 5);
+    check(std::count(clips.begin(), clips.end(), ',') == 31, "and 32 clip counts");
+    check(has(text, "TAP stage=usb-capture seq=0 frames=0 position=0 peak_dbfs=") &&
+              std::count(text.begin(), text.end(), '\n') == 4,
+          "the other taps stay 16 wide, and are listed as before");
+    const std::size_t usb_at = text.find("TAP stage=usb-capture");
+    const std::string usb_line = text.substr(usb_at, text.find('\n', usb_at) - usb_at);
+    check(std::count(usb_line.begin(), usb_line.end(), ',') == 3 * 15, "a 16-wide tap still lists 16 values three ways");
+
+    // A narrower tap (8 channels).
+    auto narrow = std::make_unique<OwnerMeters>();
+    check(narrow->dante_capture.set_channels(8), "8 channels");
+    MeterPublisher narrow_publisher(*narrow, directory + "/narrow.txt");
+    std::vector<std::int32_t> eight(48 * 8, 0);
+    for (std::size_t frame = 0; frame < 48; ++frame) eight[frame * 8 + 7] = top24(4194304);
+    for (int n = 0; n < 50; ++n) narrow->observe(eight.data(), 48, narrow->dante_capture);
+    check(narrow_publisher.poll(), "the 8-wide tap closed a window");
+    const std::string small = slurp(directory + "/narrow.txt");
+    check(has(small, "peak_dbfs=-144.0,-144.0,-144.0,-144.0,-144.0,-144.0,-144.0,-6.0 rms_dbfs="),
+          "an 8-wide tap lists 8 values, channel 8 in its place");
+
+    // Two taps fed together must be as wide: a mismatched second is left alone.
+    auto mixed = std::make_unique<OwnerMeters>();
+    mixed->dante_playback.set_channels(32);
+    const auto block = block_of(48);
+    for (int n = 0; n < 50; ++n) mixed->observe(block.data(), 48, mixed->usb_capture, &mixed->dante_playback);
+    check(mixed->usb_capture.sequence() == 1 && mixed->dante_playback.sequence() == 0,
+          "a second tap of another width is not fed the first's block");
+
+    // The snapshot itself: both halves of the same window.
+    MeterTap::Snapshot snapshot;
+    check(meters->dante_capture.read(snapshot) && snapshot.channels == 32 && snapshot.sequence == 1 &&
+              snapshot.frames == 2400 && snapshot.peak[16] == 0.25F && snapshot.peak[15] == 0.0F,
+          "a 32-wide snapshot carries both halves of one window");
+}
+
 void test_unwritable() {
     auto meters = std::make_unique<OwnerMeters>();
     MeterPublisher publisher(*meters, "/nonexistent-directory/meters.txt");
@@ -192,6 +255,7 @@ int main() {
     test_through_the_stage(directory);
     test_monitor_in_tap(directory);
     test_window_follows_the_rate(directory);
+    test_wide_and_narrow_taps(directory);
     test_unwritable();
     std::printf(failures == 0 ? "meter_tap_test: all passed\n" : "meter_tap_test: %d FAILED\n", failures);
     return failures == 0 ? 0 : 1;

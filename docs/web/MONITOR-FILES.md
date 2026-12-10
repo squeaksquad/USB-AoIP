@@ -474,9 +474,10 @@ Added 2026-12-10 with version 2. The three parts are installed one at a
 time and rolled back one at a time, so each must live beside an older one.
 
 - **The owner's status says which it is.** An owner that knows sources
-  writes `MONITOR v=2`, always, also for a preset with one source and for
-  one with no monitor section. An owner before sources writes `MONITOR v=1`
-  and refuses every version 2 file as invalid.
+  writes `MONITOR v=2` while the loaded artifact has a `monitor 2` section
+  (also when that section has only the default source), and byte for byte
+  `MONITOR v=1` while it has a `monitor 1` section or none. An owner before
+  sources writes `MONITOR v=1` and refuses every version 2 file as invalid.
 - **A version 2 owner reads both.** It takes a version 1 state as the
   version 2 state with these added: on every `set` line `sum=0`, and
   `follow=1` on a headphones set, 0 on a speakers set; one `src` line per
