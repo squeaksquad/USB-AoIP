@@ -258,10 +258,17 @@ private:
         std::array<std::uint32_t, kChannels> output_delay{};
     };
 
-    // The sample by value: through a reference the compiler must assume each
-    // state store may change it, and keeps it in memory.
-    [[nodiscard]] double run_chain(const Coefficients& c, std::uint32_t first, std::uint32_t count,
-                                   std::size_t chain, double sample) noexcept;
+    // Frames per tile: process() runs each stage of the pipeline over up to
+    // this many frames at a time, planar, so a section's coefficients and
+    // state stay in registers across the tile. The arithmetic per sample, and
+    // its order, is the frame-by-frame form's exactly (bit-identical output).
+    static constexpr std::size_t kTile = 64;
+
+    // One chain over `frames` (<= kTile) consecutive samples of one channel,
+    // in place: records the chain's input history, then runs each section
+    // that runs over the whole tile, in chain order.
+    void run_chain(const Coefficients& c, std::uint32_t first, std::uint32_t count,
+                   std::size_t chain, double* samples, std::size_t frames) noexcept;
     // On the audio thread, when `now` replaces `before`: history for each section
     // that `before` skipped and `now` runs.
     void adopt(const Coefficients& before, const Coefficients& now) noexcept;
@@ -312,11 +319,15 @@ private:
     // Which set the audio thread reads, and the publish count on each side.
     // `published_` is stored before `active_` (release); the audio thread
     // loads `active_` (acquire), then `published_`, and records it in `seen_`.
-    std::atomic<unsigned> active_{0};
+    // The control thread writes the first two and the audio thread the third:
+    // separate cache lines, so neither side's store evicts the other's line.
+    alignas(64) std::atomic<unsigned> active_{0};
     std::atomic<std::uint64_t> published_{0};
-    std::atomic<std::uint64_t> seen_{0};
-    // The set the last block ran on. Audio thread only.
+    alignas(64) std::atomic<std::uint64_t> seen_{0};
+    // The set the last block ran on, and the count last stored in `seen_`
+    // (stored again only when it changes). Audio thread only.
     unsigned taken_{0};
+    std::uint64_t last_seen_{0};
     // One contiguous block, max_delay_ per output, so a delay line never
     // allocates and the whole stage is one cache-friendly region.
     std::vector<double> delay_lines_;
@@ -339,10 +350,15 @@ private:
     std::uint32_t fold_ramp_{1};
     double fold_step_{1.0};
     // Requests from the control thread: one value each, so relaxed suffices.
-    std::array<std::atomic<std::uint32_t>, MonitorTopology::kMaxSets> fold_request_{};
-    std::array<FoldState, MonitorTopology::kMaxSets> fold_state_{};
+    // On their own cache line, away from the audio thread's state.
+    alignas(64) std::array<std::atomic<std::uint32_t>, MonitorTopology::kMaxSets> fold_request_{};
+    alignas(64) std::array<FoldState, MonitorTopology::kMaxSets> fold_state_{};
     // kChannels per set, sized at load.
     std::vector<double> views_;
+    // process()'s planar scratch, sized at load: the inputs (kChannels rows),
+    // the internal channels (internal_channels_ rows) and the outputs
+    // (kChannels rows), kTile frames each.
+    std::vector<double> tile_;
 };
 
 // Ramp lengths for the monitor block, in one place so every caller moves at
@@ -439,17 +455,23 @@ private:
     void take() noexcept;
     void update_rest() noexcept;
 
+    // Control-written: the sets, the index and the count. The audio thread's
+    // `seen_` and state start on their own cache line.
     std::array<Targets, 2> sets_{};
-    std::atomic<unsigned> active_{0};
+    alignas(64) std::atomic<unsigned> active_{0};
     std::atomic<std::uint64_t> published_{0};
-    std::atomic<std::uint64_t> seen_{0};
+    alignas(64) std::atomic<std::uint64_t> seen_{0};
     // Audio thread only.
     unsigned taken_{0};
+    std::uint64_t last_seen_{0};
     std::array<double, kChannels> gain_{};
     std::array<double, kChannels> target_{};
     std::array<double, kChannels> step_{};
     std::array<std::uint32_t, kChannels> remaining_{};
     bool rest_unity_{true};
+    // True while any channel has a ramp left. When false, a block changes no
+    // state, so process() runs the steady loop and skips update_rest().
+    bool ramping_{false};
 };
 
 class AudioRing {
@@ -464,6 +486,11 @@ public:
     bool push(const float* interleaved, std::size_t frames) noexcept;
     void pop(std::size_t frames) noexcept;
     [[nodiscard]] float sample(std::size_t frame, std::size_t channel) const noexcept;
+    // The kChannels samples of logical frame `frame`, which must be < size().
+    // No bounds check: for a caller that has already checked the range.
+    [[nodiscard]] const float* frame_data(const std::size_t frame) const noexcept {
+        return samples_.data() + ((read_frame_ + frame) % capacity_frames_) * kChannels;
+    }
 
 private:
     std::vector<float> samples_;
@@ -812,11 +839,66 @@ private:
     return std::max(floor_db, 20.0 * std::log10(amplitude));
 }
 
-[[nodiscard]] std::int32_t unpack_s24le(const std::uint8_t* source) noexcept;
-void pack_s24le(std::int32_t sample, std::uint8_t* destination) noexcept;
-[[nodiscard]] float s24_to_float(const std::uint8_t* source) noexcept;
-void float_to_s24(float sample, std::uint8_t* destination) noexcept;
-[[nodiscard]] float s32_to_float(std::int32_t sample) noexcept;
+// The per-sample converters, inline: the audio loops call them once per
+// sample, and a call across translation units costs more than the work.
+
+[[nodiscard]] inline std::int32_t unpack_s24le(const std::uint8_t* const source) noexcept {
+    std::uint32_t value = static_cast<std::uint32_t>(source[0]) |
+                          (static_cast<std::uint32_t>(source[1]) << 8U) |
+                          (static_cast<std::uint32_t>(source[2]) << 16U);
+    if ((value & 0x00800000U) != 0U) {
+        value |= 0xFF000000U;
+    }
+    return static_cast<std::int32_t>(value);
+}
+
+inline void pack_s24le(const std::int32_t sample, std::uint8_t* const destination) noexcept {
+    const std::int32_t clipped = std::clamp(sample, -8388608, 8388607);
+    const auto value = static_cast<std::uint32_t>(clipped);
+    destination[0] = static_cast<std::uint8_t>(value & 0xFFU);
+    destination[1] = static_cast<std::uint8_t>((value >> 8U) & 0xFFU);
+    destination[2] = static_cast<std::uint8_t>((value >> 16U) & 0xFFU);
+}
+
+[[nodiscard]] inline float s24_to_float(const std::uint8_t* const source) noexcept {
+    return static_cast<float>(unpack_s24le(source)) / 8388608.0F;
+}
+
+// The float rounded to nearest and saturated to a signed 24-bit integer, in
+// [-8388608, 8388607]: what float_to_s24 packs. Both converters clamp in the
+// integer domain, after rounding. The previous form clamped the float to
+// nextafter(1.0, 0) and rounded afterwards, and that rounds back up to
+// exactly +full scale: 8388607.5 -> 8388608 for S24 and 2147483647.9999998 ->
+// 2147483648 for S32. pack_s24le clamps its integer so the USB side survived,
+// but the S32 cast wrapped to -2147483648, so every positive intersample
+// overshoot the Farrow interpolator produced on hot material left the bridge
+// as a negative full-scale sample on the AES67 wire. Measured 2026-09-02:
+// audible crackle on 0 dBFS masters, gone at -3 dB. The clamp to [-2, 2]
+// before rounding keeps lrint in range (and a NaN where lrint puts it).
+[[nodiscard]] inline std::int32_t float_to_s24_value(const float sample) noexcept {
+    const double scaled = std::clamp(static_cast<double>(sample), -2.0, 2.0) * 8388608.0;
+    const auto rounded = static_cast<std::int32_t>(std::lrint(scaled));
+    return std::clamp(rounded, -8388608, 8388607);
+}
+
+inline void float_to_s24(const float sample, std::uint8_t* const destination) noexcept {
+    pack_s24le(float_to_s24_value(sample), destination);
+}
+
+// float_to_s24's 24 bits in the top of an S32, low byte zero: the owner's
+// wire form. The same value as packing with float_to_s24 and unpacking the
+// three bytes shifted up by 8, without the byte round trip or the second clamp.
+[[nodiscard]] inline std::int32_t float_to_s32_top24(const float sample) noexcept {
+    return static_cast<std::int32_t>(static_cast<std::uint32_t>(float_to_s24_value(sample)) << 8U);
+}
+
+// Exact: sample * 2^-31 rounded once to float. Converting to float first and
+// scaling by a power of two (exact, no underflow in this range) rounds the
+// same value once, the same way, as dividing in double and narrowing.
+[[nodiscard]] inline float s32_to_float(const std::int32_t sample) noexcept {
+    return static_cast<float>(sample) * 0x1p-31F;
+}
+
 [[nodiscard]] std::int32_t float_to_s32(float sample) noexcept;
 // True when float_to_s24 / float_to_s32 will clamp this sample.
 [[nodiscard]] bool exceeds_full_scale(float sample) noexcept;

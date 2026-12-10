@@ -358,6 +358,7 @@ DspStage::DspStage(DspStage&& other) noexcept
       published_(other.published_.load(std::memory_order_relaxed)),
       seen_(other.seen_.load(std::memory_order_relaxed)),
       taken_(other.taken_),
+      last_seen_(other.last_seen_),
       delay_lines_(std::move(other.delay_lines_)),
       delay_write_(other.delay_write_),
       has_monitor_(other.has_monitor_),
@@ -372,7 +373,8 @@ DspStage::DspStage(DspStage&& other) noexcept
       fold_ramp_(other.fold_ramp_),
       fold_step_(other.fold_step_),
       fold_state_(other.fold_state_),
-      views_(std::move(other.views_)) {
+      views_(std::move(other.views_)),
+      tile_(std::move(other.tile_)) {
     for (std::size_t set = 0; set < fold_request_.size(); ++set) {
         fold_request_[set].store(other.fold_request_[set].load(std::memory_order_relaxed), std::memory_order_relaxed);
     }
@@ -400,6 +402,7 @@ DspStage& DspStage::operator=(DspStage&& other) noexcept {
         published_.store(other.published_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         seen_.store(other.seen_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         taken_ = other.taken_;
+        last_seen_ = other.last_seen_;
         delay_lines_ = std::move(other.delay_lines_);
         delay_write_ = other.delay_write_;
         has_monitor_ = other.has_monitor_;
@@ -415,6 +418,7 @@ DspStage& DspStage::operator=(DspStage&& other) noexcept {
         fold_step_ = other.fold_step_;
         fold_state_ = other.fold_state_;
         views_ = std::move(other.views_);
+        tile_ = std::move(other.tile_);
         for (std::size_t set = 0; set < fold_request_.size(); ++set) {
             fold_request_[set].store(other.fold_request_[set].load(std::memory_order_relaxed),
                                      std::memory_order_relaxed);
@@ -560,6 +564,7 @@ DspStage DspStage::load(const std::string_view text, const unsigned running_rate
     stage.inputs_.assign(stage.branches_.size() + kChannels, State{});
     stage.delay_lines_.assign(kChannels * stage.max_delay_, 0.0);
     stage.delay_write_.fill(0);
+    stage.tile_.assign((2 * kChannels + stage.internal_channels_) * kTile, 0.0);
     stage.shape_ = shape_text(stage);
     return stage;
 }
@@ -704,34 +709,66 @@ void DspStage::reset() noexcept {
     delay_write_.fill(0);
 }
 
-double DspStage::run_chain(const Coefficients& c, const std::uint32_t first,
-                           const std::uint32_t count, const std::size_t chain, double sample) noexcept {
+namespace {
+
+// One Direct Form I section over `frames` samples in place, the form the
+// emitted coefficients are written for. Coefficients and history live in
+// locals for the whole run; the expression per sample is the frame-by-frame
+// form's, term for term, so the result is the same to the bit.
+inline void run_section(const DspStage::Section& section, double& sx1, double& sx2, double& sy1,
+                        double& sy2, double* const samples, const std::size_t frames) noexcept {
+    const double b0 = section.b0;
+    const double b1 = section.b1;
+    const double b2 = section.b2;
+    const double a1 = section.a1;
+    const double a2 = section.a2;
+    double x1 = sx1;
+    double x2 = sx2;
+    double y1 = sy1;
+    double y2 = sy2;
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+        const double input = samples[frame];
+        const double output = b0 * input + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1;
+        x1 = input;
+        y2 = y1;
+        y1 = output;
+        samples[frame] = output;
+    }
+    sx1 = x1;
+    sx2 = x2;
+    sy1 = y1;
+    sy2 = y2;
+}
+
+}  // namespace
+
+void DspStage::run_chain(const Coefficients& c, const std::uint32_t first, const std::uint32_t count,
+                         const std::size_t chain, double* const samples, const std::size_t frames) noexcept {
+    // The chain's last two inputs, as they stand after the tile.
     State& history = inputs_[chain];
-    history.x2 = history.x1;
-    history.x1 = sample;
-    // Direct form I, the form the emitted coefficients are written for.
-    const auto step = [&](const std::uint32_t index) {
-        const Section& section = c.sections[index];
-        State& state = states_[index];
-        const double input = sample;
-        const double output = section.b0 * input + section.b1 * state.x1 +
-                              section.b2 * state.x2 - section.a1 * state.y1 -
-                              section.a2 * state.y2;
-        state.x2 = state.x1;
-        state.x1 = input;
-        state.y2 = state.y1;
-        state.y1 = output;
-        sample = output;
-    };
+    if (frames >= 2) {
+        history.x2 = samples[frames - 2];
+        history.x1 = samples[frames - 1];
+    } else {
+        history.x2 = history.x1;
+        history.x1 = samples[0];
+    }
     const std::uint32_t running = c.run_count[chain];
+    if (running == 0) return;
+    // Section-major over the tile: section k's output at each frame is section
+    // k + 1's input at that frame, exactly as when every section ran per frame.
+    const auto step = [&](const std::uint32_t index) {
+        State& state = states_[index];
+        run_section(c.sections[index], state.x1, state.x2, state.y1, state.y2, samples, frames);
+    };
     if (running == count) {
         for (std::uint32_t index = first; index < first + count; ++index) step(index);
-        return sample;
+        return;
     }
     // Unity sections are left out: y = x, and their history is upstream's (adopt).
     const std::uint32_t* const list = c.running.data() + c.run_first[chain];
     for (std::uint32_t index = 0; index < running; ++index) step(list[index]);
-    return sample;
 }
 
 void DspStage::flush_denormals() noexcept {
@@ -843,64 +880,117 @@ void DspStage::process(float* const interleaved, const std::size_t frames) noexc
     if (active != taken_) {
         adopt(sets_[taken_], c);
         taken_ = active;
-    }
-    seen_.store(published_.load(std::memory_order_relaxed), std::memory_order_release);
-    // A delay that shrank under a live update: keep the write index inside
-    // the new length. Up to `delay` stale samples come out of the line once.
-    for (std::size_t channel = 0; channel < kChannels; ++channel) {
-        const std::uint32_t delay = c.output_delay[channel];
-        if (delay > 0 && delay_write_[channel] >= delay) {
-            delay_write_[channel] %= delay;
-        }
-    }
-    std::array<double, kMaxInternalChannels> internal{};
-    std::array<double, kChannels> in{};
-    std::array<double, kChannels> out{};
-    // What each expand row reads: [0] the inputs, [s + 1] set s's view.
-    std::array<const double*, MonitorTopology::kMaxSets + 1> sources{};
-    sources.fill(in.data());
-    for (std::size_t frame = 0; frame < frames; ++frame) {
-        float* const block = interleaved + frame * kChannels;
+        // A delay that shrank under a live update: keep the write index inside
+        // the new length. Up to `delay` stale samples come out of the line once.
+        // Delays change only with the set, so this is the only place to check.
         for (std::size_t channel = 0; channel < kChannels; ++channel) {
-            in[channel] = static_cast<double>(block[channel]);
-        }
-        std::fill(internal.begin(), internal.begin() + internal_channels_, 0.0);
-        if (folding) {
-            for (std::size_t set = 0; set < monitor_sets_; ++set) {
-                sources[set + 1] = fold_view(set, in.data());
+            const std::uint32_t delay = c.output_delay[channel];
+            if (delay > 0 && delay_write_[channel] >= delay) {
+                delay_write_[channel] %= delay;
             }
-            for (std::size_t row = 0; row < expand_.size(); ++row) {
-                const MixEntry& entry = expand_[row];
-                internal[entry.dest] += c.expand_gain[row] * sources[expand_view_[row]][entry.source];
+        }
+    }
+    // Stored only when it changes: an unchanged count needs no release, and an
+    // idle store would still take the line from the control thread.
+    const std::uint64_t published = published_.load(std::memory_order_relaxed);
+    if (published != last_seen_) {
+        last_seen_ = published;
+        seen_.store(published, std::memory_order_release);
+    }
+    if (frames == 0) {
+        flush_denormals();
+        return;
+    }
+
+    // Planar scratch, kTile frames per row.
+    const std::size_t internal_channels = internal_channels_;
+    const std::size_t branch_count = branches_.size();
+    double* const in = tile_.data();
+    double* const internal = in + kChannels * kTile;
+    double* const out = internal + internal_channels * kTile;
+
+    for (std::size_t start = 0; start < frames; start += kTile) {
+        const std::size_t n = std::min(kTile, frames - start);
+        float* const block = interleaved + start * kChannels;
+        for (std::size_t frame = 0; frame < n; ++frame) {
+            const float* const source = block + frame * kChannels;
+            for (std::size_t channel = 0; channel < kChannels; ++channel) {
+                in[channel * kTile + frame] = static_cast<double>(source[channel]);
+            }
+        }
+        std::fill(internal, internal + internal_channels * kTile, 0.0);
+        if (folding) {
+            // The views advance a crossfade sample by sample, so this path
+            // stays frame by frame; it writes the same planar rows.
+            std::array<double, kChannels> frame_in{};
+            std::array<const double*, MonitorTopology::kMaxSets + 1> sources{};
+            sources[0] = frame_in.data();
+            for (std::size_t frame = 0; frame < n; ++frame) {
+                for (std::size_t channel = 0; channel < kChannels; ++channel) {
+                    frame_in[channel] = in[channel * kTile + frame];
+                }
+                for (std::size_t set = 0; set < monitor_sets_; ++set) {
+                    sources[set + 1] = fold_view(set, frame_in.data());
+                }
+                for (std::size_t row = 0; row < expand_.size(); ++row) {
+                    const MixEntry& entry = expand_[row];
+                    internal[entry.dest * kTile + frame] +=
+                        c.expand_gain[row] * sources[expand_view_[row]][entry.source];
+                }
             }
         } else {
             for (std::size_t row = 0; row < expand_.size(); ++row) {
                 const MixEntry& entry = expand_[row];
-                internal[entry.dest] += c.expand_gain[row] * in[entry.source];
+                const double gain = c.expand_gain[row];
+                const double* const source = in + entry.source * kTile;
+                double* const dest = internal + entry.dest * kTile;
+                for (std::size_t frame = 0; frame < n; ++frame) dest[frame] += gain * source[frame];
             }
         }
-        for (std::size_t row = 0; row < branches_.size(); ++row) {
+        // Branches in row order: two on one internal channel run one after the
+        // other on it, as they did per frame.
+        for (std::size_t row = 0; row < branch_count; ++row) {
             const Chain& chain = branches_[row];
-            internal[chain.channel] = run_chain(c, chain.first, chain.count, row, internal[chain.channel]);
+            run_chain(c, chain.first, chain.count, row, internal + chain.channel * kTile, n);
         }
-        out.fill(0.0);
+        std::fill(out, out + kChannels * kTile, 0.0);
         for (std::size_t row = 0; row < assign_.size(); ++row) {
             const MixEntry& entry = assign_[row];
-            out[entry.dest] += c.assign_gain[row] * internal[entry.source];
+            const double gain = c.assign_gain[row];
+            const double* const source = internal + entry.source * kTile;
+            double* const dest = out + entry.dest * kTile;
+            for (std::size_t frame = 0; frame < n; ++frame) dest[frame] += gain * source[frame];
         }
         for (std::size_t channel = 0; channel < kChannels; ++channel) {
             const OutputSpec& spec = outputs_[channel];
-            double sample = run_chain(c, spec.first, spec.count, branches_.size() + channel, out[channel]);
+            double* const samples = out + channel * kTile;
+            run_chain(c, spec.first, spec.count, branch_count + channel, samples, n);
             const std::uint32_t delay = c.output_delay[channel];
             if (delay > 0) {
+                // The line swapped with the tile in at most two contiguous runs:
+                // each sample out is the one written `delay` samples before.
                 double* const line = delay_lines_.data() + channel * max_delay_;
-                const std::uint32_t write = delay_write_[channel];
-                const double delayed = line[write];
-                line[write] = sample;
-                delay_write_[channel] = (write + 1) % delay;
-                sample = delayed;
+                std::uint32_t write = delay_write_[channel];
+                std::size_t frame = 0;
+                while (frame < n) {
+                    const std::size_t run = std::min<std::size_t>(n - frame, delay - write);
+                    double* const cell = line + write;
+                    double* const sample = samples + frame;
+                    for (std::size_t i = 0; i < run; ++i) {
+                        const double delayed = cell[i];
+                        cell[i] = sample[i];
+                        sample[i] = delayed;
+                    }
+                    frame += run;
+                    write += static_cast<std::uint32_t>(run);
+                    if (write == delay) write = 0;
+                }
+                delay_write_[channel] = write;
             }
-            block[channel] = static_cast<float>(sample * c.output_gain[channel]);
+            const double gain = c.output_gain[channel];
+            for (std::size_t frame = 0; frame < n; ++frame) {
+                block[frame * kChannels + channel] = static_cast<float>(samples[frame] * gain);
+            }
         }
     }
     flush_denormals();
@@ -963,16 +1053,23 @@ void MonitorGains::take() noexcept {
         taken_ = active;
         update_rest();
     }
-    // Releases the other set back to the control thread.
-    seen_.store(published, std::memory_order_release);
+    // Releases the other set back to the control thread. Stored only when it
+    // changes: an idle store would still take the line from the control thread.
+    if (published != last_seen_) {
+        last_seen_ = published;
+        seen_.store(published, std::memory_order_release);
+    }
 }
 
 void MonitorGains::update_rest() noexcept {
     bool rest = true;
+    bool ramping = false;
     for (std::size_t channel = 0; channel < kChannels; ++channel) {
         rest = rest && remaining_[channel] == 0 && gain_[channel] == 1.0;
+        ramping = ramping || remaining_[channel] > 0;
     }
     rest_unity_ = rest;
+    ramping_ = ramping;
 }
 
 void MonitorGains::start_from_silence(const std::uint32_t frames) noexcept {
@@ -992,6 +1089,27 @@ void MonitorGains::start_from_silence(const std::uint32_t frames) noexcept {
 void MonitorGains::process(float* const interleaved, const std::size_t frames) noexcept {
     take();
     if (rest_unity_ || frames == 0) return;
+    if (!ramping_) {
+        // Every channel at rest, some off unity: nothing in the state changes,
+        // so no update_rest(). Frame-outer and channel-inner over contiguous
+        // samples (vectorizable). A channel at exactly 1.0 is left as it is,
+        // as the ramping path leaves it: selected, not multiplied.
+        std::array<double, kChannels> gain{};
+        std::array<std::uint8_t, kChannels> unity{};
+        for (std::size_t channel = 0; channel < kChannels; ++channel) {
+            gain[channel] = gain_[channel];
+            unity[channel] = gain_[channel] == 1.0 ? 1 : 0;
+        }
+        for (std::size_t frame = 0; frame < frames; ++frame) {
+            float* const sample = interleaved + frame * kChannels;
+            for (std::size_t channel = 0; channel < kChannels; ++channel) {
+                const float x = sample[channel];
+                const float y = static_cast<float>(static_cast<double>(x) * gain[channel]);
+                sample[channel] = unity[channel] != 0 ? x : y;
+            }
+        }
+        return;
+    }
     for (std::size_t channel = 0; channel < kChannels; ++channel) {
         double g = gain_[channel];
         std::uint32_t remaining = remaining_[channel];
@@ -1098,11 +1216,16 @@ bool AudioRing::push(const float* interleaved, const std::size_t frames) noexcep
     if (frames > free()) {
         return false;
     }
-    for (std::size_t frame = 0; frame < frames; ++frame) {
-        const std::size_t destination_frame = (read_frame_ + size_frames_ + frame) % capacity_frames_;
-        std::memcpy(samples_.data() + destination_frame * kChannels,
-                    interleaved + frame * kChannels,
-                    kChannels * sizeof(float));
+    if (frames > 0) {
+        // At most two contiguous copies: up to the end of the storage, then
+        // the rest from its start.
+        const std::size_t write_frame = (read_frame_ + size_frames_) % capacity_frames_;
+        const std::size_t first = std::min(frames, capacity_frames_ - write_frame);
+        std::memcpy(samples_.data() + write_frame * kChannels, interleaved, first * kChannels * sizeof(float));
+        if (first < frames) {
+            std::memcpy(samples_.data(), interleaved + first * kChannels,
+                        (frames - first) * kChannels * sizeof(float));
+        }
     }
     size_frames_ += frames;
     return true;
@@ -1137,18 +1260,24 @@ std::size_t FarrowResampler::render(AudioRing& source,
             break;
         }
         const float fraction = static_cast<float>(position_ - static_cast<double>(center));
+        // In range by the check above (1 <= center, center + 2 < size()).
+        const float* const row0 = source.frame_data(center - 1);
+        const float* const row1 = source.frame_data(center);
+        const float* const row2 = source.frame_data(center + 1);
+        const float* const row3 = source.frame_data(center + 2);
+        float* const into = output + produced * kChannels;
         for (std::size_t channel = 0; channel < kChannels; ++channel) {
-            const float y0 = source.sample(center - 1, channel);
-            const float y1 = source.sample(center, channel);
-            const float y2 = source.sample(center + 1, channel);
-            const float y3 = source.sample(center + 2, channel);
+            const float y0 = row0[channel];
+            const float y1 = row1[channel];
+            const float y2 = row2[channel];
+            const float y3 = row3[channel];
 
             // Cubic Farrow form (Catmull-Rom). It has two frames of lookahead
             // and no coefficient-table lookup on the real-time path.
             const float a0 = -0.5F * y0 + 1.5F * y1 - 1.5F * y2 + 0.5F * y3;
             const float a1 = y0 - 2.5F * y1 + 2.0F * y2 - 0.5F * y3;
             const float a2 = -0.5F * y0 + 0.5F * y2;
-            output[produced * kChannels + channel] = ((a0 * fraction + a1) * fraction + a2) * fraction + y1;
+            into[channel] = ((a0 * fraction + a1) * fraction + a2) * fraction + y1;
         }
         ++produced;
         position_ += source_step;
@@ -1497,45 +1626,8 @@ bool LevelMeter::read(Snapshot& out) const noexcept {
     return false;
 }
 
-std::int32_t unpack_s24le(const std::uint8_t* source) noexcept {
-    std::uint32_t value = static_cast<std::uint32_t>(source[0]) |
-                          (static_cast<std::uint32_t>(source[1]) << 8U) |
-                          (static_cast<std::uint32_t>(source[2]) << 16U);
-    if ((value & 0x00800000U) != 0U) {
-        value |= 0xFF000000U;
-    }
-    return static_cast<std::int32_t>(value);
-}
-
-void pack_s24le(const std::int32_t sample, std::uint8_t* destination) noexcept {
-    const std::int32_t clipped = std::clamp(sample, -8388608, 8388607);
-    const auto value = static_cast<std::uint32_t>(clipped);
-    destination[0] = static_cast<std::uint8_t>(value & 0xFFU);
-    destination[1] = static_cast<std::uint8_t>((value >> 8U) & 0xFFU);
-    destination[2] = static_cast<std::uint8_t>((value >> 16U) & 0xFFU);
-}
-
-float s24_to_float(const std::uint8_t* source) noexcept {
-    return static_cast<float>(unpack_s24le(source)) / 8388608.0F;
-}
-
-// Both converters clamp in the integer domain, after rounding. The previous
-// form clamped the float to nextafter(1.0, 0) and rounded afterwards, and
-// that rounds back up to exactly +full scale: 8388607.5 -> 8388608 for S24
-// and 2147483647.9999998 -> 2147483648 for S32. pack_s24le clamps its integer
-// so the USB side survived, but the S32 cast wrapped to -2147483648, so every
-// positive intersample overshoot the Farrow interpolator produced on hot
-// material left the bridge as a negative full-scale sample on the AES67 wire.
-// Measured 2026-09-02: audible crackle on 0 dBFS masters, gone at -3 dB.
-void float_to_s24(const float sample, std::uint8_t* destination) noexcept {
-    const double scaled = std::clamp(static_cast<double>(sample), -2.0, 2.0) * 8388608.0;
-    const auto rounded = static_cast<std::int32_t>(std::lrint(scaled));
-    pack_s24le(std::clamp(rounded, -8388608, 8388607), destination);
-}
-
-float s32_to_float(const std::int32_t sample) noexcept {
-    return static_cast<float>(static_cast<double>(sample) / 2147483648.0);
-}
+// unpack_s24le, pack_s24le, s24_to_float, float_to_s24 and s32_to_float are
+// inline in bridge_core.hpp.
 
 std::int32_t float_to_s32(const float sample) noexcept {
     const double scaled = std::clamp(static_cast<double>(sample), -2.0, 2.0) * 2147483648.0;

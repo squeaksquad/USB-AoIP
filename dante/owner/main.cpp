@@ -288,9 +288,10 @@ struct Options {
     bool capture_drain{false};
     // Experiment (2026-11-20): the idle grid's phase after the host's last block, microseconds. -1 is off.
     long idle_phase_us{-1};
-    // Experiment (2026-10-13): touch this many kilobytes of the loop thread's stack before it
-    // turns real-time, so the loop never grows its stack (a page fault that can sleep). 0 is off.
-    unsigned stack_prefault_kb{0};
+    // Touch this many kilobytes of the loop thread's stack before it turns real-time, so the
+    // loop never grows its stack (a page fault that can sleep). Experiment of 2026-10-13; on by
+    // default (64 KiB) since 2026-12-10, the optimization plan's phase 4. 0 is off.
+    unsigned stack_prefault_kb{64};
     bool mlock{true};
     bool realtime{true};
 };
@@ -350,7 +351,8 @@ struct Options {
                "  --capture-drain  experiment: restart the gadget capture PCM when the host stops sending\n"
                "  --idle-phase  experiment: the idle grid ticks this many microseconds (0..999) after the phase the\n"
                "                host's blocks last arrived on, whatever the wakes in between spent working\n"
-               "  --stack-prefault   experiment: touch this much of the loop's stack before it turns real-time\n"
+               "  --stack-prefault   touch this much of the loop's stack (KiB) before it turns real-time;\n"
+               "                     default 64, 0 is off\n"
                "  --no-mlock, --no-rt   for an unprivileged trial only\n",
                stderr);
     std::exit(2);
@@ -553,8 +555,12 @@ struct GapTrace {
     std::atomic<std::uint64_t> written{0};
 };
 
+// Grouped by writer, each writer's group on its own cache lines, so a store by
+// the steward or the control thread never takes a line the loop is writing:
+// the loop's counters, the gadget handshake (steward and loop), the steward's
+// pitch error count, and the control thread's live-coefficient counts.
 struct Telemetry {
-    std::atomic<std::uint64_t> wakes{0};
+    alignas(64) std::atomic<std::uint64_t> wakes{0};
     std::atomic<std::int64_t> gap_us_max{0};
     // Inferno playback depth as found on each wake, before anything is written.
     std::atomic<std::int64_t> tx_depth_min{INT64_MAX};
@@ -575,11 +581,11 @@ struct Telemetry {
     std::atomic<bool> running{false};
 
     // The USB half.
-    std::atomic<int> usb_owner{static_cast<int>(UsbOwner::steward_absent)};
+    alignas(64) std::atomic<int> usb_owner{static_cast<int>(UsbOwner::steward_absent)};
     // Set by the steward when the host's rate moved while the loop owns the gadget;
     // taken by the loop, which hands the gadget back (kHostRateChanged).
     std::atomic<bool> usb_rate_changed{false};
-    std::atomic<int> tx_state{static_cast<int>(TxState::idle)};
+    alignas(64) std::atomic<int> tx_state{static_cast<int>(TxState::idle)};
     std::atomic<bool> rx_flowing{false};
     std::atomic<int> wanted_capture_pitch{kNominalPitch};
     std::atomic<int> wanted_playback_pitch{kNominalPitch};
@@ -614,8 +620,8 @@ struct Telemetry {
     std::atomic<std::uint64_t> usb_playback_faults{0};
     std::atomic<std::int64_t> usb_last_fault{0};
     std::atomic<std::uint64_t> usb_detaches{0};
-    std::atomic<std::uint64_t> pitch_write_errors{0};
-    std::atomic<std::uint64_t> servo_rejected{0};         // seconds the depth filter held back
+    alignas(64) std::atomic<std::uint64_t> pitch_write_errors{0};
+    alignas(64) std::atomic<std::uint64_t> servo_rejected{0};         // seconds the depth filter held back
     // Largest |sample| (24-bit units) on channels 1 and 2 since the last USB line:
     // what the host sent, and what Dante returned. Tells a silent host from a silent loop.
     std::atomic<std::int32_t> out_peak_1{0};
@@ -637,11 +643,11 @@ struct Telemetry {
     std::atomic<std::uint64_t> dsp_calls{0};
     std::atomic<std::uint64_t> dsp_resets{0};
     // Live coefficients: publishes the loop has taken, and the control thread's counts.
-    std::atomic<std::uint64_t> dsp_live_generation{0};
+    alignas(64) std::atomic<std::uint64_t> dsp_live_generation{0};
     std::atomic<std::uint64_t> dsp_live_applied{0};
     std::atomic<std::uint64_t> dsp_live_refused{0};
     // The meter taps' cost on the loop thread, conversions for them included.
-    std::atomic<std::int64_t> meter_ns_max{0};
+    alignas(64) std::atomic<std::int64_t> meter_ns_max{0};
     std::atomic<std::uint64_t> meter_ns_total{0};
     std::atomic<std::uint64_t> meter_calls{0};
     std::atomic<unsigned> stall_injected_ms{0};   // --stall-at fired; reported once
@@ -1427,13 +1433,9 @@ struct PitchControl {
 // "Playback Rate" on its card, 0 while the host has that interface down. A
 // control that cannot be read is its negative ALSA error (a kernel without
 // them, or no gadget). Steward thread only: it opens the control device.
-void read_gadget_rates(const std::string& pcm_device, long& capture, long& playback) {
-    capture = -ENODEV;
-    playback = -ENODEV;
-    const auto comma = pcm_device.find(',');
-    const std::string device = comma == std::string::npos ? pcm_device : pcm_device.substr(0, comma);
-    snd_ctl_t* ctl = nullptr;
-    if (snd_ctl_open(&ctl, device.c_str(), 0) < 0) return;
+// On a control device already open (the pitch control's, while the loop owns
+// the gadget: the 100 ms check then costs two reads, not an open and a close).
+void read_gadget_rates(snd_ctl_t* const ctl, long& capture, long& playback) {
     const auto read = [ctl](const char* text) -> long {
         snd_ctl_elem_value_t* value = nullptr;
         snd_ctl_elem_value_alloca(&value);
@@ -1443,6 +1445,15 @@ void read_gadget_rates(const std::string& pcm_device, long& capture, long& playb
     };
     capture = read("Capture Rate");
     playback = read("Playback Rate");
+}
+void read_gadget_rates(const std::string& pcm_device, long& capture, long& playback) {
+    capture = -ENODEV;
+    playback = -ENODEV;
+    const auto comma = pcm_device.find(',');
+    const std::string device = comma == std::string::npos ? pcm_device : pcm_device.substr(0, comma);
+    snd_ctl_t* ctl = nullptr;
+    if (snd_ctl_open(&ctl, device.c_str(), 0) < 0) return;
+    read_gadget_rates(ctl, capture, playback);
     snd_ctl_close(ctl);
 }
 
@@ -1520,7 +1531,9 @@ void* steward_entry(void* argument) {
                 next_rate_check = now_ns() + kOpenRateCheckNs;
                 long host_capture = 0;
                 long host_playback = 0;
-                read_gadget_rates(o.usb, host_capture, host_playback);
+                // The pitch control's handle is on the same card; open one only without it.
+                if (pitch.ctl != nullptr) read_gadget_rates(pitch.ctl, host_capture, host_playback);
+                else read_gadget_rates(o.usb, host_capture, host_playback);
                 if (usb16x16::owner::judge_gadget_rate(host_capture, host_playback, o.rate) ==
                     usb16x16::owner::GadgetRate::mismatch) {
                     std::printf("USBRATE changed host_capture=%ld host_playback=%ld rate=%u while open; "
@@ -1815,18 +1828,22 @@ long read_gadget(UsbPcm& pcm, std::int32_t* destination) noexcept {
         const int begin = snd_pcm_mmap_begin(pcm.handle, &areas, &offset, &run);
         if (begin < 0) return begin == -EAGAIN ? total : begin;
         if (run == 0) break;
+        // Frame-outer, so each frame's sixteen outputs are written contiguously.
+        const std::uint8_t* source[kChannels];
+        std::size_t step[kChannels];
         for (unsigned channel = 0; channel < kChannels; ++channel) {
-            const auto* source = static_cast<const std::uint8_t*>(areas[channel].addr) +
-                                 (areas[channel].first + offset * areas[channel].step) / 8;
-            const std::size_t step = areas[channel].step / 8;
-            std::int32_t* out = destination + static_cast<std::size_t>(total) * kChannels + channel;
-            for (snd_pcm_uframes_t frame = 0; frame < run; ++frame) {
+            source[channel] = static_cast<const std::uint8_t*>(areas[channel].addr) +
+                              (areas[channel].first + offset * areas[channel].step) / 8;
+            step[channel] = areas[channel].step / 8;
+        }
+        std::int32_t* out = destination + static_cast<std::size_t>(total) * kChannels;
+        for (snd_pcm_uframes_t frame = 0; frame < run; ++frame, out += kChannels) {
+            for (unsigned channel = 0; channel < kChannels; ++channel) {
+                const std::uint8_t* const in = source[channel] + frame * step[channel];
                 // 24 bits into the top of 32, low byte zero: what the Dante side carries.
-                *out = static_cast<std::int32_t>((static_cast<std::uint32_t>(source[0]) << 8) |
-                                                 (static_cast<std::uint32_t>(source[1]) << 16) |
-                                                 (static_cast<std::uint32_t>(source[2]) << 24));
-                out += kChannels;
-                source += step;
+                out[channel] = static_cast<std::int32_t>((static_cast<std::uint32_t>(in[0]) << 8) |
+                                                         (static_cast<std::uint32_t>(in[1]) << 16) |
+                                                         (static_cast<std::uint32_t>(in[2]) << 24));
             }
         }
         const snd_pcm_sframes_t done = snd_pcm_mmap_commit(pcm.handle, offset, run);
@@ -1848,18 +1865,41 @@ long write_gadget(UsbPcm& pcm, const std::int32_t* source, snd_pcm_uframes_t fra
         const int begin = snd_pcm_mmap_begin(pcm.handle, &areas, &offset, &run);
         if (begin < 0) return begin;
         if (run == 0) return -ENOSPC;
+        std::uint8_t* out[kChannels];
+        std::size_t step[kChannels];
+        // Packed interleaved (the gadget's layout): every channel in one buffer, three bytes
+        // apart, frames 3 * kChannels bytes apart, so a run is one contiguous span.
+        bool packed = true;
         for (unsigned channel = 0; channel < kChannels; ++channel) {
-            auto* out = static_cast<std::uint8_t*>(areas[channel].addr) +
-                        (areas[channel].first + offset * areas[channel].step) / 8;
-            const std::size_t step = areas[channel].step / 8;
-            const std::int32_t* in = source != nullptr ? source + static_cast<std::size_t>(total) * kChannels + channel : nullptr;
+            out[channel] = static_cast<std::uint8_t*>(areas[channel].addr) +
+                           (areas[channel].first + offset * areas[channel].step) / 8;
+            step[channel] = areas[channel].step / 8;
+            packed = packed && areas[channel].addr == areas[0].addr && areas[channel].step == kChannels * 24 &&
+                     areas[channel].first == areas[0].first + channel * 24 && areas[0].first % 8 == 0;
+        }
+        if (source == nullptr && packed) {
+            // Silence: zeros over the whole span at once.
+            std::memset(out[0], 0, static_cast<std::size_t>(run) * kChannels * 3);
+        } else if (source == nullptr) {
             for (snd_pcm_uframes_t frame = 0; frame < run; ++frame) {
-                const std::uint32_t sample = in != nullptr ? static_cast<std::uint32_t>(*in) : 0U;
-                out[0] = static_cast<std::uint8_t>(sample >> 8);
-                out[1] = static_cast<std::uint8_t>(sample >> 16);
-                out[2] = static_cast<std::uint8_t>(sample >> 24);
-                out += step;
-                if (in != nullptr) in += kChannels;
+                for (unsigned channel = 0; channel < kChannels; ++channel) {
+                    std::uint8_t* const o = out[channel] + frame * step[channel];
+                    o[0] = 0;
+                    o[1] = 0;
+                    o[2] = 0;
+                }
+            }
+        } else {
+            // Frame-outer, so each frame's sixteen inputs are read contiguously.
+            const std::int32_t* in = source + static_cast<std::size_t>(total) * kChannels;
+            for (snd_pcm_uframes_t frame = 0; frame < run; ++frame, in += kChannels) {
+                for (unsigned channel = 0; channel < kChannels; ++channel) {
+                    const auto sample = static_cast<std::uint32_t>(in[channel]);
+                    std::uint8_t* const o = out[channel] + frame * step[channel];
+                    o[0] = static_cast<std::uint8_t>(sample >> 8);
+                    o[1] = static_cast<std::uint8_t>(sample >> 16);
+                    o[2] = static_cast<std::uint8_t>(sample >> 24);
+                }
             }
         }
         const snd_pcm_sframes_t done = snd_pcm_mmap_commit(pcm.handle, offset, run);
@@ -1904,10 +1944,23 @@ void run_dsp(UsbHalf& usb, std::int32_t* block, std::int64_t frames, Telemetry& 
         }
         return;
     }
+    if (usb.meters == nullptr) {
+        // No taps: one span, two clock reads (monitor_tap needs meters, so none here).
+        const std::int64_t t0 = now_ns();
+        usb.dsp->to_float(block, count);
+        usb.dsp->filter(count);
+        usb.dsp->monitor_gains(count);
+        usb.dsp->from_float(block, count);
+        const std::int64_t spent = now_ns() - t0;
+        store_max(t.dsp_ns_max, spent);
+        t.dsp_ns_total.fetch_add(static_cast<std::uint64_t>(spent), std::memory_order_relaxed);
+        t.dsp_calls.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     const std::int64_t t0 = now_ns();
     usb.dsp->to_float(block, count);
     const std::int64_t t1 = now_ns();
-    if (usb.meters != nullptr) usb.meters->usb_capture.observe(usb.dsp->floats(), count);
+    usb.meters->usb_capture.observe(usb.dsp->floats(), count);
     const std::int64_t t2 = now_ns();
     usb.dsp->filter(count);
     // The monitor-in tap (pre-fader) between the stage and the monitor gains,
@@ -1923,7 +1976,7 @@ void run_dsp(UsbHalf& usb, std::int32_t* block, std::int64_t frames, Telemetry& 
     // is part of dsp_us_max.
     usb.dsp->monitor_gains(count);
     const std::int64_t t3 = now_ns();
-    if (usb.meters != nullptr) usb.meters->dante_playback.observe(usb.dsp->floats(), count);
+    usb.meters->dante_playback.observe(usb.dsp->floats(), count);
     const std::int64_t t4 = now_ns();
     usb.dsp->from_float(block, count);
     // dsp_us = to_float + filter + monitor_gains + from_float; the taps are meter cost.
@@ -1931,7 +1984,7 @@ void run_dsp(UsbHalf& usb, std::int32_t* block, std::int64_t frames, Telemetry& 
     store_max(t.dsp_ns_max, spent);
     t.dsp_ns_total.fetch_add(static_cast<std::uint64_t>(spent), std::memory_order_relaxed);
     t.dsp_calls.fetch_add(1, std::memory_order_relaxed);
-    if (usb.meters != nullptr) add_meter_cost(t, (t2 - t1) + tap + (t4 - t3));
+    add_meter_cost(t, (t2 - t1) + tap + (t4 - t3));
 }
 
 constexpr std::uint32_t kHoleMinFrames = 8;
@@ -2324,8 +2377,10 @@ bool service(NetHalf& net, UsbHalf& usb, UsbHandles& handles, const Options& o, 
     if (usb.attached && !service_tx(usb, handles, net, depth, resynced, t)) return false;
     if (marks != nullptr) marks[2] = now_ns();
     if (usb.attached) {
-        observe_peaks(usb.rx_scratch.data(), received, t.back_peak_1, t.back_peak_2);
-        observe_holes(usb.rx_scratch.data(), received, usb.back_zero_run, t.back_holes, t.back_hole_max);
+        if (received > 0) {
+            observe_peaks(usb.rx_scratch.data(), received, t.back_peak_1, t.back_peak_2);
+            observe_holes(usb.rx_scratch.data(), received, usb.back_zero_run, t.back_holes, t.back_hole_max);
+        }
         if (usb.seq_back.channels != 0) usb.seq_back.observe(usb.rx_scratch.data(), received, t.seq);
         if (usb.holes_back.channels != 0) usb.holes_back.observe(usb.rx_scratch.data(), received, t.chan_holes);
         if (usb.meters != nullptr && received > 0) {
@@ -2553,6 +2608,7 @@ int main(int argc, char** argv) {
     while (!stop_requested.load(std::memory_order_relaxed)) {
         int woke = 0;
         const std::int64_t wait_began = tracing ? now_ns() : 0;
+        std::int64_t now = 0;
         // While a host is sending, its frames time the loop; otherwise a 1 ms grid does.
         if (usb.attached && usb.tx != TxState::idle && usb.tx_holdoff == 0) {
             timespec timeout{0, static_cast<long>(kTickNs)};
@@ -2560,14 +2616,16 @@ int main(int argc, char** argv) {
             const std::int64_t returned = now_ns();
             if (woke == 1) block_wake = returned;
             next = idle_phase_ns < 0 ? returned + kTickNs : idle_grid_next(block_wake, idle_phase_ns, returned);
+            // The wake's time: nothing ran since the read above.
+            now = returned;
         } else {
             timespec target{};
             target.tv_sec = static_cast<time_t>(next / 1000000000LL);
             target.tv_nsec = static_cast<long>(next % 1000000000LL);
             clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &target, nullptr);
             next += kTickNs;
+            now = now_ns();
         }
-        const std::int64_t now = now_ns();
         store_max(telemetry.gap_us_max, (now - last_wake) / 1000);
         if (tracing) {
             rusage usage{};

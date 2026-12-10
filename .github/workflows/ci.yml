@@ -81,12 +81,13 @@ jobs:
           g++ $CXXFLAGS_STRICT -I dante/owner/point-of-record -o "$RUNNER_TEMP/owner-build/usb16x16-dante-owner-por" \
             dante/owner/point-of-record/main.cpp dante/owner/point-of-record/bridge_core.cpp -lasound -lpthread
           "$RUNNER_TEMP/owner-build/usb16x16-dante-owner-por" --help 2>&1 | grep -q -- --idle-phase
-      # Since 2026-11-24 dante/owner/main.cpp carries idle-phase.patch (the accepted owner's source).
-      # The development unit's two bundles rebuild the installed owners from the source before it by
-      # taking the patch back out, so check that it still comes out to that source (8c9bf80e).
-      - name: idle-phase.patch comes back out of the tree's owner
+      # The point of record's main.cpp (bb3cd6ca's source) carries idle-phase.patch. The development
+      # unit's two bundles rebuild the installed owners from the source before it by taking the patch
+      # back out of that frozen copy, so check that it still comes out to that source (8c9bf80e).
+      # dante/owner/main.cpp is the development line and may move on past bb3cd6ca.
+      - name: idle-phase.patch comes back out of the point of record's owner
         run: |
-          patch -s -f -R -r - -o "$RUNNER_TEMP/main-before-idlephase.cpp" dante/owner/main.cpp < dante/owner/idle-phase.patch
+          patch -s -f -R -r - -o "$RUNNER_TEMP/main-before-idlephase.cpp" dante/owner/point-of-record/main.cpp < dante/owner/idle-phase.patch
           echo "8c9bf80e9a23ef69056c812e8fdc3ed895618d5720002deb48444bde0c79a792  $RUNNER_TEMP/main-before-idlephase.cpp" | sha256sum -c -
 
   shell:

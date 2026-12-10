@@ -1044,6 +1044,7 @@ public:
         }
         bool limits_changed = false;
         if (changed(paths_.limits, limits_watch_)) {
+            status_dirty_ = true;
             std::string text;
             std::string reason;
             std::optional<Limits> read;
@@ -1056,6 +1057,7 @@ public:
         std::optional<State> valid;
         std::string invalid;
         if (changed(paths_.state, state_watch_)) {
+            status_dirty_ = true;
             std::string text;
             const Read result = read_file(paths_.state, kFileCap, text, invalid);
             if (result == Read::ok) valid = parse_state(text, invalid);
@@ -1262,13 +1264,19 @@ private:
         return status;
     }
 
-    // Rewritten only when something but gen and t_us would change.
+    // Rewritten only when something but gen and t_us would change. What the
+    // status says changes only with a file that changed (or the first poll), so
+    // a poll with neither builds nothing: no allocation, no rendering.
     void write_status() {
+        if (!status_dirty_) return;
         Status status = build_status();
         status.gen = 0;
         status.t_us = 0;
         const std::string key = render_status(status);
-        if (written_ && key == written_key_) return;
+        if (written_ && key == written_key_) {
+            status_dirty_ = false;
+            return;
+        }
         status.gen = gen_ + 1;
         status.t_us = now_ns_ > 0 ? static_cast<std::uint64_t>(now_ns_ / 1000) : 0;
         if (!write_file(paths_.status, render_status(status))) {
@@ -1278,6 +1286,7 @@ private:
         ++gen_;
         written_ = true;
         written_key_ = key;
+        status_dirty_ = false;
     }
 
     static constexpr std::int64_t kSwitchHoldNs = 10000000;   // 10 ms after the first step was taken
@@ -1322,6 +1331,9 @@ private:
     std::uint64_t status_failures_{0};
     bool written_{false};
     std::string written_key_;
+    // Something the status shows may have changed since it was last written (or
+    // a write failed and is owed): the first poll, and any change to either file.
+    bool status_dirty_{true};
 };
 
 }  // namespace usb16x16::owner::monitor

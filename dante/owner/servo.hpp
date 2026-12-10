@@ -109,9 +109,13 @@ public:
         const unsigned count = count_;
         count_ = 0;
         if (count < kMinimumReadings) return false;
-        std::sort(readings_, readings_ + count);
         const unsigned low = count / 4;
         const unsigned high = count - count / 4;
+        // The middle half as a set, not sorted: [low, high) holds exactly the
+        // readings a sort would put there. Two selections, O(count). The sum of
+        // integers below 2^53 is exact in any order, so it is the sorted sum.
+        std::nth_element(readings_, readings_ + low, readings_ + count);
+        std::nth_element(readings_ + low + 1, readings_ + high, readings_ + count);
         double sum = 0.0;
         for (unsigned index = low; index < high; ++index) sum += readings_[index];
         const double middle = sum / static_cast<double>(high - low);

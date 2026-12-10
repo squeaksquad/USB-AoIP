@@ -4,9 +4,11 @@
 //   c++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -o /tmp/servo_test servo_test.cpp && /tmp/servo_test
 #include "servo.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
+#include <vector>
 
 using usb16x16::owner::PitchPi;
 using usb16x16::owner::pitch_value;
@@ -82,6 +84,29 @@ void filter_checks() {
     for (unsigned i = 0; i < 50; ++i) filter.add(100);
     ok = !filter.finish(figure);
     std::printf("%s filter: too few readings give nothing\n", ok ? "ok  " : "FAIL");
+    if (!ok) ++failures;
+    // The middle-half mean by selection is the sorted one exactly (the figure the
+    // filter computed with std::sort before 2026-12-10), for any count and spread.
+    std::mt19937 rng(7);
+    unsigned mismatches = 0;
+    for (unsigned trial = 0; trial < 2000; ++trial) {
+        DepthFilter fresh(1e9);   // never holds a second back
+        const unsigned count = DepthFilter::kMinimumReadings + rng() % (DepthFilter::kCapacity - DepthFilter::kMinimumReadings + 1);
+        const int base = static_cast<int>(rng() % 4000) - 2000;
+        const int spread = 1 + static_cast<int>(rng() % (trial % 3 == 0 ? 4 : 3000));
+        std::vector<int> readings(count);
+        for (int& r : readings) r = base + static_cast<int>(rng() % static_cast<unsigned>(spread));
+        for (const int r : readings) fresh.add(r);
+        std::sort(readings.begin(), readings.end());
+        double sum = 0.0;
+        for (unsigned i = count / 4; i < count - count / 4; ++i) sum += readings[i];
+        const double expected = sum / static_cast<double>(count - 2 * (count / 4));
+        double got = 0.0;
+        if (!fresh.finish(got) || got != expected) ++mismatches;
+    }
+    ok = mismatches == 0;
+    std::printf("%s filter: selection gives the sorted middle-half mean exactly (2000 random seconds, %u off)\n",
+                ok ? "ok  " : "FAIL", mismatches);
     if (!ok) ++failures;
 }
 

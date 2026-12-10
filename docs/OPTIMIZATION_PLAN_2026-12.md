@@ -1,6 +1,14 @@
 # Optimization & Performance Plan (2026-12)
 
-Status: **IN PROGRESS** (created 2026-12-10 against `main` `902c0ba`, audio-dev running owner `bb3cd6ca`, web `1.11.0`, applier `1.12.0`, hardware PTP timestamps enabled).
+Status: **PHASES 1–4 IMPLEMENTED & OFF-PI VERIFIED** (2026-12-10 against `main` `902c0ba`; Pi 5 hardware staging/soak and Phase 5 hardware experiments pending).
+
+| Phase | Scope | Status | Off-Pi Verification | Pi Hardware Gate |
+|---|---|---|---|---|
+| **Phase 1** | `web-control` 1.12.0, `usb16x16-apply` 1.13.0, `PathExistsGlob`, systemd CPU/resource caps | **Implemented** | 372 Python tests, `test-render.sh`, `test-access.sh` (bundle `fe6caffb`) | Access bundle install + 32 f noise probe + 120 s soak |
+| **Phase 2** | `web-ui` phone Control Room UX, iOS dB entry, EQ drag/compile fast path, meter/DOM perf, A11Y | **Implemented** | 229 UI + 84 compiler Node tests, `test-access.sh` | Same access bundle (`fe6caffb`) |
+| **Phase 3** | `usb16x16-wlan-guard` 5→2.4→5 GHz band-toggle recovery, `CPUAffinity=0`, governor `Before=` | **Implemented** | 21 checks in `test-wlan-guard.sh`, `test-render.sh` | `install-wlan-guard.sh` (guard `ace34673`, unit `999ec249`) |
+| **Phase 4** | `dsp-core` tiled `DspStage`, steady-state `MonitorGains`, inline converters, `dante/owner` RT & idle fixes | **Implemented** | `ctest`, 8 owner tests, `test_soak_reference.py`, GCC 14 aarch64, 1,760 bit-exact cases (0 diffs), $2^{32}$ converter checks, 1.5–1.8× clang / 1.17–1.24× GCC speedup (`2.3–2.5×` monitor vector) | Build candidate on Pi 5 with `-O3 -mcpu=cortex-a76 -flto -fno-math-errno -DNDEBUG` + full audio-path battery (4×800 impulses + 600 s soak) |
+| **Phase 5** | Pi 5 DSCP QoS, EEE/coalescing, CPU/IRQ partitioning, `req_number=6..8`, 0.5 ms `USB_PERIOD`, Inferno TX stagger | **Pending** | — | Gated on live `audio-dev` experiments, one variable at a time |
 
 This plan consolidates the code-backed findings across all four layers of USB-AoIP—Web Control backend, Web UI / phone ergonomics / browser DSP compiler, Pi 5 OS / Wi-Fi / networking / kernel, and C++ DSP core / Dante owner—ordered so zero-audio-risk improvements land first under the 2026-10-29 lightweight acceptance rule, followed by bit-identical C++ DSP/owner optimizations and gated hardware latency/isolation experiments under the full audio-path battery.
 

@@ -3,9 +3,9 @@
 // The owner carries samples as 24 bits in the top of an S32 and, without a
 // preset, never converts them. With one, each block the outgoing direction is
 // about to hand to Inferno goes S32 -> float -> DspStage -> 24-bit -> S32 here,
-// with the bridge core's converters: s32_to_float is exact for a 24-bit value,
-// and float_to_s24 rounds to nearest and saturates, which is what the bridge's
-// 0 dBFS behaviour was proven with. The low byte is zero on the way out as it
+// with the bridge core's converters (inline): s32_to_float is exact for a
+// 24-bit value, and float_to_s32_top24 is float_to_s24's rounding to nearest
+// and saturation, which is what the bridge's 0 dBFS behaviour was proven with. The low byte is zero on the way out as it
 // was on the way in.
 //
 // No ALSA here, so dsp_path_test.cpp builds and runs on the Mac.
@@ -101,13 +101,8 @@ public:
     void monitor_gains(std::size_t frames) noexcept { monitor_.process(float_.data(), frames); }
     void from_float(std::int32_t* interleaved, std::size_t frames) noexcept {
         const std::size_t samples = frames * kChannels;
-        for (std::size_t i = 0; i < samples; ++i) {
-            std::uint8_t packed[3];
-            float_to_s24(float_[i], packed);
-            interleaved[i] = static_cast<std::int32_t>((static_cast<std::uint32_t>(packed[0]) << 8) |
-                                                       (static_cast<std::uint32_t>(packed[1]) << 16) |
-                                                       (static_cast<std::uint32_t>(packed[2]) << 24));
-        }
+        // float_to_s24's value in the top 24 bits, without the three-byte round trip.
+        for (std::size_t i = 0; i < samples; ++i) interleaved[i] = float_to_s32_top24(float_[i]);
     }
     // The block between the steps: the input after to_float, the output after
     // filter (the monitor-in tap, pre-fader) and then after monitor_gains.

@@ -4,8 +4,9 @@
 # On the Mac, from a clean checkout: make the bundle that builds and installs
 # the owner with the --idle-phase option (dante/owner/idle-phase.patch, the
 # candidate of 2026-11-20) in its service form on the development unit. The
-# bundle holds the sources the owner is built from (dante/owner/main.cpp with
-# every header it includes, dsp-core's bridge_core.cpp), the patch, the start
+# bundle holds the sources the owner is built from (bb3cd6ca's, from
+# dante/owner/point-of-record/: main.cpp taken back to 8c9bf80e, every header
+# it includes, bridge_core.cpp), the patch, the start
 # wrapper that knows IDLE_PHASE and transport-idlephase.conf, the build script,
 # a list of their hashes, and the installer with that list's hash written in.
 # The owner only: bridge_core.cpp is unchanged, so the installed DSP runner
@@ -20,34 +21,39 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 out=${1:-$repo/build/usb-aoip-owner-idlephase}
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -c1-64; else shasum -a 256 "$1" | cut -c1-64; fi; }
 
-# Every header main.cpp includes, followed through the headers: the owner's
-# own directory first, then dsp-core/include (the order of the -I flags).
-# The patch adds no include.
+# The owner's sources are bb3cd6ca's, which since dante/owner/ and dsp-core/
+# moved on past it are the frozen copies in dante/owner/point-of-record/
+# (pinned in install/pins.sha256): main.cpp, the headers beside it and
+# usb16x16/bridge_core.hpp, and bridge_core.cpp. Every header that main.cpp
+# includes, followed through the headers, is taken from there and goes into the
+# bundle where the build expects it: usb16x16/* under dsp-core/include, the
+# rest under dante/owner. The patch adds no include.
+por=dante/owner/point-of-record
 headers=()
-pending=(dante/owner/main.cpp)
+pending=(main.cpp)
 while [ ${#pending[@]} -gt 0 ]; do
   file=${pending[0]}; pending=("${pending[@]:1}")
   while IFS= read -r name; do
-    if [ -f "$repo/dante/owner/$name" ]; then found=dante/owner/$name
-    elif [ -f "$repo/dsp-core/include/$name" ]; then found=dsp-core/include/$name
-    else echo "stage-owner-idlephase: $file includes \"$name\", which is in neither dante/owner nor dsp-core/include" >&2; exit 1; fi
-    case " ${headers[*]:-} " in *" $found "*) continue ;; esac
-    headers+=("$found"); pending+=("$found")
-  done < <(sed -n 's/^[[:space:]]*#[[:space:]]*include[[:space:]]*"\([^"]*\)".*/\1/p' "$repo/$file")
+    [ -f "$repo/$por/$name" ] || { echo "stage-owner-idlephase: $por/$file includes \"$name\", which is not in $por" >&2; exit 1; }
+    case " ${headers[*]:-} " in *" $name "*) continue ;; esac
+    headers+=("$name"); pending+=("$name")
+  done < <(sed -n 's/^[[:space:]]*#[[:space:]]*include[[:space:]]*"\([^"]*\)".*/\1/p' "$repo/$por/$file")
 done
+bundle_path() { case "$1" in usb16x16/*) echo "dsp-core/include/$1" ;; *) echo "dante/owner/$1" ;; esac; }
+copy_in() { mkdir -p "$out/src/$(dirname "$2")"; cp "$repo/$1" "$out/src/$2"; }
 
 rm -rf "$out"
 mkdir -p "$out/src" "$out/service"
-for f in dante/owner/main.cpp "${headers[@]}" dsp-core/src/bridge_core.cpp dante/owner/idle-phase.patch; do
-  mkdir -p "$out/src/$(dirname "$f")"
-  cp "$repo/$f" "$out/src/$f"
-done
-# Since 2026-11-24 dante/owner/main.cpp carries idle-phase.patch (the source of the accepted owner
-# bb3cd6ca). This bundle is built from the source before it, 8c9bf80e: the patch is taken back
-# out here, and the pinned list checks the result.
+for h in "${headers[@]}"; do copy_in "$por/$h" "$(bundle_path "$h")"; done
+copy_in "$por/bridge_core.cpp" dsp-core/src/bridge_core.cpp
+copy_in dante/owner/idle-phase.patch dante/owner/idle-phase.patch
+# The point of record's main.cpp is the source of the accepted owner bb3cd6ca, which carries
+# idle-phase.patch. This bundle is built from the source before it, 8c9bf80e: the patch is taken
+# back out of that frozen copy here, and the pinned list checks the result.
+mkdir -p "$out/src/dante/owner"
 rm -f "$out/src/dante/owner/main.cpp"
-if ! patch -s -f -R -r - -o "$out/src/dante/owner/main.cpp" "$repo/dante/owner/main.cpp" < "$repo/dante/owner/idle-phase.patch" >/dev/null 2>&1; then
-  echo "stage-owner-idlephase: idle-phase.patch does not come back out of dante/owner/main.cpp" >&2; exit 1
+if ! patch -s -f -R -r - -o "$out/src/dante/owner/main.cpp" "$repo/$por/main.cpp" < "$repo/dante/owner/idle-phase.patch" >/dev/null 2>&1; then
+  echo "stage-owner-idlephase: idle-phase.patch does not come back out of $por/main.cpp" >&2; exit 1
 fi
 cp "$repo/dante/service/usb16x16-dante-start-transport" "$repo/dante/service/transport-idlephase.conf" "$out/service/"
 cp "$repo/install/dev-unit/build-owner-idlephase.sh" "$out/"
