@@ -55,8 +55,8 @@ manifest_sha256=@MANIFEST@
 
 # The new binaries, built on the unit by build-owner-sources.sh from this list. Empty, and
 # install refused, until a build on the unit has given the hashes.
-OWNER_NEW=
-RUNNER_NEW=
+OWNER_NEW=5f85ffc1f1280bfccc093d52bfe907bb44b250ef16908bc902a5fe2ac38ae797
+RUNNER_NEW=fe0704d74b0667ca165038dade8bb160e4f90e028357216d41f890fd9cbab2db
 # What they replace (bb3cd6ca from install-owner-idlephase.sh, 46f36659 from
 # install-owner-monitor.sh, start wrapper 203c6fa5 from install-owner-idlephase.sh).
 OWNER_OLD=bb3cd6ca413ad4b498d42f479a15db7b42ff6768c2eb2c587b4e4cc5572c0ff4
