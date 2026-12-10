@@ -198,6 +198,37 @@ If it restarts the endpoint over and over on a network that sounds fine,
 raise `USB16X16_STARTCHECK_TOLERANCE` or set `USB16X16_STARTCHECK_MAX=0`;
 `journalctl -u usb16x16-dante-startcheck` shows the rates it read.
 
+## Hardware PTP timestamps
+
+By default Statime uses software packet timestamps (`PTP_TIMESTAMPS=software`,
+rendering `hardware-clock = "none"` in `statime.toml`), which works on any
+wired Ethernet port without touching `/dev/ptp*` or kernel clock state and is
+what the README's latency figures were measured on.
+
+Boards whose wired port exposes an IEEE 1588 PTP hardware clock (such as the
+Raspberry Pi 5's `eth0` / `/dev/ptp0`) can opt into hardware timestamps in
+`/etc/usb-aoip/install.conf`, then run `install` again:
+
+- `PTP_TIMESTAMPS=software` — software timestamps only (`hardware-clock = "none"`).
+- `PTP_TIMESTAMPS=auto` — uses the port's PHC when present and falls back to
+  software timestamps on boards without one (`hardware-clock = "auto"`).
+- `PTP_TIMESTAMPS=hardware` — requires a PHC on `AUDIO_IF` (`hardware-clock = "required"`);
+  both the installer and Statime refuse to start without one.
+
+On the development Pi 5 (`eth0`, `macb`), the stock pinned Statime binary locks
+over `/dev/ptp0` with no patch needed (settled median offset 73 ns vs. 1,343 ns
+software, delay span 122 ns vs. 3,272 ns, `CLOCK_TAI` offset untouched). At
+48 kHz direct (`USB16X16_LOOP_CHANNELS=8`), it passed the full Mac measurement
+battery (noise probe at 32 frames, four loaded 800-impulse runs all at `368` /
+`daw_timeline` `520` with spread 0 and score 1.000 matching the software
+control to the sample, 30 s bit-exact with 0 mismatches/slips, and a 600 s
+soak with 0 discontinuities and 0 owner/Statime errors). `software` remains the
+default for maximum board portability. When combined with `PTP_SANDBOX=1`, the
+installer also grants Statime `CAP_NET_ADMIN` and `CAP_SYS_TIME`, replaces
+`PrivateDevices=yes` with `DevicePolicy=closed` + `DeviceAllow=char-ptp rw`,
+and writes `/etc/udev/rules.d/90-usb-aoip-ptp.rules` so the service account can
+open `/dev/ptp*` *(unverified on hardware with the sandbox on)*.
+
 ## The clock service as an ordinary user
 
 By default the PTP follower, Statime, runs as root with its clock socket in
@@ -302,6 +333,7 @@ is enabled. `docs/install/author-pi-mapping.md` has the mapping.
 | `/var/lib/usb16x16-dante/` | The Dante identity, saved subscriptions, the learned clock offset |
 | `/var/lib/usb-aoip/` | The page's files and presets; the build tree; the manifest |
 | `/etc/sysctl.d/90-usb16x16-compaction.conf`, `/etc/NetworkManager/conf.d/90-usb16x16-eth0-carrier.conf` | One sysctl; keep the audio port's address through a cable pull |
+| `/etc/udev/rules.d/90-usb-aoip-ptp.rules` | Only with `PTP_SANDBOX=1` and `PTP_TIMESTAMPS=auto\|hardware`: lets the clock service account open `/dev/ptp*` |
 
 Unit, binary and directory names keep the project's older `usb16x16`
 prefix. The device is `USB-AoIP` (or your `DEVICE_NAME`) wherever a user

@@ -169,6 +169,36 @@ done > "$tmp/state.diff"
 [ "$(diff "$new$u/usb16x16-statime.service" "$st$u/usb16x16-statime.service" | grep -c '^>')" = 3 ] || bad "port state: the Statime unit differs by more than its three added lines"
 [ $fail = $before ] && ok "clock port state: off renders the accepted Statime unit; on adds three lines to it and one tmpfiles entry, nothing else"
 
+# --- 3d. PTP timestamp modes (software, auto, hardware, and combined with sandbox)
+before=$fail
+grep -q '^hardware-clock = "none"$' "$new/etc/usb16x16/dante/statime.toml" || bad "timestamps software: statime.toml is not hardware-clock = \"none\""
+[ ! -e "$new/etc/udev/rules.d/90-usb-aoip-ptp.rules" ] || bad "timestamps software: udev rule was rendered"
+for pair in "auto:auto" "hardware:required"; do
+  mode=${pair%%:*}; want=${pair#*:}
+  { grep -v '^PTP_TIMESTAMPS=' "$repo/install/test/fresh-unit.conf"; echo "PTP_TIMESTAMPS=$mode"; } > "$tmp/ts-$mode.conf"
+  ts=$tmp/ts-$mode
+  "$repo/install/install.sh" render --root "$ts" --config "$tmp/ts-$mode.conf" --with-dev-tools >/dev/null || bad "render (timestamps=$mode) failed"
+  grep -q "^hardware-clock = \"$want\"\$" "$ts/etc/usb16x16/dante/statime.toml" || bad "timestamps $mode: statime.toml lacks hardware-clock = \"$want\""
+  [ ! -e "$ts/etc/udev/rules.d/90-usb-aoip-ptp.rules" ] || bad "timestamps $mode (no sandbox): udev rule was rendered"
+  ( cd "$ts" && find . -type f ! -name manifest.rendered | sort ) | while read -r f; do
+    case "$f" in ./etc/usb16x16/dante/statime.toml) continue ;; esac
+    cmp -s "$new/$f" "$ts/$f" || echo "$f"
+  done > "$tmp/ts-$mode.diff"
+  [ -s "$tmp/ts-$mode.diff" ] && bad "timestamps $mode: other files changed: $(tr '\n' ' ' < "$tmp/ts-$mode.diff")"
+  [ "$(diff "$new/etc/usb16x16/dante/statime.toml" "$ts/etc/usb16x16/dante/statime.toml" | grep -c '^[<>]')" = 2 ] || bad "timestamps $mode: statime.toml differs by more than hardware-clock"
+done
+# Combined with PTP_SANDBOX=1: gains CAP_NET_ADMIN CAP_SYS_TIME, DeviceAllow=char-ptp rw, and the udev rule.
+{ grep -vE '^(PTP_TIMESTAMPS|PTP_SANDBOX)=' "$repo/install/test/fresh-unit.conf"; echo "PTP_TIMESTAMPS=hardware"; echo "PTP_SANDBOX=1"; } > "$tmp/ts-sb.conf"
+tssb=$tmp/ts-sb
+"$repo/install/install.sh" render --root "$tssb" --config "$tmp/ts-sb.conf" --with-dev-tools >/dev/null || bad "render (timestamps=hardware + sandbox) failed"
+grep -q '^hardware-clock = "required"$' "$tssb/etc/usb16x16/dante/statime.toml" || bad "timestamps+sandbox: statime.toml lacks hardware-clock = \"required\""
+grep -q '^AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_NET_ADMIN CAP_SYS_TIME$' "$tssb$u/usb16x16-statime.service" || bad "timestamps+sandbox: capabilities missing"
+grep -q '^DevicePolicy=closed$' "$tssb$u/usb16x16-statime.service" || bad "timestamps+sandbox: DevicePolicy=closed missing"
+grep -q '^DeviceAllow=char-ptp rw$' "$tssb$u/usb16x16-statime.service" || bad "timestamps+sandbox: DeviceAllow=char-ptp rw missing"
+grep -q '^PrivateDevices=yes$' "$tssb$u/usb16x16-statime.service" && bad "timestamps+sandbox: PrivateDevices=yes blocks /dev/ptp*"
+grep -q '^SUBSYSTEM=="ptp", GROUP="usb16x16-dante", MODE="0660"$' "$tssb/etc/udev/rules.d/90-usb-aoip-ptp.rules" || bad "timestamps+sandbox: udev rule missing or wrong"
+[ $fail = $before ] && ok "PTP timestamps: software renders the accepted config; auto/hardware change only statime.toml; with sandbox adds PHC capabilities, DeviceAllow and udev rule"
+
 # --- 4. bad values are refused
 before=$fail
 refused() {   # refused KEY VALUE
@@ -188,6 +218,8 @@ refused WEB_PORT '80'
 refused KERNEL_PIN '$(id)'
 refused WEB_TLS 'yes'
 refused WEB_BIND 'localhost; id'
+refused PTP_TIMESTAMPS 'yes'
+refused PTP_TIMESTAMPS 'required'
 refused PTP_SANDBOX '2'
 refused PTP_STATE 'yes'
 refused MONITOR_OPEN 'yes'

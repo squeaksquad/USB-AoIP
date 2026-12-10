@@ -32,6 +32,7 @@ GATED = (
     ("POST", "/api/apply/profile"), ("POST", "/api/apply/preset"), ("POST", "/api/apply/live"),
     ("POST", "/api/apply/commit"), ("POST", "/api/apply/shutdown"), ("POST", "/api/apply/reboot"),
     ("POST", "/api/apply/restart-audio"), ("POST", "/api/apply/restart-clock"),
+    ("POST", "/api/apply/ptp-timestamps"),
     ("POST", "/api/apply/bundle"), ("POST", "/api/apply/password"),
     ("POST", "/api/apply/monitor-limits"), ("POST", "/api/apply/monitor-reference"),
     ("POST", "/api/nothing"), ("POST", "/"), ("POST", "/api/meters"), ("POST", "/api/health"),

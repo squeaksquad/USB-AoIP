@@ -88,7 +88,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse, parse_qs
 
-VERSION = "1.10.0"
+VERSION = "1.11.0"
 
 RUN_DIR = Path(os.environ.get("USB16X16_RUN_DIR", "/run/usb16x16"))
 DAEMON_API = os.environ.get("USB16X16_DAEMON_API", "http://127.0.0.1:8080")
@@ -111,6 +111,9 @@ APPLY_TERMINAL = {"done", "rolled-back", "failed", "refused"}
 # The System actions the applier takes (applier 1.10.0), in the page's order.
 # control.apply.actions is the subset this unit can do now (apply_actions).
 APPLY_ACTIONS = ("restart-audio", "restart-clock", "bundle", "password", "reboot", "shutdown")
+PTP_TIMESTAMP_MODES = ("software", "auto", "hardware")
+PTP_HW_TO_MODE = {"none": "software", "auto": "auto", "required": "hardware"}
+ETHTOOL_PATHS = ("/usr/sbin/ethtool", "/sbin/ethtool", "ethtool")
 # A support bundle the applier wrote: STATE/bundles/<id>.json, served read-only.
 SUPPORT_ID = re.compile(r"[a-f0-9]{8,32}")
 SUPPORT_BUNDLE_MAX = 8 << 20
@@ -651,6 +654,36 @@ def parse_statime_loglevel(text: str | None) -> str | None:
     return None
 
 
+def parse_statime_timestamps(text: str | None) -> tuple[str | None, str | None]:
+    """(interface, mode) from statime.toml; mode is software|auto|hardware or None."""
+    if not text:
+        return None, None
+    iface_m = re.search(r'(?m)^\s*interface\s*=\s*"([A-Za-z0-9_.-]{1,15})"\s*$', text)
+    hw_m = re.search(r'(?m)^\s*hardware-clock\s*=\s*"([^"]+)"\s*$', text)
+    iface = iface_m.group(1) if iface_m else None
+    mode = PTP_HW_TO_MODE.get(hw_m.group(1)) if hw_m else None
+    return iface, mode
+
+
+def interface_has_phc(iface: str | None) -> bool:
+    """Whether `iface` exposes an IEEE 1588 PTP hardware clock (read-only)."""
+    if not iface or not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", iface):
+        return False
+    for program in ETHTOOL_PATHS:
+        if program.startswith("/") and not os.access(program, os.X_OK):
+            continue
+        out = run([program, "-T", iface], timeout=3.0)
+        if out is not None:
+            return bool(re.search(r"(?m)^(PTP Hardware Clock|Hardware timestamp provider index):\s*[0-9]+\s*$", out))
+    for base in (Path(f"/sys/class/net/{iface}/ptp"), Path(f"/sys/class/net/{iface}/device/ptp")):
+        try:
+            if any(p.name.startswith("ptp") for p in base.iterdir()):
+                return True
+        except OSError:
+            pass
+    return False
+
+
 def read_port_state(path: Path) -> tuple[str, str, float] | None:
     """(state, leader, age in seconds) from the one-line file a patched
     Statime replaces at each port-state change, e.g.
@@ -860,7 +893,15 @@ class Collector:
             else:
                 state["profile"] = {"selected": None, "profiles": [], "reason": f"{DANTE_CONF} unreadable"}
             state["device"] = {"name": parse_device_name(read_text(INFERNO_CONF, 1 << 16))}
-            self._statime_loglevel = parse_statime_loglevel(read_text(STATIME_CONF, 1 << 14))
+            statime_text = read_text(STATIME_CONF, 1 << 14)
+            self._statime_loglevel = parse_statime_loglevel(statime_text)
+            ts_iface, ts_mode = parse_statime_timestamps(statime_text)
+            ts_iface = ts_iface or AOIP_INTERFACE
+            self._ptp_timestamps = {
+                "mode": ts_mode,
+                "hardwareAvailable": interface_has_phc(ts_iface),
+                "interface": ts_iface,
+            }
         else:
             conf_text = read_text(AES67_CONF, 1 << 20)
             if conf_text is not None:
@@ -1043,6 +1084,11 @@ class Collector:
             detail = f"Dante service {dante or 'unknown'}, clock {statime or 'unknown'}, USB gadget {gadget or 'unknown'}"
         # owner.conf's RATE= (absent is 48 kHz; profile.rate is None only when it is garbled).
         rate = (self._slow.get("profile") or {}).get("rate")
+        clock = clock_state(statime, getattr(self, "_statime_loglevel", None), read_port_state(CLOCK_STATE_FILE))
+        ts = getattr(self, "_ptp_timestamps", None)
+        if ts is not None:
+            apply_avail = bool(((self._slow.get("control") or {}).get("apply") or {}).get("available"))
+            clock = {**clock, "timestamps": {**ts, "changeable": apply_avail and ts.get("mode") is not None}}
         snapshot = {
             "ok": True,
             "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1053,7 +1099,7 @@ class Collector:
             "stack": "dante",
             "device": {"name": DEFAULT_DEVICE_NAME},
             "startCheck": {"state": "unknown", "rate": None, "restarts": None, "time": None},
-            "clock": clock_state(statime, getattr(self, "_statime_loglevel", None), read_port_state(CLOCK_STATE_FILE)),
+            "clock": clock,
             "mode": {
                 "actual": "direct" if selected in (None, DANTE_DIRECT) else "dsp",
                 "running": bool(running),
@@ -2957,6 +3003,8 @@ class Handler(BaseHTTPRequestHandler):
             self.api_apply_shutdown()
         elif route in ("/api/apply/reboot", "/api/apply/restart-audio", "/api/apply/restart-clock"):
             self.api_apply_confirmed(route[len("/api/apply/"):])
+        elif route == "/api/apply/ptp-timestamps":
+            self.api_apply_ptp_timestamps()
         elif route == "/api/apply/bundle":
             self.api_apply_bundle()
         elif route == "/api/apply/password":
@@ -3351,6 +3399,39 @@ class Handler(BaseHTTPRequestHandler):
             "restart-clock": f"Queued. The clock service restarts and the {w['engine']} restarts with it; {w['outage']}.",
         }
         self.queue_action(kind, notes[kind])
+
+    def api_apply_ptp_timestamps(self) -> None:
+        """Switch Statime's hardware-clock timestamping mode (software|auto|hardware)."""
+        body = self.small_body()
+        if body is None:
+            return
+        if stack() != "dante":
+            self.send_error_json(HTTPStatus.CONFLICT, "This stack has no separate clock service")
+            return
+        unknown = sorted(str(key)[:24] for key in body if key != "mode")
+        if unknown:
+            self.send_error_json(HTTPStatus.BAD_REQUEST, f"unknown key {unknown[0]!r}")
+            return
+        mode = body.get("mode")
+        if mode not in PTP_TIMESTAMP_MODES:
+            self.send_error_json(HTTPStatus.BAD_REQUEST, f"mode must be one of {', '.join(PTP_TIMESTAMP_MODES)}")
+            return
+        snapshot = self.collector.snapshot()
+        ts = (snapshot.get("clock") or {}).get("timestamps") or {}
+        if ts.get("mode") == mode:
+            self.send_error_json(HTTPStatus.CONFLICT, f"PTP timestamps are already set to {mode}")
+            return
+        if mode == "hardware" and ts.get("hardwareAvailable") is False:
+            iface = ts.get("interface") or AOIP_INTERFACE
+            self.send_error_json(HTTPStatus.CONFLICT, f"{iface} has no PTP hardware clock")
+            return
+        w = words()
+        self.queue_action(
+            "ptp-timestamps",
+            f"Queued. The applier switches PTP timestamps to {mode}, restarts the clock service "
+            f"and the {w['engine']} restarts with it; {w['outage']}.",
+            {"mode": mode},
+        )
 
     def api_apply_bundle(self) -> None:
         """Ask the applier for a support bundle. It writes STATE/bundles/<id>.json

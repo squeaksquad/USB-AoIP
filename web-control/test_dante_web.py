@@ -294,6 +294,10 @@ class DanteWebTests(unittest.TestCase):
         self.assertEqual(self.web.parse_statime_loglevel('# x\nloglevel = "warn"\nsdo-id = 0\n'), "warn")
         self.assertIsNone(self.web.parse_statime_loglevel(None))
         self.assertIsNone(self.web.parse_statime_loglevel("sdo-id = 0\n"))
+        self.assertEqual(self.web.parse_statime_timestamps('interface = "eth0"\nhardware-clock = "none"\n'), ("eth0", "software"))
+        self.assertEqual(self.web.parse_statime_timestamps('interface = "end0"\nhardware-clock = "auto"\n'), ("end0", "auto"))
+        self.assertEqual(self.web.parse_statime_timestamps('interface = "eth0"\nhardware-clock = "required"\n'), ("eth0", "hardware"))
+        self.assertEqual(self.web.parse_statime_timestamps(None), (None, None))
         snapshot = self.snapshot()
         self.assertEqual(set(snapshot["clock"]), {"state", "detail"})
         self.assertEqual(snapshot["clock"]["state"], "unknown")
@@ -332,7 +336,7 @@ class DanteWebTests(unittest.TestCase):
         for key in ("ok", "generated", "service", "host", "audio", "stack", "mode", "meters", "dsp", "owner",
                     "apply", "dspLive"):
             self.assertIn(key, snapshot)
-        self.assertEqual(snapshot["service"]["version"], "1.10.0")
+        self.assertEqual(snapshot["service"]["version"], "1.11.0")
 
     def test_the_dante_dsp_answer_runs_no_engine_probe(self):
         collector = self.web.Collector(self.root, self.root)

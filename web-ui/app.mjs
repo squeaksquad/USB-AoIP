@@ -10,7 +10,7 @@ import { resetBand } from './reset-band.mjs';
 import { getBus, applyBusLayout, setHeadphoneMode, setHeadphonePair, setHeadphoneMatrix, createHeadphoneBus, removeBus, setBusEqLink, setBusOutputs, speakerGroupSourceIds, addSpeakerSet, speakerSetSize, subShareChoices } from './buses.mjs';
 import { resetEq, setEqBypass, mirrorLinkedEq, exportEq, importEq } from './eq-tools.mjs';
 import { polarityNote } from './crossover-notes.mjs';
-import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, deviceModeLabel, formatRate, deviceName, fetchLogs, systemFacts, browserStore, piStore, POLL_MS, requestProfile, fetchApplyStatus, applyFinished, applyLine, applyStepLabel, profileChoices, APPLY_POLL_MS, compileDraft, compileOtherRates, runningRate, monitorEngine, presetSummary, requestPreset, removePreset, userPresets, fetchMeters, METER_POLL_MS, liveState, requestLive, requestCommit, awaitReceipt, requestShutdown, requestReboot, requestRestartAudio, requestRestartClock, requestBundle, requestPassword, fetchSupportBundle, stackTerms, statusCards, meterRows, preFaderBank, fetchMonitor, postMonitor, requestMonitorLimits, requestMonitorReference } from './backend.mjs';
+import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, deviceModeLabel, formatRate, deviceName, fetchLogs, systemFacts, browserStore, piStore, POLL_MS, requestProfile, fetchApplyStatus, applyFinished, applyLine, applyStepLabel, profileChoices, APPLY_POLL_MS, compileDraft, compileOtherRates, runningRate, monitorEngine, presetSummary, requestPreset, removePreset, userPresets, fetchMeters, METER_POLL_MS, liveState, requestLive, requestCommit, awaitReceipt, requestShutdown, requestReboot, requestRestartAudio, requestRestartClock, requestPtpTimestamps, requestBundle, requestPassword, fetchSupportBundle, stackTerms, statusCards, meterRows, preFaderBank, fetchMonitor, postMonitor, requestMonitorLimits, requestMonitorReference } from './backend.mjs';
 import { confirmDialog, passwordProblem, actionNote, bundlePath, BUNDLE_FILE } from './actions.mjs';
 import { reduceMonitor, Overlay, patchKeys, monitorValues, MonitorSender, setPatch, patchKey, soloPress, mutePress, setLabels, controlRoom, safetyNotes, clampLevel, clampTrim, clampMax,
   monitorOffered, monitorKind, readGroups, saveGroups, addGroup, removeGroup, peakText, dbWords, MONITOR_POLL_MS, DRAG_DB_PER_PX, KEY_STEP_DB, BUTTON_STEP_DB, TRIM_STEP_DB } from './monitor.mjs';
@@ -30,7 +30,7 @@ import { routingView, crosspoint } from './view-routing.mjs';
 import { setsView } from './view-sets.mjs';
 import { bassView } from './view-bass.mjs';
 import { chooserView } from './view-chooser.mjs';
-import { systemView, devicePanel, actionsPanel, presetsPanel, lastChangePanel, safetyPanel } from './view-system.mjs';
+import { systemView, devicePanel, actionsPanel, presetsPanel, lastChangePanel, safetyPanel, clockTimestampsPanel } from './view-system.mjs';
 
 // ------------------------------------------------------------------ state
 
@@ -108,8 +108,8 @@ let editedSinceLoad = false;
 let monitor = null, monitorReading = false, crModel = null;
 const overlay = new Overlay();
 let crKeys = false, crRefOpen = {}, crGroups = readGroups(), crGroupEdit = null, knobDrag = null;
-// What the Level safety panel says after its last request; null for nothing.
-let safetyNote = null;
+// What the Level safety and Clock timestamps panels say after their last request; null for nothing.
+let safetyNote = null, ptpTsNote = null;
 const sender = new MonitorSender({
   post: postMonitor,
   onSent: (body, result) => overlay.sent(body, result.seq, Date.now()),
@@ -718,6 +718,7 @@ function viewState() {
     facts: systemFacts(health), generated: health?.generated, big: prefs.big, busy: busyNow(), shutdownRequested, rebootRequested,
     actions: Array.isArray(health?.control?.apply?.actions) ? health.control.apply.actions : [], actionNote: actionLocal || actionNote(current),
     safety: monitorKind(health, 'monitor-limits') && monitor ? {limits: monitor.limits, notes: safetyNotes(monitor.limits), note: safetyNote, busy: busyNow()} : null,
+    ptpTimestamps: operatorRole(role) && health?.clock?.timestamps?.changeable ? {...health.clock.timestamps, note: ptpTsNote, busy: busyNow()} : null,
     canApply: Boolean(health) && choices.available, applyReason: health && !choices.available ? (choices.reason || 'This device cannot switch presets.') : '',
     outage: terms().outage, presetRows: rowsNow(), editing: draftStoreName,
     applyLine: applyLine(status), applySteps: (current?.steps || []).map(step => ({ok: step.ok, detail: step.detail, label: applyStepLabel(step.name, current.stack || terms().stack)})),
@@ -873,10 +874,10 @@ function renderLive() {
     const S = viewState(), view = $('#view');
     const selection = document.getSelection();
     if (selection && !selection.isCollapsed && view.contains(selection.anchorNode)) return;
-    const actions = actionsPanel(S), safety = safetyPanel(S);
-    // The Actions and Level safety panels come and go with the device's lists: a redraw puts them in or takes them out.
-    if (Boolean(actions) !== Boolean(view.querySelector('#actions-panel')) || Boolean(safety) !== Boolean(view.querySelector('#safety-panel'))) { if (!view.contains(document.activeElement)) render(); return; }
-    const panels = [['#device-panel', devicePanel(S)], ...(safety ? [['#safety-panel', safety]] : []), ...(actions ? [['#actions-panel', actions]] : []), ['#presets-panel', presetsPanel(S)], ...(health ? [['#change-panel', lastChangePanel(S)]] : [])];
+    const actions = actionsPanel(S), safety = safetyPanel(S), ptpTs = clockTimestampsPanel(S);
+    // The Actions, Level safety and Clock timestamps panels come and go with the device's lists: a redraw puts them in or takes them out.
+    if (Boolean(actions) !== Boolean(view.querySelector('#actions-panel')) || Boolean(safety) !== Boolean(view.querySelector('#safety-panel')) || Boolean(ptpTs) !== Boolean(view.querySelector('#clock-timestamps-panel'))) { if (!view.contains(document.activeElement)) render(); return; }
+    const panels = [['#device-panel', devicePanel(S)], ...(safety ? [['#safety-panel', safety]] : []), ...(ptpTs ? [['#clock-timestamps-panel', ptpTs]] : []), ...(actions ? [['#actions-panel', actions]] : []), ['#presets-panel', presetsPanel(S)], ...(health ? [['#change-panel', lastChangePanel(S)]] : [])];
     for (const [id, html] of panels) {
       const node = view.querySelector(id);
       if (!node) { if (!view.contains(document.activeElement)) render(); return; }
@@ -1040,6 +1041,32 @@ async function storeReference(c, levelDb, note) {
   } catch (e) { toast(`The reference was not stored: ${e.message}`); }
   applyBusy = false;
   await refreshMonitor();
+}
+
+/** PTP timestamping mode (software | auto | hardware): restarts the clock and audio. */
+async function changePtpTimestamps(mode) {
+  if (!operatorRole(role)) return;
+  const ts = health?.clock?.timestamps;
+  if (!ts?.changeable || ts.mode === mode) return;
+  if (mode === 'hardware' && !ts.hardwareAvailable) return;
+  const labels = {software: 'Software', auto: 'Auto', hardware: 'Hardware'};
+  const drop = effectiveLive()?.previewing ? ' Changes you have not kept will be dropped.' : '';
+  const ok = await ask({
+    title: `Switch clock timestamps to ${labels[mode] || mode}?`,
+    text: `The clock service and audio service restart on the same preset: ${terms().outage}.${drop}`,
+    ok: `Use ${labels[mode] || mode}`,
+  });
+  if (!ok) return;
+  applyBusy = true; ptpTsNote = {text: `Switching to ${labels[mode] || mode}…`, tone: 'busy'}; render();
+  try {
+    const result = await requestPtpTimestamps(mode);
+    await followApply(result.id);
+    ptpTsNote = {text: `Clock timestamps set to ${labels[mode] || mode}.`, tone: 'ok'};
+    toast(ptpTsNote.text);
+  } catch (e) { ptpTsNote = {text: `Not changed: ${e.message}`, tone: 'bad'}; toast(ptpTsNote.text); }
+  applyBusy = false;
+  await pollHealth();
+  render();
 }
 
 /** Level safety, root's: a request to the applier, followed to its receipt. */
@@ -1484,6 +1511,7 @@ function act(name, v, i) {
     case 'sys-action': runAction(v); return;
     case 'sf-start': if (monitor && monitor.limits.start !== v) changeLimits({start: v}); return;
     case 'sf-lock': if (monitor) changeLimits({lock: !monitor.limits.lock}); return;
+    case 'ptp-ts': changePtpTimestamps(v); return;
     case 'preset-run': { const [kind, target] = v.split(';'); runPreset(kind, target); return; }
     case 'preset-open': openPreset(v); return;
     case 'preset-rename': renamePreset(v); return;

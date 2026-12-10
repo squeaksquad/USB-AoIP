@@ -61,7 +61,7 @@ KEEPALIVE_TARGETS DEVICE_NAME USB_MANUFACTURER USB_SERIAL USB_VID USB_PID USB_UD
 DANTE_RATES DANTE_DEVICE_ID DANTE_STATE_ID KERNEL_PIN"
 # Keys added after the first release of this file: absent from an older
 # install.conf they take these values, which are the behaviour it had.
-optional_keys="WEB_BIND= WEB_TLS=off WEB_TLS_CERT= WEB_TLS_KEY= PTP_SANDBOX=0 PTP_STATE=0 MONITOR_OPEN=0"
+optional_keys="WEB_BIND= WEB_TLS=off WEB_TLS_CERT= WEB_TLS_KEY= PTP_TIMESTAMPS=software PTP_SANDBOX=0 PTP_STATE=0 MONITOR_OPEN=0"
 optional_names=$(for k in $optional_keys; do printf '%s ' "${k%%=*}"; done)
 clock_dir=/run/usb16x16-statime
 clock_state_file=/run/usb16x16-clock/port-state
@@ -90,6 +90,7 @@ check_key() {
     WEB_BIND)          [[ -z $v || $v =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] ;;
     WEB_TLS)           [[ $v =~ ^(self-signed|provided|off)$ ]] ;;
     WEB_TLS_CERT|WEB_TLS_KEY) [[ -z $v || ( $v =~ ^/[A-Za-z0-9/_.-]+$ && $v != *..* ) ]] ;;
+    PTP_TIMESTAMPS)    [[ $v =~ ^(software|auto|hardware)$ ]] ;;
     PTP_SANDBOX|PTP_STATE|MONITOR_OPEN) [[ $v =~ ^[01]$ ]] ;;
     *) return 1 ;;
   esac
@@ -137,6 +138,18 @@ detect_device_id() {   # the audio port's MAC, then 0000
   echo "${mac}0000"
 }
 
+has_phc() {   # 0 if network interface $1 exposes a PTP hardware clock
+  local ethtool p
+  ethtool=$(command -v ethtool 2>/dev/null || true)
+  [ -n "$ethtool" ] || [ ! -x /usr/sbin/ethtool ] || ethtool=/usr/sbin/ethtool
+  if [ -n "$ethtool" ]; then
+    "$ethtool" -T "$1" 2>/dev/null | grep -Eq '^(PTP Hardware Clock|Hardware timestamp provider index):[[:space:]]*[0-9]+$' && return 0
+    return 1
+  fi
+  for p in "/sys/class/net/$1/ptp"/ptp* "/sys/class/net/$1/device/ptp"/ptp*; do [ -e "$p" ] && return 0; done
+  return 1
+}
+
 cmd_config() {
   need_root
   [ ! -e "$conf_file" ] || refuse "$conf_file exists; edit it, or remove it to detect again"
@@ -157,6 +170,7 @@ cmd_config() {
   load_conf
   say "wrote $conf_file:"
   grep -v '^#' "$conf_file" | grep -v '^$' | sed 's/^/    /'
+  has_phc "$audio" && say "$audio has a PTP hardware clock (set PTP_TIMESTAMPS=hardware or auto in $conf_file to use it)"
   say "check it (the audio port above all), then: sudo install/install.sh install"
 }
 
@@ -234,21 +248,34 @@ render() {
 
   # --- the network side
   # PTP_SANDBOX=1 (docs/INSTALL.md, "The clock service as an ordinary user"): Statime
-  # as the audio account with two capabilities, its socket out of /tmp. Off, these
-  # three files are exactly the accepted ones.
+  # as the audio account with minimal capabilities, its socket out of /tmp. Off, these
+  # three files are exactly the accepted ones. When combined with PTP_TIMESTAMPS=auto|hardware,
+  # add CAP_NET_ADMIN (SIOCSHWTSTAMP), CAP_SYS_TIME (PHC steering), DeviceAllow=char-ptp rw,
+  # and a udev rule so $OWNER_USER can open /dev/ptp*.
   local sock=/tmp/ptp-usrvclock ptp_unit=() ptp_toml=() ptp_asound=()
   if [ "$PTP_SANDBOX" = 1 ]; then
     sock=$clock_dir/ptp-usrvclock
+    local ptp_caps="CAP_NET_BIND_SERVICE CAP_NET_RAW"
+    local ptp_dev="PrivateDevices=yes"
+    if [ "$PTP_TIMESTAMPS" != software ]; then
+      ptp_caps="CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_NET_ADMIN CAP_SYS_TIME"
+      ptp_dev="DevicePolicy=closed\\
+DeviceAllow=char-ptp rw"
+      put 644 /etc/udev/rules.d/90-usb-aoip-ptp.rules <<EOF
+# Allow the sandboxed Statime account to open the NIC's PTP hardware clock.
+SUBSYSTEM=="ptp", GROUP="$OWNER_USER", MODE="0660"
+EOF
+    fi
     ptp_unit=(-e "s|^Type=simple\$|Type=simple\\
 User=$OWNER_USER\\
-AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_RAW\\
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW\\
+AmbientCapabilities=$ptp_caps\\
+CapabilityBoundingSet=$ptp_caps\\
 NoNewPrivileges=yes\\
 RuntimeDirectory=$(basename "$clock_dir")\\
 RuntimeDirectoryMode=0750\\
 ProtectSystem=strict\\
 ProtectHome=yes\\
-PrivateDevices=yes\\
+$ptp_dev\\
 ProtectKernelTunables=yes\\
 ProtectKernelModules=yes\\
 ProtectControlGroups=yes|")
@@ -257,6 +284,14 @@ usrvclock-path = \"$sock\"|")
     ptp_asound=(-e "s|^\\([[:space:]]*\\)BIND_IP \\(.*\\)\$|\\1BIND_IP \\2\\
 \\1CLOCK_PATH \"$sock\"|")
   fi
+  # PTP_TIMESTAMPS=software|auto|hardware (docs/INSTALL.md, "Hardware PTP timestamps"):
+  # maps to Statime's hardware-clock ("none", "auto", "required"). software leaves
+  # statime-first-run.toml byte for byte unchanged.
+  case "$PTP_TIMESTAMPS" in
+    software) ;;
+    auto)     ptp_toml+=(-e 's|^hardware-clock = "none"$|hardware-clock = "auto"|') ;;
+    hardware) ptp_toml+=(-e 's|^hardware-clock = "none"$|hardware-clock = "required"|') ;;
+  esac
   # PTP_STATE=1 (docs/INSTALL.md, "Showing whether the clock has a leader"): a
   # Statime built with dante/patches/statime/0001 is told where to publish its
   # port state; the directory comes from tmpfiles.d, so it is there before any start.
@@ -675,6 +710,9 @@ cmd_install() {
   apt-get update -q
   # shellcheck disable=SC2086
   apt-get install -y -q $packages
+  if [ "$PTP_TIMESTAMPS" = hardware ] && ! has_phc "$AUDIO_IF"; then
+    refuse "PTP_TIMESTAMPS=hardware: $AUDIO_IF has no PTP hardware clock (set PTP_TIMESTAMPS=auto or software)"
+  fi
   ensure_kernel
   ensure_udc
   ensure_users
@@ -702,6 +740,13 @@ cmd_install() {
   setup_audio_if
   setup_tls
   [ ! -e /etc/tmpfiles.d/usb-aoip-clock.conf ] || systemd-tmpfiles --create /etc/tmpfiles.d/usb-aoip-clock.conf
+  if [ "$PTP_SANDBOX" = 1 ] && [ "$PTP_TIMESTAMPS" != software ]; then
+    udevadm control --reload-rules 2>/dev/null || true
+    udevadm trigger --subsystem-match=ptp 2>/dev/null || true
+  elif [ -e /etc/udev/rules.d/90-usb-aoip-ptp.rules ]; then
+    rm -f /etc/udev/rules.d/90-usb-aoip-ptp.rules
+    udevadm control --reload-rules 2>/dev/null || true
+  fi
   sysctl -q -p /etc/sysctl.d/90-usb16x16-compaction.conf
   systemctl reload NetworkManager 2>/dev/null || true
   systemctl daemon-reload
@@ -763,6 +808,7 @@ cmd_status() {
   [ "$bad" = 0 ] && say "every installed file is as installed"
   echo "  kernel   $(uname -r) (pin $KERNEL_PIN)$([ "$(uname -r)" = "$KERNEL_PIN" ] || echo '  NOT THE PINNED KERNEL')"
   echo "  modules  usb_f_uac2 from $(modinfo -F filename usb_f_uac2 2>/dev/null || echo '?')"
+  echo "  ptp      timestamps=$PTP_TIMESTAMPS ($AUDIO_IF $(has_phc "$AUDIO_IF" && echo 'has PHC' || echo 'no PHC'))"
   [ -e "/sys/class/udc/$USB_UDC" ] && echo "  udc      $USB_UDC present" || { echo "  udc      $USB_UDC MISSING"; bad=1; }
   for u in usb-16x16.service usb16x16-statime.service usb16x16-dante.service usb16x16-dante-rate.path usb16x16-apply.path usb16x16-web.service; do
     printf '  %-28s %s, %s\n' "$u" "$(systemctl is-active "$u" 2>/dev/null || true)" "$(systemctl is-enabled "$u" 2>/dev/null || true)"
@@ -798,6 +844,7 @@ cmd_uninstall() {
   rm -f /etc/sysctl.d/90-usb16x16-compaction.conf; sysctl -q vm.compact_unevictable_allowed=1 2>/dev/null || true
   apt-mark unhold "linux-image-$KERNEL_PIN" "linux-headers-$KERNEL_PIN" >/dev/null 2>&1 || true
   systemctl daemon-reload
+  udevadm control --reload-rules 2>/dev/null || true
   systemctl reload NetworkManager 2>/dev/null || true
   if [ "$purge" = 1 ]; then
     rm -rf /etc/usb16x16 /var/lib/usb16x16-dante "$WORK_DIR" "$state" /etc/usb-aoip /var/cache/usb-aoip-uac2 /var/spool/usb-aoip "$apply_state" \
@@ -847,6 +894,10 @@ cmd_adopt() {
     echo "DANTE_RATES=$(val 's/^[[:space:]]*SUPPORTED_SAMPLE_RATES "\(.*\)"/\1/p' "$inferno")"
     echo "DANTE_DEVICE_ID=$(val 's/^[[:space:]]*DEVICE_ID "\(.*\)"/\1/p' "$inferno")"
     echo "DANTE_STATE_ID=$(val 's/^[[:space:]]*STATE_ID "\(.*\)"/\1/p' "$inferno")"
+    case "$(val 's/^hardware-clock = "\(.*\)"/\1/p' "$dante_etc/statime.toml")" in
+      auto)     echo "PTP_TIMESTAMPS=auto" ;;
+      required) echo "PTP_TIMESTAMPS=hardware" ;;
+    esac
     echo "KERNEL_PIN=$(uname -r)"
   } > "$conf_file.new"
   ( load_conf "$conf_file.new" ) || { say "what was read is in $conf_file.new; nothing else was written"; exit 2; }

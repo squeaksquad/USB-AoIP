@@ -176,7 +176,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "1.11.0"
+VERSION = "1.12.0"
 
 INBOX_DIR = Path(os.environ.get("USB16X16_APPLY_INBOX", "/var/spool/usb-aoip/inbox"))
 STATE_DIR = Path(os.environ.get("USB16X16_APPLY_STATE", "/var/lib/usb16x16-apply"))
@@ -236,8 +236,8 @@ TERMINAL = {"done", "rolled-back", "failed", "refused"}
 # the state directory, which the Dante owner polls and enforces.
 MONITOR_KINDS = ("monitor-limits", "monitor-reference")
 # The page's System actions (1.10.0): envelope checks only, like "shutdown";
-# and the monitor's two kinds (1.11.0), which take their own few fields.
-SYSTEM_KINDS = ("reboot", "restart-audio", "restart-clock", "bundle", "password", *MONITOR_KINDS)
+# the monitor's two kinds (1.11.0); and PTP timestamp mode (1.12.0).
+SYSTEM_KINDS = ("reboot", "restart-audio", "restart-clock", "ptp-timestamps", "bundle", "password", *MONITOR_KINDS)
 # What a drain may take more of in the same run: nothing here restarts or stops audio.
 NO_RESTART_KINDS = ("live", "commit", "bundle", "password", *MONITOR_KINDS)
 MONITOR_LIMITS_NAME = "monitor-limits"
@@ -251,8 +251,13 @@ MONITOR_NOTE = re.compile(_TEXT + r"{0,64}")
 MONITOR_MAX = (-30.0, 0.0)
 MONITOR_LEVEL = (-60.0, 0.0)
 MONITOR_START_RULES = ("last", "reference", "fixed")
-# modinfo for the support bundle: the unit's PATH may not hold sbin.
+# modinfo and ethtool: the unit's PATH may not hold sbin.
 MODINFO = ("/usr/sbin/modinfo", "/sbin/modinfo", "modinfo")
+ETHTOOL = ("/usr/sbin/ethtool", "/sbin/ethtool", "ethtool")
+# PTP packet timestamping mode (1.12.0): maps the mode name to Statime's
+# hardware-clock value in statime.toml.
+PTP_TIMESTAMP_MODES = {"software": "none", "auto": "auto", "hardware": "required"}
+PTP_HW_TO_MODE = {value: key for key, value in PTP_TIMESTAMP_MODES.items()}
 # The web service's logins (ACCESS.md): root's, readable by the web account's
 # group. "password" replaces one user's line in it; nothing else here reads it.
 WEB_AUTH = Path(os.environ.get("USB16X16_WEB_AUTH", "/etc/usb-aoip/web-auth"))
@@ -341,7 +346,7 @@ def clamp_text(value):
 
 def request_record(request: dict, keys: tuple) -> dict:
     """The request as a receipt records it; the free-text fields clamped."""
-    return {k: clamp_text(request.get(k)) if k in ("kind", "requestedBy", "from", "user", "set", "start", "note")
+    return {k: clamp_text(request.get(k)) if k in ("kind", "requestedBy", "from", "user", "set", "start", "note", "mode")
             else request.get(k) for k in keys}
 
 
@@ -1880,7 +1885,7 @@ class Applier:
             "kind": kind,
             "request": request_record(request, ("kind", "profile", "expectedProfile", "requestedAt", "requestedBy",
                                                 "name", "slug", "artifactSha256", "expectedLiveSha256", "revert",
-                                                "user", "maxDb", "start", "startDb", "lock", "set", "levelDb", "note")),
+                                                "user", "maxDb", "start", "startDb", "lock", "set", "levelDb", "note", "mode")),
             "startedAt": utc(self.runner.now()),
             "steps": [],
             "previousProfile": None,
@@ -2002,6 +2007,8 @@ class Applier:
             return self.restart_audio()
         if kind == "restart-clock":
             return self.restart_clock()
+        if kind == "ptp-timestamps":
+            return self.ptp_timestamps(request)
         if kind == "bundle":
             return self.bundle()
         if kind in MONITOR_KINDS:
@@ -2052,6 +2059,9 @@ class Applier:
         return self.finish("done")
 
     def restart_clock(self) -> dict:
+        raise Refused("this stack has no separate clock service")
+
+    def ptp_timestamps(self, request: dict) -> dict:
         raise Refused("this stack has no separate clock service")
 
     # -- password
@@ -2337,8 +2347,13 @@ class Applier:
         """--check for the System kinds: what can be judged without acting."""
         self.validate_envelope(request)
         kind = request.get("kind")
-        if kind == "restart-clock" and self.STACK != "dante":
+        if kind in ("restart-clock", "ptp-timestamps") and self.STACK != "dante":
             raise Refused("this stack has no separate clock service")
+        if kind == "ptp-timestamps":
+            mode = request.get("mode")
+            if mode not in PTP_TIMESTAMP_MODES:
+                raise Refused(f"mode must be one of {', '.join(PTP_TIMESTAMP_MODES)}")
+            return f"would switch PTP timestamps to {mode}"
         if kind == "password":
             user = request.get("user")
             if not isinstance(user, str) or not LOGIN_USER.fullmatch(user):
@@ -2456,6 +2471,7 @@ RATE_SOURCES = ("dante", "usb", "page")
 # The clock (restart-clock) and what a support bundle reads on this stack.
 STATIME_UNIT = "usb16x16-statime.service"
 DANTE_STATIME = Path(os.environ.get("USB16X16_DANTE_STATIME", "/usr/local/libexec/usb16x16-dante/statime"))
+DANTE_STATIME_CONF = Path(os.environ.get("USB16X16_STATIME_CONF", "/etc/usb16x16/dante/statime.toml"))
 DANTE_PLUGIN = Path(os.environ.get("USB16X16_DANTE_PLUGIN",
                                    "/usr/local/lib/usb16x16-dante/alsa-plugins/libasound_module_pcm_inferno.so"))
 DANTE_TRANSPORT_CONF = Path(os.environ.get("USB16X16_DANTE_TRANSPORT", "/etc/usb16x16/dante/transport.conf"))
@@ -2521,6 +2537,45 @@ def with_inferno_rate(text: str, rate: int) -> str:
     if count != 1:
         raise Refused(f"{DANTE_INFERNO_CONF}: expected one SAMPLE_RATE line, found {count}")
     return new
+
+
+def parse_statime_timestamps(text: str) -> tuple[str | None, str | None]:
+    """(interface, mode) from statime.toml, where mode is software|auto|hardware
+    (or None if hardware-clock is missing or unknown)."""
+    iface_m = re.search(r'(?m)^\s*interface\s*=\s*"([A-Za-z0-9_.-]{1,15})"\s*$', text)
+    hw_m = re.search(r'(?m)^\s*hardware-clock\s*=\s*"([^"]+)"\s*$', text)
+    iface = iface_m.group(1) if iface_m else None
+    mode = PTP_HW_TO_MODE.get(hw_m.group(1)) if hw_m else None
+    return iface, mode
+
+
+def with_statime_timestamps(text: str, mode: str) -> str:
+    """The same statime.toml with hardware-clock changed and nothing else."""
+    hw_value = PTP_TIMESTAMP_MODES[mode]
+    new, count = re.subn(r'(?m)^(\s*hardware-clock\s*=\s*")[^"]+("\s*)$',
+                         lambda m: f"{m.group(1)}{hw_value}{m.group(2)}", text)
+    if count != 1:
+        raise Refused(f"{DANTE_STATIME_CONF}: expected one hardware-clock line, found {count}")
+    return new
+
+
+def interface_has_phc(iface: str, runner: Runner) -> bool:
+    """Whether `iface` exposes an IEEE 1588 PTP hardware clock."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", iface):
+        return False
+    for program in ETHTOOL:
+        if program.startswith("/") and not os.access(program, os.X_OK):
+            continue
+        code, out = runner.run([program, "-T", iface], timeout=10)
+        if code == 0:
+            return bool(re.search(r"(?m)^(PTP Hardware Clock|Hardware timestamp provider index):\s*[0-9]+\s*$", out))
+    for base in (Path(f"/sys/class/net/{iface}/ptp"), Path(f"/sys/class/net/{iface}/device/ptp")):
+        try:
+            if any(p.name.startswith("ptp") for p in base.iterdir()):
+                return True
+        except OSError:
+            pass
+    return False
 
 
 def parse_rate_request(text: str) -> dict:
@@ -3306,6 +3361,77 @@ class DanteApplier(Applier):
                                f"waiting up to {self.start_timeout:.0f} s for the owner to run both streams")
         return self.verified(target)
 
+    def has_phc(self, iface: str) -> bool:
+        return interface_has_phc(iface, self.runner)
+
+    def _restart_and_verify_clock(self, target: dict) -> str | None:
+        """Restart Statime, wait for Statime and Dante, and verify the endpoint.
+        Returns None on success or an error string."""
+        before = self.invocation()
+        self.step("restarting-clock", f"systemctl restart {STATIME_UNIT}")
+        code, out = self.runner.run(["systemctl", "restart", STATIME_UNIT], timeout=90)
+        if code != 0:
+            return f"clock restart failed: {out.strip()[:200]}"
+        deadline = self.runner.now() + self.start_timeout
+        while (clock := self.clock_state()) != "active":
+            if clock == "failed" or self.runner.now() >= deadline:
+                return f"{STATIME_UNIT} is {clock} after the restart"
+            self.runner.sleep(self.poll)
+        while (unit := self.unit_state()) != "active":
+            if unit == "failed" or self.runner.now() >= deadline:
+                return f"{DANTE_UNIT} is {unit} after the clock restart"
+            self.runner.sleep(self.poll)
+        after = self.invocation()
+        self.state["endpointRestarted"] = bool(after) and after != before
+        self.step("verifying", f"{DANTE_UNIT} {'restarted with the clock' if self.state['endpointRestarted'] else 'kept its start'}; "
+                               f"waiting up to {self.start_timeout:.0f} s for the owner to run both streams")
+        reason = self.verify(target)
+        self.record_start_lines(target["name"])
+        return reason
+
+    def ptp_timestamps(self, request: dict) -> dict:
+        """Switch Statime's hardware-clock mode in statime.toml (software|auto|hardware),
+        restart Statime (which restarts Dante via PartOf=), verify, and roll back
+        statime.toml if the clock or endpoint fails to come up."""
+        mode = request.get("mode")
+        if mode not in PTP_TIMESTAMP_MODES:
+            raise Refused(f"mode must be one of {', '.join(PTP_TIMESTAMP_MODES)}")
+        old_text = read_text(DANTE_STATIME_CONF)
+        if old_text is None:
+            raise Refused(f"{DANTE_STATIME_CONF} could not be read")
+        iface, current = parse_statime_timestamps(old_text)
+        if current == mode:
+            raise Refused(f"PTP timestamps are already set to {mode}")
+        if mode == "hardware":
+            if not iface or not self.has_phc(iface):
+                raise Refused(f"{iface or 'the audio interface'} has no PTP hardware clock")
+        new_text = with_statime_timestamps(old_text, mode)
+        target = self.restart_target(self.conf())
+        self.check_settled()
+        clock = self.clock_state()
+        if clock not in ("active", "inactive", "failed"):
+            raise Refused(f"{STATIME_UNIT} is {clock}; retry when it has settled")
+        self.state["previousProfile"] = self.state["profile"] = target["name"]
+        self.state["ptpTimestamps"] = {"previous": current, "mode": mode, "interface": iface}
+        self.step("validating", f"PTP timestamps {current or 'unknown'} -> {mode} ({PTP_TIMESTAMP_MODES[mode]}) on {iface or '?'}")
+        self.step("writing-clock", f"{DANTE_STATIME_CONF}: hardware-clock = \"{PTP_TIMESTAMP_MODES[mode]}\"")
+        try:
+            write_bytes_atomic(DANTE_STATIME_CONF, new_text.encode("utf-8"), 0o644)
+        except OSError as error:
+            return self.failed_at("writing-clock", f"{DANTE_STATIME_CONF} could not be written ({error.strerror or 'error'})")
+        reason = self._restart_and_verify_clock(target)
+        if reason is None:
+            return self.finish("done")
+        self.step("rolling-back", f"{reason}; returning {DANTE_STATIME_CONF} to {current or 'previous'}", ok=False)
+        try:
+            write_bytes_atomic(DANTE_STATIME_CONF, old_text.encode("utf-8"), 0o644)
+        except OSError as error:
+            return self.finish("failed", f"{reason}; rollback write failed: {error.strerror or 'error'}")
+        rb_reason = self._restart_and_verify_clock(target)
+        if rb_reason is None:
+            return self.finish("rolled-back", reason)
+        return self.finish("failed", f"{reason}; rollback also failed: {rb_reason}")
+
     def bundle_units(self) -> tuple:
         return ("usb16x16-dante", "usb16x16-statime", "usb16x16-dante-startcheck", "usb16x16-dante-rate",
                 "usb16x16-apply", "usb16x16-web", "usb-16x16")
@@ -3314,7 +3440,8 @@ class DanteApplier(Applier):
         return [APPLY_BINARY, WEB_BINARY, DANTE_OWNER, Path(DANTE_START), DANTE_PLUGIN, DANTE_STATIME]
 
     def bundle_configs(self) -> dict[str, Path]:
-        return {path.name: path for path in (self.conf_path, DANTE_TRANSPORT_CONF, DANTE_INFERNO_CONF, DANTE_STARTCHECK_CONF)}
+        return {path.name: path for path in (self.conf_path, DANTE_TRANSPORT_CONF, DANTE_INFERNO_CONF,
+                                             DANTE_STARTCHECK_CONF, DANTE_STATIME_CONF)}
 
     def bundle_running(self) -> dict:
         try:

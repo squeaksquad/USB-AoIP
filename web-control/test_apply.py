@@ -705,6 +705,13 @@ class SystemTests(unittest.TestCase):
         with self.assertRaises(apply_module.Refused):
             self.applier.check_system(self.env.request(kind="restart-clock"))
 
+    def test_ptp_timestamps_is_refused(self):
+        result = self.applier.apply(self.env.request(kind="ptp-timestamps", mode="hardware"))
+        self.assertEqual(result["state"], "refused")
+        self.assertIn("no separate clock service", result["error"])
+        with self.assertRaises(apply_module.Refused):
+            self.applier.check_system(self.env.request(kind="ptp-timestamps", mode="hardware"))
+
     def test_password(self):
         stored = "pbkdf2_sha256$600000$" + "C" * 22 + "==$" + "D" * 43 + "="
         result = self.applier.apply(self.env.request(kind="password", user="bryan", hash=stored))

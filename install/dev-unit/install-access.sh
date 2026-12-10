@@ -8,11 +8,13 @@
 # `rollback` puts all of it back.
 #
 # What it replaces (docs/web/ACCESS.md says why):
-#   /usr/local/bin/usb16x16-web             1.6.0 6b98e7cf -> the bundle's, 1.10.0 (or from an
+#   /usr/local/bin/usb16x16-web             1.6.0 6b98e7cf -> the bundle's, 1.11.0 (or from an
 #                                           earlier bundle's: 1.7.0 e7f6ba5a, 1.7.1 d6f6d1ab,
-#                                           1.7.2 5b374f74, 1.8.0 956c8569, 1.9.0 51877ce9)
-#   /usr/local/bin/usb16x16-apply           1.8.0 347a7062 -> the bundle's, 1.11.0 (or from an
-#                                           earlier bundle's: 1.9.0 32b13a72, 1.10.0 d8a97b2c)
+#                                           1.7.2 5b374f74, 1.8.0 956c8569, 1.9.0 51877ce9,
+#                                           1.10.0 63b8a922)
+#   /usr/local/bin/usb16x16-apply           1.8.0 347a7062 -> the bundle's, 1.12.0 (or from an
+#                                           earlier bundle's: 1.9.0 32b13a72, 1.10.0 d8a97b2c,
+#                                           1.11.0 e8468870)
 #                                           A unit already on the bundle's own files needs no
 #                                           entry here: files that are the bundle's count as
 #                                           installed, and a bundle with a newer page then
@@ -77,8 +79,8 @@ manifest_sha256=@MANIFEST@
 # bundle file | installed path | mode | the hash the old chain left | hashes of earlier bundles
 # A unit already on an earlier bundle is updated in place: its kept copies (the old
 # chain's files) stay as they are, so `rollback` still goes all the way back.
-files="bin/usb16x16-web|$root/usr/local/bin/usb16x16-web|755|6b98e7cfc171fb9c41d113dcdd1ad015f19b649b9289626a8e25cf4d4db71f8c|e7f6ba5a19922f75aef1669fa0afc5ec6217a44e7f1b4b62d10e54c3b71d4bec d6f6d1ab9ea7626adb052749d8a6e79950a014310a865d864483af5eee0375db 5b374f746f2e2a22e2a96203be9fb9a77bd8ebef9f275daee47bd20c1725c6b4 956c8569ceafebe89acdbac857b46f278ea1792da8c49e17c22b071d866c9ee3 51877ce959fac004d770dd62ca04e0b2eac36b7a8da0023bf3f6e71bc811ff59
-bin/usb16x16-apply|$root/usr/local/bin/usb16x16-apply|755|347a70621f3c6bb9c10092f42ac52a0d280a756b14ba9c9f71175e7a3b28f3eb|32b13a72de79ff687891c312c69d987e055a6a0f6d79eb44b3fdb9893f681bb5 d8a97b2c90a0f76e0a1491e433d7d9844759c9a5f24823b4194fdbdad4547c85
+files="bin/usb16x16-web|$root/usr/local/bin/usb16x16-web|755|6b98e7cfc171fb9c41d113dcdd1ad015f19b649b9289626a8e25cf4d4db71f8c|e7f6ba5a19922f75aef1669fa0afc5ec6217a44e7f1b4b62d10e54c3b71d4bec d6f6d1ab9ea7626adb052749d8a6e79950a014310a865d864483af5eee0375db 5b374f746f2e2a22e2a96203be9fb9a77bd8ebef9f275daee47bd20c1725c6b4 956c8569ceafebe89acdbac857b46f278ea1792da8c49e17c22b071d866c9ee3 51877ce959fac004d770dd62ca04e0b2eac36b7a8da0023bf3f6e71bc811ff59 63b8a922c8e7b263b29e5e22bcab78f35c51dfdb7cbafcd6a6bc8880818b8d80
+bin/usb16x16-apply|$root/usr/local/bin/usb16x16-apply|755|347a70621f3c6bb9c10092f42ac52a0d280a756b14ba9c9f71175e7a3b28f3eb|32b13a72de79ff687891c312c69d987e055a6a0f6d79eb44b3fdb9893f681bb5 d8a97b2c90a0f76e0a1491e433d7d9844759c9a5f24823b4194fdbdad4547c85 e84688707d1d4b667b00df15a31340ef0f283317ad040ec45e18569862581910
 units/usb16x16-web.service|$units/usb16x16-web.service|644|f7c7d48cab8b12b9b7ed9f5a920efc497e9874760cc9434c979c25ee68b59761|c908894d3bf1a00b7201eec60ed372f004b0b02fdf1e015c6350584e7c875ca2
 units/usb16x16-apply.path|$units/usb16x16-apply.path|644|6d53b053014a3cb7203de36f9e7472d370ccced6aee2c1d9a6d309b2d35bec61
 units/usb16x16-apply.service|$units/usb16x16-apply.service|644|23cb5b2e371fa47af288f4f4867bd4c4b55b9f0d2133ea08ed864a97697f9dd2"

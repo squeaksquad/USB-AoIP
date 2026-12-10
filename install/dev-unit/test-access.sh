@@ -145,7 +145,7 @@ grep -q 'usb16x16-apply  *earlier bundle (32b13a72)' "$tmp/status.s" || bad "act
 run install > "$tmp/actions.out" 2>&1 || bad "actions: install over web 1.7.2 and applier 1.9.0 failed: $(tail -2 "$tmp/actions.out")"
 [ "$(sha "$root/usr/local/bin/usb16x16-web")" = "$(new_of bin/usb16x16-web)" ] || bad "actions: the web service is not the new one"
 [ "$(sha "$root/usr/local/bin/usb16x16-apply")" = "$(new_of bin/usb16x16-apply)" ] || bad "actions: the applier is not the new one"
-grep -q '^VERSION = "1.11.0"' "$root/usr/local/bin/usb16x16-apply" || bad "actions: the installed applier is not 1.11.0"
+grep -q '^VERSION = "1.12.0"' "$root/usr/local/bin/usb16x16-apply" || bad "actions: the installed applier is not 1.12.0"
 cmp -s "$root$work/web-ui/actions.mjs" "$repo/web-ui/actions.mjs" || bad "actions: actions.mjs is not in the page"
 ( cd "$tmp/bundle/web-ui" && find . -type f ) | while read -r f; do cmp -s "$tmp/bundle/web-ui/$f" "$root$work/web-ui/$f" || exit 1; done || bad "actions: not every page file is the bundle's"
 [ "$(sha "$root/usr/local/bin/usb16x16-web.pre-access" | cut -c1-8)" = 6b98e7cf ] || bad "actions: the kept web service is not the old chain's 6b98e7cf"
@@ -183,7 +183,7 @@ run install > "$tmp/monitor.out" 2>&1 || bad "monitor: install over web 1.8.0 an
 [ "$(sha "$root/usr/local/bin/usb16x16-web")" = "$(new_of bin/usb16x16-web)" ] || bad "monitor: the web service is not the new one"
 [ "$(sha "$root/usr/local/bin/usb16x16-apply")" = "$(new_of bin/usb16x16-apply)" ] || bad "monitor: the applier is not the new one"
 [ "$(sha "$root/etc/systemd/system/usb16x16-web.service")" = "$(new_of units/usb16x16-web.service)" ] || bad "monitor: the web unit is not the new one"
-grep -q '^VERSION = "1.11.0"' "$root/usr/local/bin/usb16x16-apply" || bad "monitor: the installed applier is not 1.11.0"
+grep -q '^VERSION = "1.12.0"' "$root/usr/local/bin/usb16x16-apply" || bad "monitor: the installed applier is not 1.12.0"
 grep -q '^RuntimeDirectory=usb-aoip-monitor$' "$root/etc/systemd/system/usb16x16-web.service" || bad "monitor: the web unit makes no monitor directory"
 ( cd "$tmp/bundle/web-ui" && find . -type f ) | while read -r f; do cmp -s "$tmp/bundle/web-ui/$f" "$root$work/web-ui/$f" || exit 1; done || bad "monitor: not every page file is the bundle's"
 [ "$(sha "$root/usr/local/bin/usb16x16-web.pre-access" | cut -c1-8)" = 6b98e7cf ] || bad "monitor: the kept web service is not the old chain's 6b98e7cf"
@@ -207,8 +207,9 @@ fresh_root o
 run install >/dev/null 2>&1 || bad "open: the first install failed"
 prev=94fc74a
 git -C "$repo" show $prev:web-control/usb16x16-web > "$root/usr/local/bin/usb16x16-web"
+git -C "$repo" show $prev:web-control/usb16x16-apply > "$root/usr/local/bin/usb16x16-apply"
 [ "$(sha "$root/usr/local/bin/usb16x16-web" | cut -c1-8)" = 51877ce9 ] || bad "open: $prev's web service is not 51877ce9"
-cmp -s <(git -C "$repo" show $prev:web-control/usb16x16-apply) "$root/usr/local/bin/usb16x16-apply" || bad "open: $prev's applier is not the bundle's"
+[ "$(sha "$root/usr/local/bin/usb16x16-apply" | cut -c1-8)" = e8468870 ] || bad "open: $prev's applier is not e8468870"
 cmp -s <(git -C "$repo" show $prev:web-control/usb16x16-web.service) "$root/etc/systemd/system/usb16x16-web.service" || bad "open: $prev's web unit is not the bundle's"
 rm -rf "$root$work/web-ui"; mkdir -p "$root$work/web-ui/compiler"
 git -C "$repo" archive $prev web-ui | tar -x -C "$root$work" --exclude='*.test.mjs' --exclude=README.md --exclude=stage-page.sh
@@ -216,16 +217,18 @@ for f in compile bridge-artifact coefficients; do rm -f "$root$work/web-ui/compi
 [ -e "$root$work/web-ui/role.mjs" ] && bad "open: the earlier page already has role.mjs; the case tests nothing"
 printf '# Written by hand: the Control Room without a login.\nUSB_AOIP_WEB_ARGS=--open-monitor\n' > "$root/etc/usb-aoip/web.env"
 env_before=$(sha "$root/etc/usb-aoip/web.env")
-apply_before=$(sha "$root/usr/local/bin/usb16x16-apply"); unit_before=$(sha "$root/etc/systemd/system/usb16x16-web.service")
+unit_before=$(sha "$root/etc/systemd/system/usb16x16-web.service")
 run status > "$tmp/status.o" 2>&1
 grep -q 'usb16x16-web  *earlier bundle (51877ce9)' "$tmp/status.o" || bad "open: status does not call web 1.9.0 an earlier bundle: $(grep 'bin/usb16x16-web' "$tmp/status.o" | head -1)"
+grep -q 'usb16x16-apply  *earlier bundle (e8468870)' "$tmp/status.o" || bad "open: status does not call applier 1.11.0 an earlier bundle: $(grep 'bin/usb16x16-apply' "$tmp/status.o" | head -1)"
 : > "$tmp/systemctl.log"
 run install > "$tmp/open.out" 2>&1 || bad "open: install over web 1.9.0 failed: $(tail -2 "$tmp/open.out")"
 grep -q 'already installed' "$tmp/open.out" && bad "open: a newer web service and page were called already installed"
 [ "$(sha "$root/usr/local/bin/usb16x16-web")" = "$(new_of bin/usb16x16-web)" ] || bad "open: the web service is not the new one"
-grep -q '^VERSION = "1.10.0"' "$root/usr/local/bin/usb16x16-web" || bad "open: the installed web service is not 1.10.0"
+[ "$(sha "$root/usr/local/bin/usb16x16-apply")" = "$(new_of bin/usb16x16-apply)" ] || bad "open: the applier is not the new one"
+grep -q '^VERSION = "1.11.0"' "$root/usr/local/bin/usb16x16-web" || bad "open: the installed web service is not 1.11.0"
+grep -q '^VERSION = "1.12.0"' "$root/usr/local/bin/usb16x16-apply" || bad "open: the installed applier is not 1.12.0"
 grep -q -- '--open-monitor' "$root/usr/local/bin/usb16x16-web" || bad "open: the installed web service has no --open-monitor"
-[ "$(sha "$root/usr/local/bin/usb16x16-apply")" = "$apply_before" ] || bad "open: the applier changed"
 [ "$(sha "$root/etc/systemd/system/usb16x16-web.service")" = "$unit_before" ] || bad "open: the web unit changed"
 cmp -s "$root$work/web-ui/role.mjs" "$repo/web-ui/role.mjs" || bad "open: role.mjs is not in the page"
 ( cd "$tmp/bundle/web-ui" && find . -type f ) | while read -r f; do cmp -s "$tmp/bundle/web-ui/$f" "$root$work/web-ui/$f" || exit 1; done || bad "open: not every page file is the bundle's"

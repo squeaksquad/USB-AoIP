@@ -272,13 +272,14 @@ test('requestShutdown posts the confirm word and surfaces refusals', async () =>
   await assert.rejects(requestShutdown(null, async () => fail(503, {})), /503/);
 });
 
-import { requestReboot, requestRestartAudio, requestRestartClock, requestBundle, requestPassword, fetchSupportBundle } from './backend.mjs';
+import { requestReboot, requestRestartAudio, requestRestartClock, requestPtpTimestamps, requestBundle, requestPassword, fetchSupportBundle } from './backend.mjs';
 
 test('the five System actions post their path, body and the page header, and surface refusals', async () => {
   const cases = [
     [requestReboot, [], '/api/apply/reboot', {confirm: 'reboot'}],
     [requestRestartAudio, [], '/api/apply/restart-audio', {confirm: 'restart-audio'}],
     [requestRestartClock, [], '/api/apply/restart-clock', {confirm: 'restart-clock'}],
+    [requestPtpTimestamps, ['hardware'], '/api/apply/ptp-timestamps', {mode: 'hardware'}],
     [requestBundle, [], '/api/apply/bundle', {}],
     [requestPassword, ['a new pass phrase'], '/api/apply/password', {password: 'a new pass phrase'}],
   ];
@@ -321,6 +322,9 @@ test('applyLine reads the System actions\' receipts in their own words', () => {
   assert.equal(applyLine({current: {kind: 'restart-audio', state: 'failed', error: 'the owner did not start'}}), 'Restart audio failed: the owner did not start');
   assert.equal(applyLine({current: {kind: 'restart-clock', stack: 'dante', state: 'restarting-clock'}}), 'Restarting the clock service (restart clock service)…');
   assert.equal(applyLine({current: {kind: 'restart-clock', state: 'refused', error: 'this stack has no separate clock service'}}), 'Restart clock service: refused. This stack has no separate clock service');
+  assert.equal(applyLine({current: {kind: 'ptp-timestamps', stack: 'dante', state: 'writing-clock'}}), 'Writing the clock configuration (clock timestamps)…');
+  assert.equal(applyLine({current: {kind: 'ptp-timestamps', state: 'done', finishedAt: 'T', ptpTimestamps: {mode: 'hardware'}, request: {requestedBy: 'bryan'}}}), 'Clock timestamps set to hardware by bryan at T.');
+  assert.equal(applyLine({current: {kind: 'ptp-timestamps', state: 'rolled-back', ptpTimestamps: {previous: 'software', mode: 'hardware'}, error: 'clock failed'}}), 'Could not switch clock timestamps to hardware; rolled back to software. clock failed');
   assert.equal(applyLine({current: {kind: 'bundle', state: 'done', finishedAt: 'T', bundle: {file: 'abcdef12.json', bytes: 9}}}), 'Support bundle made at T (9 bytes).');
   assert.equal(applyLine({current: {kind: 'password', state: 'done', finishedAt: 'T', user: 'bryan', request: {requestedBy: 'bryan'}}}), 'Page password changed for bryan by bryan at T.');
   assert.doesNotMatch(applyLine({current: {kind: 'password', state: 'validating'}}), /undefined/);

@@ -15,7 +15,7 @@ import { routingView, crosspoint } from './view-routing.mjs';
 import { setsView } from './view-sets.mjs';
 import { bassView } from './view-bass.mjs';
 import { chooserView } from './view-chooser.mjs';
-import { systemView, actionsPanel, safetyPanel } from './view-system.mjs';
+import { systemView, actionsPanel, safetyPanel, clockTimestampsPanel } from './view-system.mjs';
 import { ACTION_KINDS } from './actions.mjs';
 import { reduceMonitor, monitorValues, controlRoom, setLabels, safetyNotes } from './monitor.mjs';
 import { controlRoomView, controlUnavailableView } from './view-control.mjs';
@@ -121,6 +121,13 @@ test('System: only what the device can do today', () => {
   assert.match(online, /Larger controls/);
   assert.match(online, /Last change to the device/);
   assert.doesNotMatch(systemView(state(createConfig(), {connected: true, canApply: true})), /id="actions-panel"/, 'an empty list: no panel');
+  assert.doesNotMatch(systemView(state(createConfig(), {connected: true, canApply: true})), /id="clock-timestamps-panel"/, 'no timestamps control: no panel');
+  const hw = clockTimestampsPanel(state(createConfig(), {connected: true, ptpTimestamps: {mode: 'hardware', hardwareAvailable: true, interface: 'eth0', changeable: true, busy: false}}));
+  assert.match(hw, /data-act="ptp-ts" data-v="hardware" aria-pressed="true"/);
+  assert.match(hw, /eth0 has a hardware PTP clock/);
+  const noHw = clockTimestampsPanel(state(createConfig(), {connected: true, ptpTimestamps: {mode: 'software', hardwareAvailable: false, interface: 'end0', changeable: true, busy: false}}));
+  assert.match(noHw, /data-act="ptp-ts" data-v="hardware" aria-pressed="false" disabled/);
+  assert.match(noHw, /end0 has no hardware PTP clock/);
 });
 
 test('Actions: each action the device lists, in order, and nothing it does not', () => {

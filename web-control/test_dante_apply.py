@@ -1088,7 +1088,7 @@ class DanteSystemTest(unittest.TestCase):
         os.chmod(self.login, 0o640)
         names = ("DSP_DIR", "OFFLINE_RUNNER", "DANTE_INFERNO_CONF", "DANTE_RATE_REQUEST", "WEB_BINARY", "APPLY_BINARY",
                  "DANTE_TRANSPORT_CONF", "DANTE_STARTCHECK_CONF", "DANTE_STARTCHECK_STATUS", "DANTE_PLUGIN",
-                 "DANTE_STATIME", "DANTE_OWNER", "BUNDLE_MAX_BYTES", "read_bounded", "hash_bounded")
+                 "DANTE_STATIME", "DANTE_STATIME_CONF", "DANTE_OWNER", "BUNDLE_MAX_BYTES", "read_bounded", "hash_bounded")
         self.saved = {name: getattr(apply_module, name) for name in names}
         (root / "offline").write_text("")
         (root / "web").write_text('#!/usr/bin/env python3\n"""doc"""\nVERSION = "1.8.0"\nVERSION = "9.9.9"\n')
@@ -1096,6 +1096,8 @@ class DanteSystemTest(unittest.TestCase):
         (root / "transport.conf").write_text("PRIME_DROP=28\n")
         (root / "startcheck.conf").write_text("USB16X16_STARTCHECK_MAX=4\n")
         (root / "startcheck-status").write_text("2026-11-17T00:00:00Z ok flows=2 rate=48000\nsecond line\n")
+        self.statime_conf = root / "statime.toml"
+        self.statime_conf.write_text('loglevel = "warn"\n[[port]]\ninterface = "eth0"\nhardware-clock = "none"\nprotocol-version = "PTPv1"\n')
         apply_module.DSP_DIR = self.env.dsp_dir
         apply_module.OFFLINE_RUNNER = str(root / "offline")
         apply_module.DANTE_INFERNO_CONF = self.env.inferno
@@ -1107,6 +1109,7 @@ class DanteSystemTest(unittest.TestCase):
         apply_module.DANTE_STARTCHECK_STATUS = root / "startcheck-status"
         apply_module.DANTE_PLUGIN = root / "missing-plugin.so"
         apply_module.DANTE_STATIME = root / "missing-statime"
+        apply_module.DANTE_STATIME_CONF = self.statime_conf
         apply_module.DANTE_OWNER = root / "missing-owner"
         self.counter = 0
 
@@ -1258,6 +1261,55 @@ class DanteSystemTest(unittest.TestCase):
         self.assertEqual(result["state"], "failed")
         self.assertIn("both streams", result["error"])
 
+    # ---- ptp-timestamps
+
+    def test_ptp_timestamps_switches_mode_and_restarts_clock(self):
+        applier = self.make()
+        applier.has_phc = lambda iface: iface == "eth0"
+        result = applier.apply(self.request(kind="ptp-timestamps", mode="hardware"))
+        self.assertEqual((result["kind"], result["state"], result["error"]), ("ptp-timestamps", "done", None))
+        self.assertEqual(result["ptpTimestamps"], {"previous": "software", "mode": "hardware", "interface": "eth0"})
+        self.assertIn('hardware-clock = "required"\n', self.statime_conf.read_text())
+        self.assertEqual(self.acted(), ["systemctl restart usb16x16-statime.service"])
+        # Switch to auto and back to software.
+        result = applier.apply(self.request(kind="ptp-timestamps", mode="auto"))
+        self.assertEqual(result["state"], "done")
+        self.assertIn('hardware-clock = "auto"\n', self.statime_conf.read_text())
+        result = applier.apply(self.request(kind="ptp-timestamps", mode="software"))
+        self.assertEqual(result["state"], "done")
+        self.assertIn('hardware-clock = "none"\n', self.statime_conf.read_text())
+
+    def test_ptp_timestamps_refusals(self):
+        applier = self.make()
+        applier.has_phc = lambda iface: False
+        for req, msg in (
+            (self.request(kind="ptp-timestamps", mode="bogus"), "mode must be one of"),
+            (self.request(kind="ptp-timestamps", mode="software"), "already set to software"),
+            (self.request(kind="ptp-timestamps", mode="hardware"), "no PTP hardware clock"),
+        ):
+            result = applier.apply(req)
+            self.assertEqual(result["state"], "refused")
+            self.assertIn(msg, result["error"])
+        self.assertIn('hardware-clock = "none"\n', self.statime_conf.read_text())
+        self.assertEqual(self.acted(), [])
+
+    def test_ptp_timestamps_rolls_back_when_clock_fails(self):
+        applier = self.make()
+        applier.has_phc = lambda iface: True
+        calls = {"n": 0}
+        real_run = self.runner.run
+        def fail_first_restart(argv, **kwargs):
+            if argv[:3] == ["systemctl", "restart", "usb16x16-statime.service"]:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return 1, "statime failed to open /dev/ptp0"
+            return real_run(argv, **kwargs)
+        self.runner.run = fail_first_restart
+        result = applier.apply(self.request(kind="ptp-timestamps", mode="hardware"))
+        self.assertEqual(result["state"], "rolled-back")
+        self.assertIn("clock restart failed", result["error"])
+        self.assertIn('hardware-clock = "none"\n', self.statime_conf.read_text())
+
     # ---- password
 
     def password(self, user="bryan", stored=None, **fields):
@@ -1370,7 +1422,7 @@ class DanteSystemTest(unittest.TestCase):
         self.assertEqual(document["versions"], {"applier": apply_module.VERSION, "web": "1.8.0"})
         self.assertEqual(document["running"], {"profile": "dante-room", "rate": 48000})
         self.assertEqual(document["startCheck"], "2026-11-17T00:00:00Z ok flows=2 rate=48000")
-        self.assertEqual(sorted(document["config"]), ["asound-inferno-owner.conf", "owner.conf", "startcheck.conf", "transport.conf"])
+        self.assertEqual(sorted(document["config"]), ["asound-inferno-owner.conf", "owner.conf", "startcheck.conf", "statime.toml", "transport.conf"])
         self.assertEqual(document["config"]["transport.conf"], "PRIME_DROP=28\n")
         self.assertEqual(document["hashes"][str(apply_module.APPLY_BINARY)], sha(b"applier"))
         self.assertIsNone(document["hashes"][str(apply_module.DANTE_OWNER)])

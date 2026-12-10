@@ -75,6 +75,19 @@ DANTE_DEVICE_ID=
 DANTE_STATE_ID=5553423136783136
 
 # --- The clock service ----------------------------------------------------
+# PTP packet timestamping mode for Statime on AUDIO_IF:
+#   software  hardware-clock = "none" (default). Software timestamps on
+#             CLOCK_MONOTONIC_RAW; works on any Ethernet port and leaves
+#             /dev/ptp* untouched. What the audio latency figures were
+#             measured with.
+#   auto      hardware-clock = "auto". Uses hardware IEEE 1588 timestamps
+#             when AUDIO_IF has a PTP hardware clock (/dev/ptp*), and falls
+#             back to software timestamps on boards without one.
+#   hardware  hardware-clock = "required". Requires a PTP hardware clock on
+#             AUDIO_IF; install and Statime refuse to run without one.
+# docs/INSTALL.md, "Hardware PTP timestamps".
+PTP_TIMESTAMPS=software
+
 # 0: Statime runs as root with its socket in /tmp, as the project was
 #    measured. 1: it runs as OWNER_USER with two capabilities, sandboxed,
 #    its socket in /run. Not yet measured: docs/INSTALL.md, "The clock

@@ -437,6 +437,12 @@ export function systemFacts(health) {
   if (dante) {
     const clock = clockFact(health.clock, health.services?.statime?.state);
     push('Clock', clock.value, clock.state, clock.title);
+    const ts = health.clock?.timestamps;
+    if (ts?.mode) {
+      const modeLabel = {software: 'Software', auto: 'Auto', hardware: 'Hardware'}[ts.mode] || ts.mode;
+      const hwNote = ts.hardwareAvailable ? `${ts.interface || 'eth0'} hardware clock available` : `no hardware clock on ${ts.interface || 'eth0'}`;
+      push('Clock timestamps', `${modeLabel} · ${hwNote}`, ts.mode === 'hardware' ? 'ok' : '');
+    }
     const check = startCheckFact(health.startCheck);
     push('Network audio check', check.value, check.state, check.title);
   }
@@ -653,7 +659,7 @@ const stepWords = {
   validating: 'Validating the request', stopping: 'Stopping the AES67 service', switching: 'Switching the profile',
   starting: 'Starting the AES67 service', verifying: 'Waiting for the stack to run', settling: 'Settling with zero recoveries',
   'rolling-back': 'Rolling back to the previous profile', 'powering-off': 'Powering off the Pi',
-  rebooting: 'Rebooting the Pi', 'restarting-clock': 'Restarting the clock service',
+  rebooting: 'Rebooting the Pi', 'writing-clock': 'Writing the clock configuration', 'restarting-clock': 'Restarting the clock service',
   done: 'Applied', 'rolled-back': 'Rolled back', failed: 'Failed', refused: 'Refused',
 };
 const danteStepWords = {
@@ -664,7 +670,7 @@ const danteStepWords = {
   removing: 'Removing the preset', pushing: 'Handing the coefficients to the endpoint', committing: 'Committing the preview',
   'host-follow': 'Asking the Mac to follow the rate',
 };
-const ACTION_LABELS = {'restart-audio': 'restart audio', 'restart-clock': 'restart clock service', bundle: 'support bundle', password: 'page password', reboot: 'reboot',
+const ACTION_LABELS = {'restart-audio': 'restart audio', 'restart-clock': 'restart clock service', 'ptp-timestamps': 'clock timestamps', bundle: 'support bundle', password: 'page password', reboot: 'reboot',
   'monitor-limits': 'level safety', 'monitor-reference': 'reference level'};
 /** A step of an Apply receipt in words. `stack` is the receipt's own (current.stack), or the Pi's. */
 export const applyStepLabel = (name, stack) => (stack === 'dante' ? danteStepWords : stepWords)[name] || name;
@@ -693,6 +699,16 @@ export function applyLine(status) {
       case 'refused': return `Refused: ${current.error || 'no detail'}`;
       case 'failed': case 'rolled-back': return `${ACTION_LABELS[current.kind].replace(/^./, c => c.toUpperCase())} failed: ${current.error || 'no detail'}`;
       default: return `${applyStepLabel(current.state, current.stack)} (${ACTION_LABELS[current.kind]})…`;
+    }
+  }
+  if (current.kind === 'ptp-timestamps') {
+    const mode = current.ptpTimestamps?.mode || current.request?.mode || '?';
+    switch (current.state) {
+      case 'done': return `Clock timestamps set to ${mode}${who} at ${current.finishedAt || '?'}.`;
+      case 'rolled-back': return `Could not switch clock timestamps to ${mode}; rolled back to ${current.ptpTimestamps?.previous || 'previous'}. ${current.error || ''}`.trim();
+      case 'refused': return `Refused: ${current.error || 'no detail'}`;
+      case 'failed': return `Clock timestamps change failed: ${current.error || 'no detail'}`;
+      default: return `${applyStepLabel(current.state, current.stack)} (clock timestamps)…`;
     }
   }
   if (isActionReceipt(current)) {
@@ -935,6 +951,8 @@ async function requestAction(path, body, what, fetchImpl) {
 export const requestReboot = (fetchImpl = globalThis.fetch) => requestAction('/api/apply/reboot', {confirm: 'reboot'}, 'Reboot', fetchImpl);
 export const requestRestartAudio = (fetchImpl = globalThis.fetch) => requestAction('/api/apply/restart-audio', {confirm: 'restart-audio'}, 'Restart audio', fetchImpl);
 export const requestRestartClock = (fetchImpl = globalThis.fetch) => requestAction('/api/apply/restart-clock', {confirm: 'restart-clock'}, 'Restart clock service', fetchImpl);
+/** Switch Statime's PTP timestamping mode (software | auto | hardware). */
+export const requestPtpTimestamps = (mode, fetchImpl = globalThis.fetch) => requestAction('/api/apply/ptp-timestamps', {mode: String(mode)}, 'Clock timestamps', fetchImpl);
 export const requestBundle = (fetchImpl = globalThis.fetch) => requestAction('/api/apply/bundle', {}, 'Support bundle', fetchImpl);
 /** The password goes to the service, which hashes it; it is never kept by the page. */
 export const requestPassword = (password, fetchImpl = globalThis.fetch) => requestAction('/api/apply/password', {password: String(password)}, 'Password', fetchImpl);

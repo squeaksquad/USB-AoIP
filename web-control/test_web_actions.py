@@ -241,12 +241,38 @@ class SupportDownloadTests(ActionCase):
             handle.truncate(self.web.SUPPORT_BUNDLE_MAX)
         self.assertEqual(len(self.web.read_support_bundle("11111111bbbbbbbb")), self.web.SUPPORT_BUNDLE_MAX)
 
+    def test_ptp_timestamps_endpoint_validates_and_queues(self):
+        self.web.Handler.collector._snapshot["clock"] = {
+            "state": "unknown", "detail": "",
+            "timestamps": {"mode": "software", "hardwareAvailable": True, "interface": "eth0", "changeable": True},
+        }
+        status, _, data = self.post("ptp-timestamps", {"mode": "hardware"})
+        self.assert_queued(status, data, "ptp-timestamps")
+        self.assertEqual(self.requests()[0]["mode"], "hardware")
+        for path in self.inbox.iterdir():
+            path.unlink()
+        # Refusals: unknown key, invalid mode, already set, missing PHC.
+        status, _, _ = self.post("ptp-timestamps", {"mode": "auto", "extra": 1})
+        self.assertEqual(status, 400)
+        status, _, _ = self.post("ptp-timestamps", {"mode": "bogus"})
+        self.assertEqual(status, 400)
+        status, _, data = self.post("ptp-timestamps", {"mode": "software"})
+        self.assertEqual(status, 409)
+        self.assertIn("already set", json.loads(data)["error"])
+        self.web.Handler.collector._snapshot["clock"]["timestamps"]["hardwareAvailable"] = False
+        status, _, data = self.post("ptp-timestamps", {"mode": "hardware"})
+        self.assertEqual(status, 409)
+        self.assertIn("no PTP hardware clock", json.loads(data)["error"])
+
 
 class Aes67ActionTests(ActionCase):
     STACK = "aes67"
 
     def test_restart_clock_is_refused_on_this_stack(self):
         status, _, data = self.post("restart-clock", {"confirm": "restart-clock"})
+        self.assertEqual(status, 409, data)
+        self.assertIn("no separate clock service", json.loads(data)["error"])
+        status, _, data = self.post("ptp-timestamps", {"mode": "hardware"})
         self.assertEqual(status, 409, data)
         self.assertIn("no separate clock service", json.loads(data)["error"])
         self.assertEqual(self.requests(), [])

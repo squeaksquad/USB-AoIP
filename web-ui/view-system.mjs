@@ -82,11 +82,39 @@ export function safetyPanel(S) {
     </div></section>`;
 }
 
+const PTP_MODES = [
+  ['software', 'Software'],
+  ['auto', 'Auto'],
+  ['hardware', 'Hardware'],
+];
+
+/**
+ * PTP packet timestamping mode (software | auto | hardware): drawn only on a
+ * Dante unit whose service reports clock.timestamps.changeable. Disables
+ * Hardware when the audio interface has no PTP hardware clock.
+ */
+export function clockTimestampsPanel(S) {
+  const ts = S.ptpTimestamps;
+  if (!S.connected || !ts?.changeable) return '';
+  const off = Boolean(ts.busy);
+  const iface = ts.interface || 'eth0';
+  const hwNote = ts.hardwareAvailable
+    ? `${iface} has a hardware PTP clock. Hardware timestamps reduce clock jitter; changing the mode restarts the clock and audio (${S.outage}).`
+    : `${iface} has no hardware PTP clock on this board, so Hardware mode is unavailable. Auto falls back to software timestamps.`;
+  return `<section class="panel" id="clock-timestamps-panel" aria-label="Clock timestamps">
+    <div class="row-head split"><div><strong class="title">Clock timestamps</strong> <span class="muted">${esc(hwNote)}</span></div>
+      <span role="status" class="action-note${ts.note ? ` tone-${esc(ts.note.tone)}` : ''}">${esc(ts.note?.text || '')}</span></div>
+    <div class="toolbar" role="group" aria-label="PTP timestamp mode">${PTP_MODES.map(([v, label]) =>
+      `<button type="button" data-act="ptp-ts" data-v="${v}" ${pressed(ts.mode === v)} ${disabledAttr(off || (v === 'hardware' && !ts.hardwareAvailable))}>${esc(label)}</button>`
+    ).join('')}</div></section>`;
+}
+
 export function systemView(S) {
   return `${devicePanel(S)}
     <section class="panel" aria-label="Display"><div class="row-head split"><div><strong class="title">Display</strong> <span class="muted">Larger controls suit a tablet or touch screen; the page gets taller. This is remembered in this browser only.</span></div>
       <button type="button" class="toggle" data-act="big-toggle" ${pressed(S.big)}>${S.big ? 'Larger controls: on' : 'Larger controls: off'}</button></div></section>
     ${safetyPanel(S)}
+    ${clockTimestampsPanel(S)}
     ${actionsPanel(S)}
     ${presetsPanel(S)}
     ${S.connected ? lastChangePanel(S) : ''}
