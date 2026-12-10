@@ -19060,3 +19060,22 @@ in `docs/NEXT_SESSION_PROMPT.md` (2026-11-24 section). Not in
 - *Post-install audio check (`dante-immersive-one-sub.dsp`, 48 kHz, HW PTP + port-state):*
   - Noise probe at 32 f (`leadername-noise-ch2-32f-20261210T165505Z.json`): `nonzero span 520..1245599`, zeros inside span `0.0%`, zero runs >= 4: `0`, endpoint lines `+0 / +0 / +0`.
   - 120 s soak at 32 f (`leadername-soak-120s-32f-20261210T165545Z.json`, `USB16X16_LOOP_CHANNELS=8`): `PASS`, `longest zero run max=1`, `peak min=0.0172 max=0.1000`, discontinuities `0 / 0`, endpoint lines `+0 / +0 / +0`.
+
+**INSTALLED 2026-12-10 21:24-21:28 UTC (Phase A Control Room Multi-Width Sources + Mac-independent Dante playback + D1 32ch probe on `audio-dev`): owner `5f85ffc1` + runner `fe0704d7` (`install-owner-sources.sh`, keeping `bb3cd6ca`/`46f36659` as `*.pre-sources`) and access bundle `851aa044` (`usb16x16-web` 1.14.0 `a4d6372a`, `usb16x16-apply` 1.14.0 `63d01044`, Sources tab & Control Room v2 UI with mobile polish); 48 kHz battery, `monitor 2` idle/sum, D1 32ch probe, and post-install checks all PASS.**
+- *Architecture & contracts (branch `feat/cr-sources` merged to `main`):*
+  - Preset v4 (`web-ui/model.mjs`, `web-ui/sources.mjs`) with `io` (`usb`/`danteRx`/`danteTx`), `sources[]` (layouts `1.0` L+R / `1.0-c` C / `2.0` / `5.1` / `7.1` / `5.1.4` / `7.1.4` / `9.1.4` / Pro Tools Dolby `9.1.6` / `16`), and reserved `strip` schema for Phase B.
+  - `monitor 2` artifact section with `inputs usb U net R ext E`, ramped `SourceMix` + `fade_in_domain` in `dsp-core`, JS/C++/Python shape-key parity (`dsp-compiler/fixtures/pinned-sources-vector.dsp` `824a8bf7...`), `MONITOR-FILES` v2 (`sum`, `follow`, `src`, `sel`, `cue_db`, `sum_db`, `src_max_db`, `net=active|idle`), and position-indexed Dante source ring (`dante/owner/net_mix.hpp`) with Mac-independent idle rendering and dynamic 1–32ch meter widths.
+  - `dante/owner/point-of-record/` left untouched pending broader rate/acceptance promotion.
+- *Pi 5 Cortex-A76 offline benchmarks (`usb16x16-dsp-offline` `fe0704d7`):*
+  - `dante-immersive-one-sub.dsp` (302 biquads) + monitor at 48 kHz: `8.74 µs` median (`0.87%` duty, max `26.2 µs`).
+  - `SourceMix` typical `2×2×12` (48 rows): `4.06 µs/ms` at 48 kHz, `7.96 µs/ms` at 96 kHz; worst `8×3×16` ramping (384 rows): `19.9 µs/ms` at 48 kHz, `40.0 µs/ms` at 96 kHz.
+- *48 kHz candidate acceptance battery (`5f85ffc1`, evidence in `outputs/` commit `b410724`):*
+  - Direct: `noise` 32f PASS (`0` zero runs); 4×800 loaded impulses PASS (`daw_timeline = 10.833 ms / 520`, spread `0` on all 4); 360 s `bitexact` (8ch loop, 17.28M frames) PASS (`0` mismatches); 600 s `soak` PASS (`0` resyncs/holes/discontinuities).
+  - Production preset (`dante-immersive-one-sub.dsp`): `noise` 32f + 2×800 loaded impulses PASS (`daw_timeline = 520`, `dsp_us_max = 39.5 µs`, `dsp_us_mean = 14.2 µs`, `gap_us_max = 1049 µs`).
+  - `monitor 2` standalone Dante playback (60 s Mac idle): `MONITOR v=2`, `net=active`, `NETRING calibrated=1 offset=304`, `0` underruns/overruns/late/resyncs, `dsp_us_mean = 8.9 µs` (`max 29.4 µs`).
+  - `monitor 2` USB + Dante Sum (`sum=1`, `sum_db=6.0`, 2 opens): `daw_timeline = 520` steady (spread `0`), `0` ring underruns/overruns during USB streaming.
+- *Milestone D1 32-channel Dante no-USB probes (`5f85ffc1 --no-usb --no-monitor`, temp `STATE_ID`, 60 s each):*
+  - 48 kHz (`32×16` & `32×32`) and 96 kHz (`32×16` & `32×32`): `0` resyncs, `0` lost, `0` net errors, `gap_us_max ≤ 1072 µs`, `0.4%` proc CPU (`2.0%` RT thread), `23 MiB` RSS at 96 kHz 32×32.
+- *Post-install live check on `audio-dev`:*
+  - `/api/health`: `version: "1.14.0"`, `control.monitor.sources: true`; 32f `noise` PASS (`0` zero runs) + 120 s `soak` PASS (`discontinuities 0/0`, `xrun/lag/error +0`); operator verified mobile portrait & landscape layout on phone.
+- *Rollback:* `sudo ~/usb-16x16-work/dante-mode/owner/sources-install/install-owner-sources.sh rollback` (restores `bb3cd6ca` / `46f36659`, refuses while a `monitor 2` preset is running) and `sudo ~/usb-16x16-work/dante-mode/owner/usb-aoip-access/install-access.sh rollback`.
