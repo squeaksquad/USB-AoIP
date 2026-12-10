@@ -227,6 +227,8 @@ export function removeBus(config, id) {
   }
   bus.outputIds.forEach(i => { result.outputs[i].busId = null; result.outputs[i].role = 'unused'; result.sends.forEach(row => { row[i] = null; }); });
   result.buses = result.buses.filter(value => value.id !== id);
+  // A source offered to the removed bus is no longer offered to it (v4).
+  (result.sources || []).forEach(source => { if (source.offered) source.offered = source.offered.filter(value => value !== id); });
   settleSubShares(result);
   return validateConfig(result);
 }

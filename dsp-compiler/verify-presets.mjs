@@ -8,6 +8,7 @@
 // Offline: this writes JSON and exits. It compiles nothing and applies nothing.
 
 import { CHANNELS, FREQUENCIES, createConfig, validateConfig } from '../web-ui/model.mjs';
+import { defaultIo, defaultSources } from '../web-ui/sources.mjs';
 import { applyLayout } from '../web-ui/workflows.mjs';
 import { addSpeakerSet, createHeadphoneBus } from '../web-ui/buses.mjs';
 
@@ -29,7 +30,7 @@ function output(label, role, source, busId, extra = {}) {
 
 function base(name, {headroomDb = 0, bassEnabled = true} = {}) {
   return {
-    version: 3, name, mode: 'dsp', source: 'usb', sampleRate: 48000,
+    version: 4, name, mode: 'dsp', source: 'usb', sampleRate: 48000,
     headroomDb, bassEnabled, eqBypass: false,
     // Input 16 drives nothing anywhere in these presets, so parking the LFE
     // there keeps the LFE trim and the LFE low-pass out of every measurement.
@@ -42,6 +43,7 @@ function base(name, {headroomDb = 0, bassEnabled = true} = {}) {
     outputs: Array.from({length: CHANNELS}, (_, i) => unused(i)),
     sends: Array.from({length: CHANNELS}, () => Array(CHANNELS).fill(null)),
     buses: [],
+    io: defaultIo(), sources: defaultSources(),
   };
 }
 

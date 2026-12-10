@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import { compile, fileDevices } from './compile.mjs';
 import { bridgeArtifact, artifactShape, parseMonitorSection } from './bridge-artifact.mjs';
 import { PRESETS, setsPreset, liveTogglePreset } from './verify-presets.mjs';
-import { createConfig } from '../web-ui/model.mjs';
+import { createConfig, parsePreset } from '../web-ui/model.mjs';
 import { LAYOUTS, applyLayout, blankConfig } from '../web-ui/workflows.mjs';
 import { addSpeakerSet, createHeadphoneBus } from '../web-ui/buses.mjs';
 
@@ -123,7 +123,11 @@ test('two sets: value edits are live, the set structure is not', () => {
 });
 
 test('the Python readers\' two-set fixtures are this compiler\'s', async () => {
-  const preset = JSON.parse(readFileSync(new URL('../web-control/fixtures/preset-sets-v3.json', import.meta.url), 'utf8'));
+  // The fixture stays a model v3 document: read as the page reads it (v4, the
+  // one default source added), it is this preset and compiles to the same bytes.
+  const stored = readFileSync(new URL('../web-control/fixtures/preset-sets-v3.json', import.meta.url), 'utf8');
+  assert.equal(JSON.parse(stored).version, 3);
+  const preset = parsePreset(stored);
   assert.deepEqual(preset, setsPreset('main'), 'web-control/fixtures/preset-sets-v3.json');
   const text = readFileSync(new URL('../web-control/fixtures/monitor-sets.dsp', import.meta.url), 'utf8');
   assert.equal(text, artifact(preset, {shape: 'fixed'}), 'web-control/fixtures/monitor-sets.dsp');

@@ -48,10 +48,10 @@ test('invalid overlap, matrix values, and reassignment are rejected', () => {
 });
 
 test('legacy version 1 import keeps custom outputs without reserving headphones', () => {
-  const legacy = createConfig(); legacy.version = 1; delete legacy.buses;
+  const legacy = createConfig(); legacy.version = 1; delete legacy.buses; delete legacy.io; delete legacy.sources;
   legacy.outputs[0].label = 'Custom'; legacy.outputs[13].role = 'unused';
   const migrated = parsePreset(JSON.stringify(legacy));
-  assert.equal(migrated.version, 3); assert.equal(migrated.outputs[0].label, 'Custom'); assert.ok(!('gainDb' in migrated.buses[0]));
+  assert.equal(migrated.version, 4); assert.equal(migrated.outputs[0].label, 'Custom'); assert.ok(!('gainDb' in migrated.buses[0]));
   assert.equal(migrated.buses.length, 1); assert.equal(migrated.outputs[14].busId, null); validateConfig(migrated);
 });
 
@@ -121,4 +121,13 @@ test('subwoofer choices stay possible through role changes, layout changes and r
   const first = structuredClone(c); first.buses[0].subShare = 'main'; assert.throws(() => validateConfig(first), /only an added speaker set/);
   const removed = removeBus(c, 'speakers-2');
   assert.equal(removed.buses.length, 1); assert.ok([6, 7].every(i => removed.outputs[i].role === 'unused' && removed.outputs[i].busId === null));
+});
+
+test('removing a bus takes it out of what the sources are offered to', () => {
+  let c = createHeadphoneBus(createConfig());
+  c.sources[0].offered = ['speakers', 'headphones'];
+  c.sources.push({id: 'cue', label: 'Cue', from: 'usb', first: 14, width: 2, layout: '2.0', map: null, levelDb: 0, offered: ['headphones'], strip: null});
+  validateConfig(c);
+  c = removeBus(c, 'headphones');
+  assert.deepEqual(c.sources.map(source => source.offered), [['speakers'], []]);
 });

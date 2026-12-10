@@ -1,11 +1,13 @@
 // Browser-only design model. No hardware commands or CamillaDSP configuration output.
+import { defaultIo, defaultSources, validateIo, validateSources } from './sources.mjs';
+
 export const CHANNELS = 16;
 export const FREQUENCIES = [25, 40, 63, 100, 160, 250, 400, 630, 1000, 1600, 2500, 4000, 6300, 10000, 14000, 18000];
 export function createConfig() {
   const labels = ['L', 'R', 'C', 'LFE', 'Ls', 'Rs', 'Lrs', 'Rrs', 'Ltf', 'Rtf', 'Ltr', 'Rtr', 'Input 13', 'Input 14', 'Input 15', 'Input 16'];
   const sources = [0, 1, 2, null, 4, 5, 6, 7, 8, 9, 10, 11, null, null, null, null];
   const config = {
-    version: 3, name: 'Immersive · stereo subs', mode: 'dsp', source: 'usb', sampleRate: 48000,
+    version: 4, name: 'Immersive · stereo subs', mode: 'dsp', source: 'usb', sampleRate: 48000,
     headroomDb: -18, bassEnabled: true, eqBypass: false,
     lfe: { input: 3, lowpassHz: 120, slope: 24, trimDb: 0 },
     inputs: labels.map(label => ({ label, crossover: true, highpassHz: 80, lowpassHz: 80, slope: 24 })),
@@ -18,7 +20,8 @@ export function createConfig() {
     sends: Array.from({ length: CHANNELS }, () => Array(CHANNELS).fill(null)),
     buses: [
       { id: 'speakers', kind: 'speakers', label: 'Speakers', outputIds: Array.from({ length: 13 }, (_, i) => i), layoutId: '7.2.4' }
-    ]
+    ],
+    io: defaultIo(), sources: defaultSources()
   };
   config.outputs.forEach((output, i) => { output.busId = i < 13 ? 'speakers' : null; });
   for (const i of [0, 4, 6, 8, 10]) config.sends[i][3] = 0;
@@ -83,7 +86,7 @@ export function validateConfig(c) {
   const bool = (v, label) => { if (typeof v !== 'boolean') fail(`${label}: expected on/off`); };
   const label = v => { if (typeof v !== 'string' || !v.trim() || v.length > 64) fail('Labels must contain 1–64 characters'); };
   const slope = v => { if (![12, 24, 48].includes(v)) fail('Crossover slope must be 12, 24 or 48 dB/oct'); };
-  if (!c || c.version !== 3 || c.sampleRate !== 48000) fail('Expected a version 3, 48 kHz UI preset');
+  if (!c || c.version !== 4 || c.sampleRate !== 48000) fail('Expected a version 4, 48 kHz UI preset');
   label(c.name);
   if (!['dsp', 'direct'].includes(c.mode) || !['usb', 'aoip'].includes(c.source)) fail('Invalid mode or source');
   num(c.headroomDb, -36, 0, 'Headroom trim'); bool(c.bassEnabled, 'Bass management');
@@ -150,6 +153,9 @@ export function validateConfig(c) {
       if (v !== null) { num(v, -60, 12, 'Sub send gain'); if (c.outputs[i].role !== 'sub') fail('Bass sends must target a sub output'); }
     });
   });
+  // Sources (v4): what the Control Room listens to, laid onto the programme.
+  validateIo(c.io);
+  validateSources(c.sources, c.io, c.buses);
   return c;
 }
 
@@ -174,11 +180,25 @@ export function readPreset(text) {
     const migrated = migrateV2Preset(parsed);
     parsed = migrated.config; notes.push(...migrated.notes);
   }
+  if (parsed?.version === 3) parsed = migrateV3Preset(parsed);
   return {config: validateConfig(parsed), notes};
 }
 
 export function parsePreset(text) {
   return readPreset(text).config;
+}
+
+/**
+ * v3 to v4. Everything a v3 preset holds stays as it is; it gains the widths
+ * of the device's two sides and the one source it always had, the computer's
+ * sixteen channels, so it compiles to the bytes it did.
+ */
+export function migrateV3Preset(legacy) {
+  if (!legacy || legacy.version !== 3) throw new Error('Expected a version 3 UI preset');
+  const result = structuredClone(legacy); result.version = 4;
+  if (result.io === undefined) result.io = defaultIo();
+  if (result.sources === undefined) result.sources = defaultSources();
+  return result;
 }
 
 /**

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createConfig, validateConfig, parsePreset, readPreset, setOutputRole, bandResponse, eqResponse, eqTrigTable, bandCurve, subSumBoundDb, speakerSetBass } from './model.mjs';
+import { createConfig, validateConfig, parsePreset, readPreset, migrateV3Preset, setOutputRole, bandResponse, eqResponse, eqTrigTable, bandCurve, subSumBoundDb, speakerSetBass } from './model.mjs';
+import { defaultIo, defaultSources, isDefaultUsbOnlySources } from './sources.mjs';
 
 test('example has 16 outputs including two independent subs, and 256 PEQ bands',()=>{
   const c = validateConfig(createConfig());
@@ -65,22 +66,22 @@ test('sub summing accounts for coherent gain, LFE trim, and bass bypass',()=>{
 
 // Model v3 (phase 3, step 6): the bus level and mute leave the model, an added speaker set chooses its subwoofer.
 const v2Of = config => {
-  const legacy = structuredClone(config); legacy.version = 2;
+  const legacy = structuredClone(config); legacy.version = 2; delete legacy.io; delete legacy.sources;
   legacy.buses.forEach(bus => { bus.gainDb = 0; bus.mute = false; delete bus.subShare; });
   return legacy;
 };
-test('v2 migrates to v3: a bus level onto its outputs, a muted bus switches its outputs off', () => {
+test('v2 migrates through v3: a bus level onto its outputs, a muted bus switches its outputs off', () => {
   const legacy = v2Of(createConfig());
   legacy.buses[0].gainDb = -4.5; legacy.outputs[0].gainDb = 2; legacy.outputs[1].mute = true;
   const {config, notes} = readPreset(JSON.stringify(legacy));
-  assert.equal(config.version, 3); assert.deepEqual(notes, []);
+  assert.equal(config.version, 4); assert.deepEqual(notes, []);
   assert.ok(!('gainDb' in config.buses[0]) && !('mute' in config.buses[0]));
   assert.equal(config.outputs[0].gainDb, -2.5); assert.equal(config.outputs[2].gainDb, -4.5);
   assert.equal(config.outputs[13].gainDb, 0, 'a spare output is in no bus and keeps its level');
   const muted = v2Of(createConfig()); muted.buses[0].mute = true;
   const off = parsePreset(JSON.stringify(muted));
   assert.ok(off.buses[0].outputIds.every(i => off.outputs[i].mute === true)); assert.equal(off.outputs[13].mute, false);
-  // Unchanged settings migrate to exactly the v3 preset.
+  // Unchanged settings migrate to exactly the current preset.
   assert.deepEqual(parsePreset(JSON.stringify(v2Of(createConfig()))), createConfig());
 });
 test('v2 migration clamps a level the outputs cannot carry and says so', () => {
@@ -107,11 +108,13 @@ test('v2 migration gives an added speaker set its subwoofer choice', () => {
   assert.equal(extra(true, false).outputs[13].gainDb, -3);
   assert.ok(!('subShare' in extra(true, false).buses[0]));
 });
-test('v1 still migrates, through v2', () => {
-  const legacy = createConfig(); legacy.version = 1; delete legacy.buses;
+test('v1 still migrates, through v2 and v3', () => {
+  const legacy = createConfig(); legacy.version = 1; delete legacy.buses; delete legacy.io; delete legacy.sources;
   const migrated = parsePreset(JSON.stringify(legacy));
-  assert.equal(migrated.version, 3); assert.ok(!('gainDb' in migrated.buses[0])); validateConfig(migrated);
-  assert.throws(() => validateConfig({...createConfig(), version: 2}), /version 3/);
+  assert.equal(migrated.version, 4); assert.ok(!('gainDb' in migrated.buses[0])); validateConfig(migrated);
+  assert.deepEqual(migrated.sources, defaultSources());
+  assert.throws(() => validateConfig({...createConfig(), version: 2}), /version 4/);
+  assert.throws(() => validateConfig({...createConfig(), version: 3}), /version 4/);
 });
 test('v3 validation: the subwoofer choice is the added sets\', and must be possible', () => {
   const two = createConfig();
@@ -135,4 +138,45 @@ test('a sub shared by two speaker sets bounds the sum of both sets\' bass', () =
   c.buses[1].subShare = 'none'; assert.ok(Math.abs(subSumBoundDb(c, 3)) < 1e-9);
   const feeds = speakerSetBass({...c, buses: [c.buses[0], {...c.buses[1], subShare: 'main'}]});
   assert.deepEqual(feeds.map(f => [f.busId, f.share, f.subs, f.inputs]), [['speakers', 'first', [3, 12], null], ['near', 'main', [3, 12], [0, 1, 3]]]);
+});
+
+// Model v4: the widths of the device's two sides and the Control Room's sources.
+const v3Of = config => { const legacy = structuredClone(config); legacy.version = 3; delete legacy.io; delete legacy.sources; return legacy; };
+test('v3 migrates to v4: every field kept, the widths and the one default source added', () => {
+  const edited = createConfig();
+  edited.outputs[0].gainDb = -3; edited.outputs[12].bands[4].gainDb = -7; edited.lfe.trimDb = 4; edited.name = 'Room';
+  for (const i of [13, 14]) Object.assign(edited.outputs[i], {role: 'speaker', source: i - 13, busId: 'near'});
+  edited.buses.push({id: 'near', kind: 'speakers', label: 'Near', outputIds: [13, 14], layoutId: 'stereo', subShare: 'main'});
+  const legacy = v3Of(edited);
+  const {config, notes} = readPreset(JSON.stringify(legacy));
+  assert.deepEqual(notes, []); assert.equal(config.version, 4);
+  assert.deepEqual(config.io, {usb: 16, danteRx: 16, danteTx: 16});
+  assert.deepEqual(config.sources, [{id: 'usb', label: 'Computer', from: 'usb', first: 0, width: 16, layout: '16', map: null, levelDb: 0, offered: null, strip: null}]);
+  assert.ok(isDefaultUsbOnlySources(config.sources));
+  const {version, io, sources, ...rest} = config, {version: was, ...before} = legacy;
+  assert.equal(was, 3); assert.deepEqual(rest, before, 'nothing of the v3 preset changed');
+  assert.deepEqual(config, edited);
+  assert.equal(legacy.version, 3, 'the stored copy is not rewritten');
+  assert.throws(() => migrateV3Preset(createConfig()), /version 3/);
+});
+test('the default preset is v4 with the default widths and source, and round-trips', () => {
+  const c = createConfig();
+  assert.equal(c.version, 4); assert.deepEqual(c.io, defaultIo()); assert.deepEqual(c.sources, defaultSources());
+  assert.deepEqual(parsePreset(JSON.stringify(c)), c);
+  c.io.danteRx = 32;
+  c.sources.push({id: 'dante-5-1', label: 'Stage', from: 'dante', first: 16, width: 6, layout: '5.1', map: null, levelDb: -6, offered: ['speakers'], strip: null});
+  assert.deepEqual(parsePreset(JSON.stringify(c)), c);
+});
+test('v4 validation covers the widths and the sources', () => {
+  for (const [change, why] of [
+    [c => { delete c.io; }, /Missing input and output widths/],
+    [c => { c.io.usb = 32; }, /computer side has 16/],
+    [c => { c.io.danteRx = 24; }, /Dante receive channels/],
+    [c => { c.io.danteTx = 8; }, /Dante transmit channels/],
+    [c => { delete c.sources; }, /1–12 sources/],
+    [c => { c.sources = []; }, /1–12 sources/],
+    [c => { c.sources[0].width = 8; }, /layout 16 has 16 channels/],
+    [c => { c.sources[0].offered = ['nowhere']; }, /unknown bus/],
+    [c => { c.sources.push({...c.sources[0]}); }, /duplicate source ID/],
+  ]) { const c = createConfig(); change(c); assert.throws(() => validateConfig(c), why); }
 });

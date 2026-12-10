@@ -145,6 +145,15 @@ Things that work differently from the page before:
 - **Gone:** the A/B slots, the Direct/DSP and USB/AoIP switches, the
   copyable service commands, the pasted log snapshot, demonstration meters,
   copy and paste of a whole channel (EQ copy and paste remains).
+- **Preset model v4** (2026-12-10, the Control Room's sources, milestone A1;
+  on the Mac, nothing compiles or draws them yet): a preset carries `io`
+  (`{usb: 16, danteRx: 16|32, danteTx: 16|32}`) and `sources`, 1 to 12 runs of
+  USB or Dante receive channels laid onto the sixteen-channel programme by a
+  standard layout or a map of their own (`sources.mjs`, with
+  `sources.test.mjs`: the layout tables, validation, add and remove, the
+  coherent headroom bound). `readPreset` takes a v3 preset to v4 by adding the
+  default widths and the one source it always had, the computer's sixteen
+  channels (`migrateV3Preset`), which compiles to the bytes it did.
 - **Preset model v3** (phase 3 step 6, 2026-11-18): a bus has no level or
   mute (`validateConfig` refuses them); level lives on each output and in
   the Control Room. `readPreset` reads a version 1 or 2 preset and says what

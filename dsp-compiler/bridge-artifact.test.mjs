@@ -102,7 +102,7 @@ test('a dB gain and a polarity flag become one signed linear gain', () => {
 });
 
 test('a v2 muted bus is its outputs at gain zero, its assign rows kept (model v3)', () => {
-  const legacy = createConfig(); legacy.version = 2;
+  const legacy = createConfig(); legacy.version = 2; delete legacy.io; delete legacy.sources;
   legacy.buses.forEach(bus => { bus.gainDb = 0; bus.mute = true; });
   const artifact = parse(bridgeArtifact(build(parsePreset(JSON.stringify(legacy)))));
   assert.equal(artifact.assign.length, parse(bridgeArtifact(build(createConfig()))).assign.length);

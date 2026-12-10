@@ -195,7 +195,7 @@ test('an unused output is explicitly silent, not merely absent', () => {
 });
 
 test('a v2 bus level and mute compile as the outputs\' own after migration (model v3)', () => {
-  const legacy = createConfig(); legacy.version = 2;
+  const legacy = createConfig(); legacy.version = 2; delete legacy.io; delete legacy.sources;
   legacy.buses[0].gainDb = -6; legacy.buses[0].mute = false;
   let result = build(parsePreset(JSON.stringify(legacy)));
   assert.equal(destOf(result, 'assign', 0).sources[0].gain, 0, 'the assign mixer carries no set level');
