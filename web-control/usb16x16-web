@@ -174,6 +174,8 @@ MONITOR_LOADER_MARK = b"dsp artifact: monitor: "
 # The applier's SOURCES_LOADER_MARK: a binary holding it loads version 2 of
 # the section (`monitor 2`, the Control Room's sources).
 SOURCES_LOADER_MARK = b"dsp artifact: sources: "
+# Phase B (`strips 1`, fixed-strip multi-channel input DSP).
+STRIPS_LOADER_MARK = b"dsp artifact: strips: "
 ENGINE_BINARY_MAX = 1 << 27
 # The Inferno ALSA config whose NAME "..." line is the Dante device name.
 INFERNO_CONF = Path(os.environ.get("USB16X16_INFERNO_CONF", "/etc/usb16x16/dante/asound-inferno-owner.conf"))
@@ -1375,6 +1377,7 @@ class Collector:
                 "actions": apply_actions(reason is None, dante, self.auth),
             },
             "monitor": monitor_control(dante, state["services"], reason is None),
+            "strips": bool(dante and owner_knows_strips()),
         }
 
         system: dict = {}
@@ -1730,6 +1733,12 @@ def owner_knows_sources(path: Path | None = None) -> bool:
     return owner_holds(SOURCES_LOADER_MARK, path)
 
 
+def owner_knows_strips(path: Path | None = None) -> bool:
+    """Whether the installed owner binary holds STRIPS_LOADER_MARK: its
+    loader reads `strips 1` (the applier's binary_knows_strips)."""
+    return owner_holds(STRIPS_LOADER_MARK, path)
+
+
 def owner_holds(mark: bytes, path: Path | None = None) -> bool:
     path = DANTE_OWNER if path is None else path
     try:
@@ -1760,6 +1769,7 @@ def owner_holds(mark: bytes, path: Path | None = None) -> bool:
 
 MONITOR_SECTION_LINE = re.compile(r"(?m)^[ \t]*monitor(?:[ \t\r]|$)")
 SOURCES_SECTION_LINE = re.compile(r"(?m)^[ \t]*monitor[ \t]+2[ \t\r]*$")
+STRIPS_SECTION_LINE = re.compile(r"(?m)^[ \t]*strips[ \t]+1[ \t\r]*$")
 
 
 def monitor_section_refusal(texts: list[str]) -> str | None:
@@ -1776,6 +1786,9 @@ def monitor_section_refusal(texts: list[str]) -> str | None:
     if any(SOURCES_SECTION_LINE.search(text) for text in texts) and not owner_knows_sources():
         return ("This artifact has Control Room sources (monitor section version 2) and the installed owner "
                 "does not know them: keep the preset to its one default source, or update the endpoint first")
+    if any(STRIPS_SECTION_LINE.search(text) for text in texts) and not owner_knows_strips():
+        return ("This artifact has input strips (strips section version 1) and the installed owner "
+                "does not know them: remove input strips from the preset, or update the endpoint first")
     return None
 
 
@@ -1882,15 +1895,169 @@ _DBL_MIN = 2.2250738585072014e-308
 # kUsbChannels, kMaxDanteRx, kMaxSources and kMaxSourceRows.
 MONITOR_SECTION_USB = 16
 MONITOR_SECTION_NET = 32
+MONITOR_SECTION_EXT = 384
 MONITOR_SECTION_SOURCES = 12
 MONITOR_SECTION_SOURCE_ROWS = 64
+STRIPS_SECTION_MAX = 12
+STRIPS_SECTION_WIDTH = 32
+STRIPS_SECTION_BANDS = 4
 
 
 def c_words(text: str) -> list[str]:
     return [word for word in _C_SPACE.split(text) if word]
 
 
-def read_monitor_section(version: str, lines: list[str], expand_rows: int) -> dict:
+def read_strips_section(version: str, lines: list[str]) -> dict:
+    """Parse a `strips 1` section from just after `strips`, raising ValueError
+    on anything malformed (mirroring usb16x16-apply's read_strips_section)."""
+    found = {"shape": [], "strips": [], "extTotal": 0, "consumed": 0}
+    text = "strips " + version
+    words = c_words(text)
+    idx = 0
+
+    def refuse(why: str) -> ValueError:
+        return ValueError(f"artifact: strips: {why} in '{text[:80]}'")
+
+    def next_line(what: str) -> None:
+        nonlocal text, words, idx
+        while idx < len(lines):
+            raw = lines[idx]
+            idx += 1
+            stripped = raw.strip(" \t\r")
+            if stripped:
+                text, words = stripped, c_words(stripped)
+                return
+        raise ValueError(f"artifact: strips: unexpected end, expected {what}")
+
+    def shape() -> None:
+        found["shape"].append(" ".join(words))
+
+    def number(at: int, limit: int, what: str) -> int:
+        if at >= len(words) or not _WHOLE.fullmatch(words[at]) or int(words[at]) > limit:
+            raise refuse(f"{what} must be a whole number no larger than {limit}")
+        return int(words[at])
+
+    def flag(at: int, what: str) -> bool:
+        if at >= len(words) or words[at] not in ("0", "1"):
+            raise refuse(f"{what} must be 0 or 1")
+        return words[at] == "1"
+
+    def real(at: int, lo: float | None, hi: float | None, what: str) -> float:
+        if at >= len(words) or not _FOLD_GAIN.fullmatch(words[at]):
+            raise refuse(f"{what} must be a finite number")
+        val = float(words[at])
+        if val != val or val in (float("inf"), float("-inf")):
+            raise refuse(f"{what} must be a finite number")
+        if lo is not None and (val < lo or val > hi):
+            raise refuse(f"{what} must be in [{lo}, {hi}]")
+        return val
+
+    if len(words) != 2 or words[1] != "1":
+        raise refuse("unsupported strips version")
+    shape()
+    next_line("count")
+    if len(words) != 2 or words[0] != "count":
+        raise refuse("expected 'count N'")
+    count = number(1, STRIPS_SECTION_MAX, "strips count")
+    if count == 0:
+        raise refuse("strips section must have at least one strip")
+    shape()
+
+    seen_sources: set[str] = set()
+    printed_ch: set[int] = set()
+    ext_cursor = 0
+
+    for _ in range(count):
+        next_line("strip")
+        if len(words) != 4 or words[0] != "strip":
+            raise refuse("expected 'strip SOURCE TAP WIDTH'")
+        src_id, tap = words[1], words[2]
+        if not _SECTION_SET_ID.fullmatch(src_id):
+            raise refuse("strip source ID must match [a-z][a-z0-9-]{0,31}")
+        if src_id in seen_sources:
+            raise refuse("duplicate strip source ID")
+        seen_sources.add(src_id)
+        if tap not in ("monitor", "print"):
+            raise refuse("strip tap must be monitor or print")
+        width = number(3, STRIPS_SECTION_WIDTH, "strip width")
+        if width == 0:
+            raise refuse("strip width must be at least 1")
+        shape()
+
+        next_line("ch")
+        if len(words) != width + 1 or words[0] != "ch":
+            raise refuse(f"expected 'ch' followed by {width} channel indices")
+        max_ch = (MONITOR_SECTION_NET - 1) if tap == "print" else (MONITOR_SECTION_USB + MONITOR_SECTION_NET - 1)
+        channels: list[int] = []
+        ch_seen: set[int] = set()
+        for c in range(width):
+            ch = number(c + 1, max_ch, "strip channel")
+            if ch in ch_seen:
+                raise refuse("duplicate channel in strip")
+            ch_seen.add(ch)
+            if tap == "print":
+                if ch in printed_ch:
+                    raise refuse(f"Dante channel {ch} printed by more than one strip")
+                printed_ch.add(ch)
+            channels.append(ch)
+        shape()
+
+        next_line("bypass")
+        if len(words) != 2 or words[0] != "bypass":
+            raise refuse("expected 'bypass 0|1'")
+        bypass = flag(1, "bypass")
+
+        next_line("gate")
+        if len(words) != 10 or words[0] != "gate":
+            raise refuse("expected 'gate EN MODE DET THR RATIO RNG ATK HLD REL'")
+        flag(1, "gate enabled")
+        if words[2] not in ("gate", "expander"):
+            raise refuse("gate mode must be gate or expander")
+        if words[3] not in ("peak", "rms"):
+            raise refuse("gate detector must be peak or rms")
+        real(4, -80.0, 0.0, "gate threshold")
+        real(5, 1.0, 20.0, "gate ratio")
+        real(6, 0.0, 80.0, "gate range")
+        real(7, 0.1, 100.0, "gate attack")
+        real(8, 0.0, 500.0, "gate hold")
+        real(9, 5.0, 2000.0, "gate release")
+
+        next_line("eq")
+        if len(words) != 2 or words[0] != "eq":
+            raise refuse("expected 'eq 0|1'")
+        flag(1, "eq enabled")
+        for _ in range(STRIPS_SECTION_BANDS):
+            next_line("an eq biquad row")
+            if len(words) != 5:
+                raise refuse("expected 'B0 B1 B2 A1 A2'")
+            for k in range(5):
+                real(k, None, None, "eq coeff")
+
+        next_line("comp")
+        if len(words) != 9 or words[0] != "comp":
+            raise refuse("expected 'comp EN DET THR RATIO KNEE ATK REL MKUP'")
+        flag(1, "comp enabled")
+        if words[2] not in ("peak", "rms"):
+            raise refuse("comp detector must be peak or rms")
+        real(3, -60.0, 0.0, "comp threshold")
+        real(4, 1.0, 20.0, "comp ratio")
+        real(5, 0.0, 24.0, "comp knee")
+        real(6, 0.1, 100.0, "comp attack")
+        real(7, 10.0, 2000.0, "comp release")
+        real(8, -12.0, 24.0, "comp makeup")
+
+        ext_base = ext_cursor if tap == "monitor" else None
+        if tap == "monitor":
+            ext_cursor += width
+        found["strips"].append({"sourceId": src_id, "tap": tap, "width": width,
+                                "channels": channels, "extBase": ext_base, "bypass": bypass})
+
+    found["extTotal"] = ext_cursor
+    found["consumed"] = idx
+    return found
+
+
+def read_monitor_section(version: str, lines: list[str], expand_rows: int, parsed_strips: dict | None = None) -> dict:
     """The section from just after the word `monitor` through its `end`:
     `version` is the rest of the monitor line, `lines` every line after it.
     Refused on anything DspStage::load refuses. Returns the shape lines (every
@@ -1950,7 +2117,10 @@ def read_monitor_section(version: str, lines: list[str], expand_rows: int) -> di
         if count == 0:
             raise refuse_source("a monitor section needs at least one source")
         shape()
-        usb, net = found["inputs"]["usb"], found["inputs"]["net"]
+        usb, net, ext = found["inputs"]["usb"], found["inputs"]["net"], found["inputs"]["ext"]
+        ext_start = usb + net
+        total_in = ext_start + ext
+        strip_by_source = {st["sourceId"]: st for st in (parsed_strips["strips"] if parsed_strips else [])}
         sources = found["sources"]
         for _ in range(count):
             next_line("source")
@@ -1974,6 +2144,9 @@ def read_monitor_section(version: str, lines: list[str], expand_rows: int) -> di
                 raise refuse_source("a source has at least one channel")
             row_count = source_number(4, MONITOR_SECTION_SOURCE_ROWS, "source rows")
             shape()
+            src_strip = strip_by_source.get(ident)
+            allow_ext_lo = (ext_start + src_strip["extBase"]) if (src_strip and src_strip["tap"] == "monitor") else total_in
+            allow_ext_hi = (allow_ext_lo + src_strip["width"]) if (src_strip and src_strip["tap"] == "monitor") else total_in
             rows: list[tuple[int, int, float]] = []
             seen: set[tuple[int, int]] = set()
             for _ in range(row_count):
@@ -1981,8 +2154,10 @@ def read_monitor_section(version: str, lines: list[str], expand_rows: int) -> di
                 if len(words) != 3:
                     raise refuse_source("expected 'DEST IN GAIN'")
                 dest = source_number(0, 16 - 1, "source destination")
-                inp = source_number(1, low + size - 1, "source input")
-                if inp < low:
+                inp = source_number(1, total_in - 1, "source input")
+                in_domain = low <= inp < low + size
+                in_ext = ext > 0 and allow_ext_lo <= inp < allow_ext_hi
+                if not in_domain and not in_ext:
                     raise refuse_source(f"a {domain} source reads inputs {low} to {low + size - 1}")
                 if (dest, inp) in seen:
                     raise refuse_source("a (DEST, IN) pair twice in one source")
@@ -1996,6 +2171,23 @@ def read_monitor_section(version: str, lines: list[str], expand_rows: int) -> di
                 # The gain is a number, not shape: a source's level is a live edit.
                 found["shape"].append(f"{words[0]} {words[1]}")
             sources.append({"id": ident, "domain": domain, "width": width, "rows": rows, "label": None})
+        if parsed_strips:
+            src_map = {s["id"]: s for s in sources}
+            for st in parsed_strips["strips"]:
+                src = src_map.get(st["sourceId"])
+                if src is None:
+                    raise ValueError(f"artifact: strips: strip references unknown source '{st['sourceId']}'")
+                if src["width"] != st["width"]:
+                    raise ValueError(f"artifact: strips: strip '{st['sourceId']}' width mismatch")
+                if st["tap"] == "print":
+                    if src["domain"] != "net":
+                        raise ValueError(f"artifact: strips: print strip '{st['sourceId']}' must target a net source")
+                    if any(ch >= net for ch in st["channels"]):
+                        raise ValueError(f"artifact: strips: print strip '{st['sourceId']}' channel beyond net")
+                else:
+                    lo, hi = (0, usb) if src["domain"] == "usb" else (usb, usb + net)
+                    if any(ch < lo or ch >= hi for ch in st["channels"]):
+                        raise ValueError(f"artifact: strips: monitor strip '{st['sourceId']}' channel outside domain")
         # Source labels: zero or more, in source order. Not shape.
         next_line("srclabel or offers")
         last_source = -1
@@ -2046,7 +2238,10 @@ def read_monitor_section(version: str, lines: list[str], expand_rows: int) -> di
         if usb != MONITOR_SECTION_USB:
             raise refuse(f"the usb side has {MONITOR_SECTION_USB} inputs")
         net = number(4, MONITOR_SECTION_NET, "net inputs")
-        ext = number(6, 0, "ext inputs")
+        expected_ext = parsed_strips["extTotal"] if parsed_strips else 0
+        ext = number(6, MONITOR_SECTION_EXT, "ext inputs")
+        if ext != expected_ext:
+            raise refuse(f"inputs ext {ext} does not match monitor strips total {expected_ext}")
         found["inputs"] = {"usb": usb, "net": net, "ext": ext}
         shape()
 
@@ -2246,10 +2441,22 @@ def artifact_shape(text: str) -> str | None:
         out.extend(f"{index} {sections}" for index, sections in enumerate(per_output))
         closing = next_line()
         words = c_words(closing)
+        strips_parsed = None
+        if words and words[0] == "strips":
+            strips_parsed = read_strips_section(" ".join(words[1:]), lines[at:])
+            out.extend(strips_parsed["shape"])
+            at += strips_parsed["consumed"]
+            closing = next_line()
+            words = c_words(closing)
         if words and words[0] == "monitor":
             # The monitor section, all of it but the labels, before the
             # shape's end (read_monitor_section refuses what the loader does).
-            out.extend(read_monitor_section(" ".join(words[1:]), lines[at:], expand_rows)["shape"])
+            mon = read_monitor_section(" ".join(words[1:]), lines[at:], expand_rows, strips_parsed)
+            if strips_parsed and mon["version"] != 2:
+                return None
+            out.extend(mon["shape"])
+        elif strips_parsed:
+            return None
         elif closing != "end" or at != len(lines):
             return None
     except (ValueError, IndexError):

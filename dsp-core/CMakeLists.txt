@@ -38,7 +38,8 @@ if(BUILD_TESTING)
     # The monitor and sources vectors the JS and Python tests share; skipped when absent.
     target_compile_definitions(usb16x16_bridge_tests PRIVATE
         USB16X16_MONITOR_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/../dsp-compiler/fixtures/pinned-monitor-vector.dsp"
-        USB16X16_SOURCES_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/../dsp-compiler/fixtures/pinned-sources-vector.dsp")
+        USB16X16_SOURCES_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/../dsp-compiler/fixtures/pinned-sources-vector.dsp"
+        USB16X16_STRIPS_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/../dsp-compiler/fixtures/pinned-strips-vector.dsp")
     add_test(NAME bridge_core COMMAND usb16x16_bridge_tests)
 
     add_executable(usb16x16_strip_tests tests/strip_tests.cpp)

@@ -52,7 +52,8 @@
 
 import { CHANNELS, validateConfig, speakerSetBass } from '../web-ui/model.mjs';
 import { polarityWarningText } from '../web-ui/crossover-notes.mjs';
-import { monitorTopology } from './bridge-artifact.mjs';
+import { compileStrips, monitorTopology } from './bridge-artifact.mjs';
+import { assertWithinBudget, estimatePresetBudget } from './budget.mjs';
 
 export const SAMPLE_RATE = 48000;
 // Every rate a Dante device can run at (SAMPLE_RATE_DESIGN.md). A preset
@@ -438,7 +439,7 @@ export function alsaDevices(captureDevice, playbackDevice, format = 'S24_3_LE', 
  * sources other than the default one or Dante widths other than 16, or when
  * `sources` is true; otherwise version 1, byte for byte as before.
  */
-export function compile(preset, devices, {shape = 'minimal', monitor = true, sources = false} = {}) {
+export function compile(preset, devices, {shape = 'minimal', monitor = true, sources = false, checkBudget = true} = {}) {
   if (!SHAPES.includes(shape)) throw new Error(`Unknown shape ${shape}; use ${SHAPES.join(' or ')}`);
   const fixed = shape === 'fixed';
   const config = validateConfig(structuredClone(preset));
@@ -449,6 +450,10 @@ export function compile(preset, devices, {shape = 'minimal', monitor = true, sou
   const rate = devices.samplerate;
   if (!DANTE_RATES.includes(rate)) {
     throw new Error(`Sample rate ${rate} is not a Dante rate (${DANTE_RATES.join(', ')})`);
+  }
+  const compiledStrips = compileStrips(config, rate);
+  if (compiledStrips.length && !monitor) {
+    throw new Error('Input strips require the monitor section (omit --no-monitor)');
   }
 
   const plan = planChannels(config, fixed);
@@ -477,10 +482,16 @@ export function compile(preset, devices, {shape = 'minimal', monitor = true, sou
     pipeline,
   };
 
+  const monitorTopo = monitor ? monitorTopology(config, plan, {sources}) : null;
+  const budget = estimatePresetBudget({config: camilla, monitor: monitorTopo, strips: compiledStrips});
+  if (checkBudget) assertWithinBudget(budget);
+
   return {
     config: camilla,
     plan,
-    monitor: monitor ? monitorTopology(config, plan, {sources}) : null,
+    monitor: monitorTopo,
+    strips: compiledStrips,
+    budget,
     report: {
       preset: config.name,
       shape,
@@ -493,6 +504,8 @@ export function compile(preset, devices, {shape = 'minimal', monitor = true, sou
       biquadCount: Object.values(filters).filter(f => f.type === 'Biquad' && f.parameters.type !== 'Free').length,
       placeholderCount: Object.values(filters).filter(f => f.type === 'Biquad' && f.parameters.type === 'Free').length,
       crossoverCount: Object.values(filters).filter(f => f.type === 'BiquadCombo').length,
+      stripCount: compiledStrips.length,
+      budget,
       headroomDb: config.headroomDb,
       worstCaseDbfs: levels,
       warnings: collectWarnings(config, plan, levels),

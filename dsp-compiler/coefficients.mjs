@@ -25,6 +25,7 @@
 // sets b2 and a2 to zero rather than being a special case downstream.
 
 export const SAMPLE_RATE = 48000;
+export const UNITY_SECTION = Object.freeze({b0: 1, b1: 0, b2: 0, a1: 0, a2: 0});
 
 // Butterworth pole Qs by order; a Linkwitz-Riley of order N is the Butterworth
 // of order N/2 applied twice. Order 1 is the lone real pole and carries no Q.
@@ -75,6 +76,16 @@ export function bandBiquad(band, rate = SAMPLE_RATE) {
       (A + 1) - (A - 1) * c + t,
       2 * ((A - 1) - (A + 1) * c),
       (A + 1) - (A - 1) * c - t);
+  }
+  if (band.type === 'lowPass') {
+    return normalise(
+      (1 - c) / 2, 1 - c, (1 - c) / 2,
+      1 + alpha, -2 * c, 1 - alpha);
+  }
+  if (band.type === 'highPass') {
+    return normalise(
+      (1 + c) / 2, -(1 + c), (1 + c) / 2,
+      1 + alpha, -2 * c, 1 - alpha);
   }
   if (band.type !== 'bell') throw new Error(`Unknown band type ${band.type}`);
   return normalise(

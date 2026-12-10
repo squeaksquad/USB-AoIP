@@ -3,6 +3,8 @@
 // playback or the Dante receive side) laid onto the 16-wide programme the rest
 // of the preset works in. Pure: no hardware, no other module of the page.
 
+import { STRIP_TAPS, validateStripSchema } from './strip.mjs';
+
 /** Programme slots by index. The same order as PROGRAMME in the compiler's
  *  bridge-artifact.mjs (sources.test.mjs holds the two together). */
 export const PROGRAMME = Object.freeze(['L', 'R', 'C', 'LFE', 'Ls', 'Rs', 'Lrs', 'Rrs',
@@ -11,7 +13,7 @@ export const PROGRAMME = Object.freeze(['L', 'R', 'C', 'LFE', 'Ls', 'Rs', 'Lrs',
 export const SOURCE_LIMITS = Object.freeze({sources: 12, levelDb: [-60, 12], label: 64});
 export const SOURCE_ID = /^[a-z][a-z0-9-]{0,31}$/;
 export const SOURCE_DOMAINS = Object.freeze(['usb', 'dante']);
-export const STRIP_TAPS = Object.freeze(['monitor', 'print']);
+export { STRIP_TAPS };
 
 const identity = slots => slots.map((dest, input) => [input, dest, 1]);
 const layout = (label, rows) => Object.freeze({
@@ -105,14 +107,7 @@ export function validateIo(io) {
 }
 
 function validateStrip(strip, source, fail) {
-  if (strip === null) return;
-  const plain = v => v !== null && typeof v === 'object' && !Array.isArray(v);
-  if (!plain(strip)) fail(`${source.label}: invalid input strip`);
-  if (!STRIP_TAPS.includes(strip.tap)) fail(`${source.label}: an input strip taps monitor or print`);
-  if (strip.tap === 'print' && source.from !== 'dante') fail(`${source.label}: only a Dante source can print its input strip`);
-  if (typeof strip.bypass !== 'boolean') fail(`${source.label}: input strip bypass: expected on/off`);
-  if (strip.link !== 'all') fail(`${source.label}: an input strip links all its channels`);
-  for (const part of ['gate', 'eq', 'comp']) if (!plain(strip[part])) fail(`${source.label}: input strip ${part} is missing`);
+  validateStripSchema(strip, source, fail);
 }
 
 /**

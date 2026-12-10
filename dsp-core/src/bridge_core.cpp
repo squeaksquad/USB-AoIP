@@ -147,7 +147,183 @@ struct MonitorSection {
 // Reads from just after the word `monitor` through the section's `end`.
 // Strict, as the rest of the loader: every count, index and name is checked,
 // and the error names the offending line.
-MonitorSection read_monitor_section(ArtifactReader& reader, const std::size_t expand_rows) {
+struct StripsSection {
+    std::vector<StripSpec> specs;
+    std::vector<StripParams> params;
+    std::vector<std::string> shape;
+    std::size_t ext_total{0};
+};
+
+StripsSection read_strips_section(ArtifactReader& reader) {
+    StripsSection out;
+    std::string text;
+    std::vector<std::string> words;
+    // Literal prefix "dsp artifact: strips: " is also the binary capability
+    // marker checked by usb16x16-web and usb16x16-apply (control.strips).
+    const auto refuse = [&text](const std::string& why) -> std::runtime_error {
+        return std::runtime_error("dsp artifact: strips: " + why + " in '" + text + "'");
+    };
+    const auto next = [&](const char* what) {
+        if (!reader.line(text)) {
+            throw std::runtime_error(std::string("dsp artifact: strips: unexpected end, expected ") + what);
+        }
+        words = split_words(text);
+    };
+    const auto shape = [&]() {
+        std::string canonical;
+        for (std::size_t i = 0; i < words.size(); ++i) {
+            if (i != 0) canonical.push_back(' ');
+            canonical += words[i];
+        }
+        out.shape.push_back(std::move(canonical));
+    };
+    const auto number = [&](const std::size_t at, const std::size_t limit, const char* what) {
+        std::size_t value = 0;
+        if (at >= words.size() || !whole(words[at], limit, value)) {
+            throw refuse(std::string(what) + " must be a whole number no larger than " + std::to_string(limit));
+        }
+        return value;
+    };
+    const auto flag = [&](const std::size_t at, const char* what) {
+        if (at >= words.size() || (words[at] != "0" && words[at] != "1")) {
+            throw refuse(std::string(what) + " must be 0 or 1");
+        }
+        return words[at] == "1";
+    };
+    const auto real_val = [&](const std::size_t at, const char* what) {
+        if (at >= words.size()) throw refuse(std::string("missing ") + what);
+        double value = 0.0;
+        std::size_t used = 0;
+        if (words[at].find_first_not_of("+-0123456789.eE") == std::string::npos) {
+            try {
+                value = std::stod(words[at], &used);
+            } catch (const std::exception&) {
+                used = 0;
+            }
+        }
+        if (used != words[at].size() || !std::isfinite(value)) {
+            throw refuse(std::string(what) + " must be a finite number");
+        }
+        return value;
+    };
+
+    text = "strips " + reader.rest_of_line();
+    words = split_words(text);
+    if (words.size() != 2 || words[1] != "1") throw refuse("unsupported strips version");
+    shape();
+
+    next("count");
+    if (words.size() != 2 || words[0] != "count") throw refuse("expected 'count N'");
+    const std::size_t count = number(1, kMaxStrips, "strips count");
+    if (count == 0) throw refuse("strips section must have at least one strip");
+    shape();
+
+    std::array<bool, kMaxDanteRx> printed_ch{};
+    std::size_t ext_cursor = 0;
+
+    for (std::size_t i = 0; i < count; ++i) {
+        next("strip");
+        if (words.size() != 4 || words[0] != "strip") throw refuse("expected 'strip SOURCE TAP WIDTH'");
+        StripSpec sp;
+        sp.source_id = words[1];
+        if (!set_id_ok(sp.source_id)) throw refuse("strip source ID must match [a-z][a-z0-9-]{0,31}");
+        if (std::any_of(out.specs.begin(), out.specs.end(),
+                        [&](const StripSpec& prev) { return prev.source_id == sp.source_id; })) {
+            throw refuse("duplicate strip source ID");
+        }
+        if (words[2] == "monitor") sp.tap = StripTap::monitor;
+        else if (words[2] == "print") sp.tap = StripTap::print;
+        else throw refuse("strip tap must be monitor or print");
+        sp.width = number(3, kMaxStripChannels, "strip width");
+        if (sp.width == 0) throw refuse("strip width must be at least 1");
+        shape();
+
+        next("ch");
+        if (words.size() != sp.width + 1 || words[0] != "ch") {
+            throw refuse("expected 'ch' followed by " + std::to_string(sp.width) + " channel indices");
+        }
+        const std::size_t max_ch = (sp.tap == StripTap::print) ? (kMaxDanteRx - 1) : (kUsbChannels + kMaxDanteRx - 1);
+        std::array<bool, kUsbChannels + kMaxDanteRx> ch_seen{};
+        for (std::size_t c = 0; c < sp.width; ++c) {
+            const std::size_t ch = number(c + 1, max_ch, "strip channel");
+            if (ch_seen[ch]) throw refuse("duplicate channel in strip");
+            ch_seen[ch] = true;
+            if (sp.tap == StripTap::print) {
+                if (printed_ch[ch]) throw refuse("Dante channel printed by more than one strip");
+                printed_ch[ch] = true;
+            }
+            sp.channels[c] = ch;
+            if (sp.tap == StripTap::monitor) {
+                sp.ext_out[c] = ext_cursor + c;
+            }
+        }
+        if (sp.tap == StripTap::monitor) ext_cursor += sp.width;
+        shape();
+
+        StripParams pm;
+        next("bypass");
+        if (words.size() != 2 || words[0] != "bypass") throw refuse("expected 'bypass 0|1'");
+        pm.bypass = flag(1, "bypass");
+
+        next("gate");
+        if (words.size() != 10 || words[0] != "gate") {
+            throw refuse("expected 'gate EN MODE DET THR RATIO RNG ATK HLD REL'");
+        }
+        pm.gate.enabled = flag(1, "gate enabled");
+        if (words[2] == "gate") pm.gate.mode = GateMode::gate;
+        else if (words[2] == "expander") pm.gate.mode = GateMode::expander;
+        else throw refuse("gate mode must be gate or expander");
+        if (words[3] == "peak") pm.gate.detector = DetectorKind::peak;
+        else if (words[3] == "rms") pm.gate.detector = DetectorKind::rms;
+        else throw refuse("gate detector must be peak or rms");
+        pm.gate.threshold_db = real_val(4, "gate threshold");
+        pm.gate.ratio = real_val(5, "gate ratio");
+        pm.gate.range_db = real_val(6, "gate range");
+        pm.gate.attack_ms = real_val(7, "gate attack");
+        pm.gate.hold_ms = real_val(8, "gate hold");
+        pm.gate.release_ms = real_val(9, "gate release");
+
+        next("eq");
+        if (words.size() != 2 || words[0] != "eq") throw refuse("expected 'eq 0|1'");
+        pm.eq.enabled = flag(1, "eq enabled");
+        for (std::size_t b = 0; b < kStripEqBands; ++b) {
+            next("an eq biquad row");
+            if (words.size() != 5) throw refuse("expected 'B0 B1 B2 A1 A2'");
+            pm.eq.bands[b] = {real_val(0, "b0"), real_val(1, "b1"), real_val(2, "b2"),
+                              real_val(3, "a1"), real_val(4, "a2")};
+        }
+
+        next("comp");
+        if (words.size() != 9 || words[0] != "comp") {
+            throw refuse("expected 'comp EN DET THR RATIO KNEE ATK REL MKUP'");
+        }
+        pm.comp.enabled = flag(1, "comp enabled");
+        if (words[2] == "peak") pm.comp.detector = DetectorKind::peak;
+        else if (words[2] == "rms") pm.comp.detector = DetectorKind::rms;
+        else throw refuse("comp detector must be peak or rms");
+        pm.comp.threshold_db = real_val(3, "comp threshold");
+        pm.comp.ratio = real_val(4, "comp ratio");
+        pm.comp.knee_db = real_val(5, "comp knee");
+        pm.comp.attack_ms = real_val(6, "comp attack");
+        pm.comp.release_ms = real_val(7, "comp release");
+        pm.comp.makeup_db = real_val(8, "comp makeup");
+
+        try {
+            StripBank::validate_params(pm, sp.source_id);
+        } catch (const std::runtime_error& e) {
+            throw std::runtime_error(std::string("dsp artifact: strips: ") + e.what());
+        }
+
+        out.specs.push_back(std::move(sp));
+        out.params.push_back(pm);
+    }
+
+    out.ext_total = ext_cursor;
+    return out;
+}
+
+MonitorSection read_monitor_section(ArtifactReader& reader, const std::size_t expand_rows,
+                                    const StripsSection* const strips_sec = nullptr) {
     MonitorSection section;
     MonitorTopology& topology = section.topology;
     std::string text;
@@ -193,7 +369,12 @@ MonitorSection read_monitor_section(ArtifactReader& reader, const std::size_t ex
             throw refuse("the usb side has " + std::to_string(kUsbChannels) + " inputs");
         }
         topology.inputs_net = number(4, kMaxDanteRx, "net inputs");
-        topology.inputs_ext = number(6, 0, "ext inputs");
+        const std::size_t expected_ext = strips_sec != nullptr ? strips_sec->ext_total : 0;
+        topology.inputs_ext = number(6, kMaxExtInputs, "ext inputs");
+        if (topology.inputs_ext != expected_ext) {
+            throw refuse("inputs ext " + std::to_string(topology.inputs_ext) +
+                         " does not match monitor strips total " + std::to_string(expected_ext));
+        }
         shape();
     }
 
@@ -293,6 +474,9 @@ MonitorSection read_monitor_section(ArtifactReader& reader, const std::size_t ex
         shape();
         const std::size_t usb = topology.inputs_usb;
         const std::size_t net = topology.inputs_net;
+        const std::size_t ext = topology.inputs_ext;
+        const std::size_t ext_start = usb + net;
+        const std::size_t total_in = ext_start + ext;
         for (std::size_t index = 0; index < count; ++index) {
             next("source");
             if (words.size() != 5 || words[0] != "source") throw refuse_source("expected 'source ID DOMAIN WIDTH ROWS'");
@@ -318,18 +502,31 @@ MonitorSection read_monitor_section(ArtifactReader& reader, const std::size_t ex
             const std::size_t rows = source_number(4, kMaxSourceRows, "source rows");
             shape();
             const std::string domain = words[2];
-            std::vector<bool> seen(kProgrammeChannels * (kUsbChannels + kMaxDanteRx), false);
+            std::size_t allow_ext_lo = total_in;
+            std::size_t allow_ext_hi = total_in;
+            if (strips_sec != nullptr) {
+                for (const auto& sp : strips_sec->specs) {
+                    if (sp.source_id == source.id && sp.tap == StripTap::monitor) {
+                        allow_ext_lo = ext_start + sp.ext_out[0];
+                        allow_ext_hi = allow_ext_lo + sp.width;
+                        break;
+                    }
+                }
+            }
+            std::vector<bool> seen(kProgrammeChannels * total_in, false);
             for (std::size_t row = 0; row < rows; ++row) {
                 next("a source row");
                 if (words.size() != 3) throw refuse_source("expected 'DEST IN GAIN'");
                 MonitorTopology::SourceRow entry;
                 entry.dest = source_number(0, kProgrammeChannels - 1, "source destination");
-                entry.in = source_number(1, low + size - 1, "source input");
-                if (entry.in < low) {
+                entry.in = source_number(1, total_in - 1, "source input");
+                const bool in_domain = entry.in >= low && entry.in < low + size;
+                const bool in_ext = ext > 0 && entry.in >= allow_ext_lo && entry.in < allow_ext_hi;
+                if (!in_domain && !in_ext) {
                     throw refuse_source("a " + domain + " source reads inputs " + std::to_string(low) + " to " +
                                         std::to_string(low + size - 1));
                 }
-                const std::size_t pair = entry.dest * (kUsbChannels + kMaxDanteRx) + entry.in;
+                const std::size_t pair = entry.dest * total_in + entry.in;
                 if (seen[pair]) throw refuse_source("a (DEST, IN) pair twice in one source");
                 seen[pair] = true;
                 double gain = 0.0;
@@ -348,6 +545,36 @@ MonitorSection read_monitor_section(ArtifactReader& reader, const std::size_t ex
                 section.shape.push_back(words[0] + " " + words[1]);
             }
             topology.sources.push_back(std::move(source));
+        }
+        if (strips_sec != nullptr) {
+            for (const auto& sp : strips_sec->specs) {
+                const std::size_t sidx = topology.source_index(sp.source_id);
+                if (sidx == MonitorTopology::npos) {
+                    throw std::runtime_error("dsp artifact: strips: strip references unknown source '" + sp.source_id + "'");
+                }
+                const auto& src = topology.sources[sidx];
+                if (src.width != sp.width) {
+                    throw std::runtime_error("dsp artifact: strips: strip '" + sp.source_id + "' width mismatch");
+                }
+                if (sp.tap == StripTap::print) {
+                    if (src.domain != MonitorTopology::Domain::net) {
+                        throw std::runtime_error("dsp artifact: strips: print strip '" + sp.source_id + "' must target a net source");
+                    }
+                    for (std::size_t c = 0; c < sp.width; ++c) {
+                        if (sp.channels[c] >= net) {
+                            throw std::runtime_error("dsp artifact: strips: print strip '" + sp.source_id + "' channel beyond net");
+                        }
+                    }
+                } else {
+                    const std::size_t lo = (src.domain == MonitorTopology::Domain::usb) ? 0 : usb;
+                    const std::size_t hi = (src.domain == MonitorTopology::Domain::usb) ? usb : (usb + net);
+                    for (std::size_t c = 0; c < sp.width; ++c) {
+                        if (sp.channels[c] < lo || sp.channels[c] >= hi) {
+                            throw std::runtime_error("dsp artifact: strips: monitor strip '" + sp.source_id + "' channel outside source domain");
+                        }
+                    }
+                }
+            }
         }
         // Source labels: zero or more, in source order. Not shape.
         next("srclabel or offers");
@@ -538,6 +765,10 @@ DspStage::DspStage(DspStage&& other) noexcept
       source_rows_(std::move(other.source_rows_)),
       source_spans_(other.source_spans_),
       source_domain_(other.source_domain_),
+      strip_specs_(std::move(other.strip_specs_)),
+      strip_params_(std::move(other.strip_params_)),
+      strips_shape_(std::move(other.strips_shape_)),
+      monitor_strips_(std::move(other.monitor_strips_)),
       source_state_(other.source_state_),
       source_sets_(other.source_sets_),
       source_back_(other.source_back_),
@@ -594,6 +825,10 @@ DspStage& DspStage::operator=(DspStage&& other) noexcept {
         source_rows_ = std::move(other.source_rows_);
         source_spans_ = other.source_spans_;
         source_domain_ = other.source_domain_;
+        strip_specs_ = std::move(other.strip_specs_);
+        strip_params_ = std::move(other.strip_params_);
+        strips_shape_ = std::move(other.strips_shape_);
+        monitor_strips_ = std::move(other.monitor_strips_);
         source_state_ = other.source_state_;
         source_sets_ = other.source_sets_;
         source_back_ = other.source_back_;
@@ -710,13 +945,39 @@ DspStage DspStage::load(const std::string_view text, const unsigned running_rate
         numbers.output_gain[output] = gain;
         stage.delay_samples_ = std::max(stage.delay_samples_, delay);
     }
-    const std::string closing = reader.word("'end'");
+    std::string closing = reader.word("'end'");
+    StripsSection strips_sec;
+    bool have_strips = false;
+    if (closing == "strips") {
+        strips_sec = read_strips_section(reader);
+        have_strips = true;
+        closing = reader.word("'monitor'");
+    }
     if (closing == "monitor") {
-        MonitorSection section = read_monitor_section(reader, stage.expand_.size());
+        MonitorSection section = read_monitor_section(reader, stage.expand_.size(), have_strips ? &strips_sec : nullptr);
+        if (have_strips && section.topology.version != 2U) {
+            throw std::runtime_error("dsp artifact: strips: strips section requires monitor 2");
+        }
         stage.has_monitor_ = true;
         stage.monitor_ = std::move(section.topology);
         stage.monitor_shape_ = std::move(section.shape);
         stage.expand_view_ = std::move(section.expand_view);
+        if (have_strips) {
+            stage.strip_specs_ = std::move(strips_sec.specs);
+            stage.strip_params_ = std::move(strips_sec.params);
+            stage.strips_shape_ = std::move(strips_sec.shape);
+            std::vector<StripSpec> mon_specs;
+            std::vector<StripParams> mon_params;
+            for (std::size_t i = 0; i < stage.strip_specs_.size(); ++i) {
+                if (stage.strip_specs_[i].tap == StripTap::monitor) {
+                    mon_specs.push_back(stage.strip_specs_[i]);
+                    mon_params.push_back(stage.strip_params_[i]);
+                }
+            }
+            if (!mon_specs.empty()) {
+                stage.monitor_strips_.configure(std::move(mon_specs), mon_params, stage.rate_);
+            }
+        }
         stage.monitor_sets_ = stage.monitor_.sets.size();
         for (std::size_t set = 0; set < stage.monitor_sets_; ++set) {
             stage.fold_first_[set] = static_cast<std::uint32_t>(stage.folds_.size());
@@ -756,6 +1017,8 @@ DspStage DspStage::load(const std::string_view text, const unsigned running_rate
                 }
             }
         }
+    } else if (have_strips) {
+        throw std::runtime_error("dsp artifact: strips: strips section requires monitor 2");
     } else if (closing != "end") {
         throw std::runtime_error("dsp artifact: expected 'end', found '" + closing + "'");
     }
@@ -804,6 +1067,9 @@ std::string DspStage::shape_text(const DspStage& stage) {
     out += "output " + std::to_string(kChannels) + "\n";
     for (std::size_t output = 0; output < kChannels; ++output) {
         out += std::to_string(output) + " " + std::to_string(stage.outputs_[output].count) + "\n";
+    }
+    for (const std::string& line : stage.strips_shape_) {
+        out += line + "\n";
     }
     // The monitor section, all of it but the labels, as the artifact wrote it
     // (fold gains included: they are shape). Absent, nothing: the shape of an

@@ -2730,6 +2730,42 @@ void test_sources_requests_cross_threads() {
 
 } // namespace
 
+void test_strips_vector_and_shape() {
+#ifdef USB16X16_STRIPS_FIXTURE
+    std::ifstream file(USB16X16_STRIPS_FIXTURE, std::ios::binary);
+    if (!file) {
+        std::cout << "note: " << USB16X16_STRIPS_FIXTURE << " not found; strips fixture check skipped\n";
+        return;
+    }
+    std::ostringstream bytes;
+    bytes << file.rdbuf();
+    const std::string artifact = bytes.str();
+    const char* const kStripsKey = "e4519c6cf9d9cb4da638be2d070ef14fd225184106354a1d84dd3e29ebe53d0d";
+    auto stage = usb16x16::DspStage::load(artifact);
+    check(stage.has_strips(), "strips fixture reports has_strips()");
+    check(stage.strip_specs().size() == 2, "two strips parsed");
+    check(stage.monitor_strips().count() == 1, "one monitor-tap strip in Bank A");
+    check(stage.in_channels() == 34, "in_channels = 16 usb + 16 net + 2 ext");
+    check(stage.shape_key() == kStripsKey, "strips shape key matches pinned JS/Python vector");
+
+    // Live bypass/param edits keep the exact same shape key and publish succeeds.
+    const std::string live_edit = replaced(
+        replaced(artifact, "bypass 0\n", "bypass 1\n"),
+        "comp 1 rms -18 4 6 10 100 2\n",
+        "comp 0 peak -24 8 12 2 200 6\n");
+    auto updated = usb16x16::DspStage::load(live_edit);
+    check(updated.shape_key() == kStripsKey, "live strip edit preserves shape key");
+    std::string reason;
+    check(stage.publish(updated, reason), "live strip edit publishes cleanly: " + reason);
+
+    // Changing a strip's channels changes shape and is refused by publish().
+    const std::string moved = replaced(artifact, "ch 0 1\n", "ch 2 3\n");
+    auto moved_stage = usb16x16::DspStage::load(moved);
+    check(moved_stage.shape_key() != kStripsKey, "strip channel change changes shape key");
+    check(!stage.publish(moved_stage, reason), "strip channel change refused by publish");
+#endif
+}
+
 int main() {
     test_monitor_default_is_untouched();
     test_monitor_ramp_reaches_its_target_exactly();
@@ -2785,6 +2821,7 @@ int main() {
     test_sources_refusals_and_state();
     test_sources_process_does_not_allocate();
     test_sources_requests_cross_threads();
+    test_strips_vector_and_shape();
 
     test_level_meter_measures_a_window();
     test_level_meter_closes_windows_on_block_boundaries();

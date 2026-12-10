@@ -1,5 +1,6 @@
 // Browser-only design model. No hardware commands or CamillaDSP configuration output.
 import { defaultIo, defaultSources, validateIo, validateSources } from './sources.mjs';
+import { normalizeStrip } from './strip.mjs';
 
 export const CHANNELS = 16;
 export const FREQUENCIES = [25, 40, 63, 100, 160, 250, 400, 630, 1000, 1600, 2500, 4000, 6300, 10000, 14000, 18000];
@@ -181,6 +182,13 @@ export function readPreset(text) {
     parsed = migrated.config; notes.push(...migrated.notes);
   }
   if (parsed?.version === 3) parsed = migrateV3Preset(parsed);
+  if (Array.isArray(parsed?.sources)) {
+    for (const s of parsed.sources) {
+      if (s && typeof s === 'object' && s.strip !== null && s.strip !== undefined) {
+        s.strip = normalizeStrip(s.strip);
+      }
+    }
+  }
   return {config: validateConfig(parsed), notes};
 }
 

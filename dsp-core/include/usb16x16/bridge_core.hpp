@@ -1,5 +1,7 @@
 #pragma once
 
+#include "usb16x16/input_strip.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -25,6 +27,7 @@ constexpr std::size_t kChannels = kProgrammeChannels;
 constexpr std::size_t kMaxDanteRx = 32;
 constexpr std::size_t kMaxDanteTx = 32;
 constexpr std::size_t kMaxSources = 12;
+constexpr std::size_t kMaxExtInputs = kMaxSources * kMaxDanteRx;
 // Mix rows one source may carry (`source ID DOMAIN WIDTH ROWS`).
 constexpr std::size_t kMaxSourceRows = 64;
 constexpr double kNominalRate = 48000.0;
@@ -311,6 +314,14 @@ public:
     [[nodiscard]] bool has_monitor() const noexcept { return has_monitor_; }
     [[nodiscard]] const MonitorTopology& monitor() const noexcept { return monitor_; }
     [[nodiscard]] const MonitorTopology& topology() const noexcept { return monitor_; }
+    // Input strips (Phase B, `strips 1` section). `strip_specs()` / `strip_params()`
+    // hold every parsed strip (both monitor and print taps) in artifact order;
+    // `monitor_strips()` is Bank A (monitor-tap strips run inside DspStage::process).
+    [[nodiscard]] bool has_strips() const noexcept { return !strip_specs_.empty(); }
+    [[nodiscard]] const std::vector<StripSpec>& strip_specs() const noexcept { return strip_specs_; }
+    [[nodiscard]] const std::vector<StripParams>& strip_params() const noexcept { return strip_params_; }
+    [[nodiscard]] const StripBank& monitor_strips() const noexcept { return monitor_strips_; }
+    [[nodiscard]] StripBank& monitor_strips() noexcept { return monitor_strips_; }
     // The stage's input width: 16 (the USB side) for an artifact without a
     // `monitor 2` section, else usb + net + ext as it declares. The output
     // width is 16.
@@ -560,6 +571,11 @@ private:
     std::vector<SourceRowSpec> source_rows_;
     std::array<FoldSpan, kMaxSources> source_spans_{};
     std::array<std::uint8_t, kMaxSources> source_domain_{};
+    // Input strips (Phase B, `strips 1` section).
+    std::vector<StripSpec> strip_specs_;
+    std::vector<StripParams> strip_params_;
+    std::vector<std::string> strips_shape_;
+    StripBank monitor_strips_;
     // Audio thread only.
     SourceMixState source_state_{};
     // The gains on their way from the control thread: three sets, of which

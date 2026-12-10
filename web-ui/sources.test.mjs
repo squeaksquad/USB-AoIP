@@ -4,6 +4,7 @@ import { PROGRAMME, SOURCE_LAYOUTS, SOURCE_LAYOUT_IDS, SOURCE_LIMITS, CUSTOM_LAY
   sourceRows, validateIo, validateSources, addSource, removeSource, sourceHeadroomDb } from './sources.mjs';
 import { PROGRAMME as COMPILER_PROGRAMME } from '../dsp-compiler/bridge-artifact.mjs';
 import { createConfig, validateConfig } from './model.mjs';
+import { defaultStrip } from './strip.mjs';
 
 const slot = name => PROGRAMME.indexOf(name);
 const source = (extra = {}) => ({id: 'src', label: 'Source', from: 'usb', first: 0, width: 2, layout: '2.0', map: null, levelDb: 0, offered: null, strip: null, ...extra});
@@ -11,7 +12,7 @@ const buses = [{id: 'speakers'}, {id: 'phones'}];
 const check = (list, io = defaultIo()) => validateSources(list, io, buses);
 /** Where each channel of a standard layout lands, by programme name. */
 const lands = id => SOURCE_LAYOUTS[id].rows.map(row => PROGRAMME[row.dest]);
-const strip = (extra = {}) => ({tap: 'monitor', bypass: false, link: 'all', gate: {enabled: false}, eq: {enabled: false, bands: []}, comp: {enabled: false}, ...extra});
+const strip = (extra = {}) => ({...defaultStrip('monitor'), ...extra});
 
 test('the programme order is the compiler\'s', () => {
   assert.deepEqual([...PROGRAMME], [...COMPILER_PROGRAMME]);
@@ -329,7 +330,7 @@ test('a source moves between the computer and Dante, and a printed strip stops p
   setSourceFrom(c, 'pair', 'dante');
   assert.deepEqual([c.sources[1].from, c.sources[1].first], ['dante', 14]);
   validateConfig(c);
-  c.sources[1].strip = {tap: 'print', bypass: false, link: 'all', gate: {}, eq: {}, comp: {}};
+  c.sources[1].strip = defaultStrip('print');
   setSourceFrom(c, 'pair', 'usb');
   assert.equal(c.sources[1].strip.tap, 'monitor');
   validateConfig(c);

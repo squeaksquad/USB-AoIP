@@ -14,8 +14,9 @@
 // signed linear gain here, and a mute becomes a gain of zero: the bridge should
 // multiply, not branch, on the audio path.
 
-import { bandBiquad, crossoverBiquads } from './coefficients.mjs';
+import { bandBiquad, crossoverBiquads, UNITY_SECTION } from './coefficients.mjs';
 import { defaultIo, defaultSources, isDefaultUsbOnlySources, sourceRows } from '../web-ui/sources.mjs';
+import { STRIP_BAND_COUNT, STRIP_LIMITS, stripBandIsUnity } from '../web-ui/strip.mjs';
 
 export const ARTIFACT_VERSION = 1;
 // 10 ms at 48 kHz, the alignment delay ceiling model.mjs validates against.
@@ -168,6 +169,9 @@ export function bridgeArtifact(result, {presetName} = {}) {
       lines.push([s.b0, s.b1, s.b2, s.a1, s.a2].map(number).join(' '));
     }
   }
+  if (result.strips?.length) {
+    lines.push(...stripsSection(result.strips));
+  }
   if (result.monitor) {
     const tags = config.mixers.expand.mapping.flatMap(entry =>
       entry.sources.map(() => result.monitor.channelSet[entry.dest]));
@@ -175,6 +179,227 @@ export function bridgeArtifact(result, {presetName} = {}) {
   }
   lines.push('end');
   return `${lines.join('\n')}\n`;
+}
+
+// ------------------------------------------------------------- strips section
+//
+// Phase B: fixed-strip multi-channel input DSP (`strips 1`), emitted between
+// `output` and `monitor 2` when at least one source has a non-null `strip`.
+//
+//     strips 1
+//     count N                                 1..12
+//     strip SOURCE TAP WIDTH                  shape; TAP monitor|print; WIDTH 1..32
+//     ch IN_0 ... IN_{W-1}                    shape; stage input (monitor) or Dante RX (print)
+//     bypass 0|1                              live
+//     gate EN MODE DET THR RATIO RNG ATK HLD REL    live
+//     eq EN                                   live
+//     B0 B1 B2 A1 A2                          4 lines, live
+//     comp EN DET THR RATIO KNEE ATK REL MKUP live
+//
+// Shape is ONLY `strips 1`, `count N`, `strip ...`, and `ch ...`. All DSP
+// parameters and bypass state are live-editable without a restart.
+
+export const STRIPS_VERSION = 1;
+export const STRIPS_LIMITS = Object.freeze({strips: 12, width: 32, bands: STRIP_BAND_COUNT});
+
+/** Compile a preset's non-null source strips into artifact-ready descriptors. */
+export function compileStrips(model, rate) {
+  const io = model.io ?? defaultIo();
+  const sources = model.sources ?? [];
+  const out = [];
+  for (const source of sources) {
+    if (!source.strip) continue;
+    const st = source.strip;
+    const offset = st.tap === 'monitor' && source.from === 'dante' ? io.usb : 0;
+    const channels = Array.from({length: source.width}, (_, c) => offset + source.first + c);
+    const sections = st.eq.bands.map(band =>
+      (!st.eq.enabled || stripBandIsUnity(band) ? {...UNITY_SECTION} : bandBiquad(band, rate)));
+    out.push({
+      sourceId: source.id,
+      tap: st.tap,
+      width: source.width,
+      channels,
+      bypass: st.bypass,
+      gate: {...st.gate},
+      eq: {enabled: st.eq.enabled, sections},
+      comp: {...st.comp},
+    });
+  }
+  return out;
+}
+
+/** The `strips 1` artifact lines for a non-empty compiled strips list. */
+export function stripsSection(strips) {
+  const lines = [`strips ${STRIPS_VERSION}`, `count ${strips.length}`];
+  for (const s of strips) {
+    lines.push(`strip ${s.sourceId} ${s.tap} ${s.width}`);
+    lines.push(`ch ${s.channels.join(' ')}`);
+    lines.push(`bypass ${s.bypass ? 1 : 0}`);
+    const g = s.gate;
+    lines.push([
+      'gate', g.enabled ? 1 : 0, g.mode, g.detector,
+      number(g.thresholdDb), number(g.ratio), number(g.rangeDb),
+      number(g.attackMs), number(g.holdMs), number(g.releaseMs),
+    ].join(' '));
+    lines.push(`eq ${s.eq.enabled ? 1 : 0}`);
+    for (const sec of s.eq.sections) {
+      lines.push([sec.b0, sec.b1, sec.b2, sec.a1, sec.a2].map(number).join(' '));
+    }
+    const c = s.comp;
+    lines.push([
+      'comp', c.enabled ? 1 : 0, c.detector,
+      number(c.thresholdDb), number(c.ratio), number(c.kneeDb),
+      number(c.attackMs), number(c.releaseMs), number(c.makeupDb),
+    ].join(' '));
+  }
+  return lines;
+}
+
+/**
+ * Parse a `strips 1` section starting at `lines[at]`. Strict: refuses what
+ * the bridge loader and applier refuse. Returns `{strips, shape, at}` with
+ * `at` at the first line after the section (`monitor` or `end`).
+ */
+function readStrips(lines, at) {
+  let text = '';
+  let words = [];
+  const refuse = why => new Error(`strips: ${why} in '${text}'`);
+  const next = what => {
+    if (at >= lines.length) throw new Error(`strips: unexpected end, expected ${what}`);
+    text = lines[at++];
+    words = text.split(/\s+/);
+  };
+  const shape = [];
+  const keep = () => shape.push(words.join(' '));
+  const whole = (index, limit, what) => {
+    const value = words[index];
+    if (value === undefined || !/^\d{1,9}$/.test(value) || Number(value) > limit) {
+      throw refuse(`${what} must be a whole number no larger than ${limit}`);
+    }
+    return Number(value);
+  };
+  const real = (index, [lo, hi], what) => {
+    const value = words[index];
+    const num = Number(value);
+    if (value === undefined || !/^[-+0-9.eE]+$/.test(value) || !Number.isFinite(num) || num < lo || num > hi) {
+      throw refuse(`${what} must be a finite number in [${lo}, ${hi}]`);
+    }
+    return num;
+  };
+  const flag = (index, what) => {
+    if (words[index] !== '0' && words[index] !== '1') throw refuse(`${what} must be 0 or 1`);
+    return words[index] === '1';
+  };
+
+  next('strips');
+  if (words.length !== 2 || words[0] !== 'strips' || words[1] !== String(STRIPS_VERSION)) {
+    throw refuse('unsupported strips version');
+  }
+  keep();
+  next('count');
+  if (words.length !== 2 || words[0] !== 'count') throw refuse("expected 'count N'");
+  const count = whole(1, STRIPS_LIMITS.strips, 'strips count');
+  if (count === 0) throw refuse('strips section must have at least one strip');
+  keep();
+
+  const strips = [];
+  const seenSources = new Set();
+  const printedChannels = new Set();
+  let extCursor = 0;
+
+  for (let i = 0; i < count; i += 1) {
+    next('strip');
+    if (words.length !== 4 || words[0] !== 'strip') throw refuse("expected 'strip SOURCE TAP WIDTH'");
+    const sourceId = words[1];
+    if (!SET_ID.test(sourceId)) throw refuse('strip source ID must match [a-z][a-z0-9-]{0,31}');
+    if (seenSources.has(sourceId)) throw refuse('duplicate strip source ID');
+    seenSources.add(sourceId);
+    const tap = words[2];
+    if (tap !== 'monitor' && tap !== 'print') throw refuse('strip tap must be monitor or print');
+    const width = whole(3, STRIPS_LIMITS.width, 'strip width');
+    if (width === 0) throw refuse('strip width must be at least 1');
+    keep();
+
+    next('ch');
+    if (words.length !== width + 1 || words[0] !== 'ch') throw refuse(`expected 'ch' followed by ${width} channel indices`);
+    const maxCh = tap === 'print' ? MONITOR_LIMITS.net - 1 : MONITOR_LIMITS.usb + MONITOR_LIMITS.net - 1;
+    const channels = [];
+    const chSeen = new Set();
+    for (let c = 0; c < width; c += 1) {
+      const ch = whole(c + 1, maxCh, 'strip channel');
+      if (chSeen.has(ch)) throw refuse('duplicate channel in strip');
+      chSeen.add(ch);
+      if (tap === 'print') {
+        if (printedChannels.has(ch)) throw refuse(`Dante channel ${ch} printed by more than one strip`);
+        printedChannels.add(ch);
+      }
+      channels.push(ch);
+    }
+    keep();
+
+    next('bypass');
+    if (words.length !== 2 || words[0] !== 'bypass') throw refuse("expected 'bypass 0|1'");
+    const bypass = flag(1, 'bypass');
+
+    next('gate');
+    if (words.length !== 10 || words[0] !== 'gate') throw refuse("expected 'gate EN MODE DET THR RATIO RNG ATK HLD REL'");
+    const gate = {
+      enabled: flag(1, 'gate enabled'),
+      mode: words[2],
+      detector: words[3],
+      thresholdDb: real(4, STRIP_LIMITS.gate.thresholdDb, 'gate threshold'),
+      ratio: real(5, STRIP_LIMITS.gate.ratio, 'gate ratio'),
+      rangeDb: real(6, STRIP_LIMITS.gate.rangeDb, 'gate range'),
+      attackMs: real(7, STRIP_LIMITS.gate.attackMs, 'gate attack'),
+      holdMs: real(8, STRIP_LIMITS.gate.holdMs, 'gate hold'),
+      releaseMs: real(9, STRIP_LIMITS.gate.releaseMs, 'gate release'),
+    };
+    if (gate.mode !== 'gate' && gate.mode !== 'expander') throw refuse('gate mode must be gate or expander');
+    if (gate.detector !== 'peak' && gate.detector !== 'rms') throw refuse('gate detector must be peak or rms');
+
+    next('eq');
+    if (words.length !== 2 || words[0] !== 'eq') throw refuse("expected 'eq 0|1'");
+    const eqEnabled = flag(1, 'eq enabled');
+    const sections = [];
+    for (let b = 0; b < STRIPS_LIMITS.bands; b += 1) {
+      next('an eq biquad row');
+      if (words.length !== 5) throw refuse("expected 'B0 B1 B2 A1 A2'");
+      const coeffs = words.map((w, idx) => {
+        const v = Number(w);
+        if (!/^[-+0-9.eE]+$/.test(w) || !Number.isFinite(v)) throw refuse(`eq coeff ${idx} must be finite`);
+        return v;
+      });
+      sections.push({b0: coeffs[0], b1: coeffs[1], b2: coeffs[2], a1: coeffs[3], a2: coeffs[4]});
+    }
+
+    next('comp');
+    if (words.length !== 9 || words[0] !== 'comp') throw refuse("expected 'comp EN DET THR RATIO KNEE ATK REL MKUP'");
+    const comp = {
+      enabled: flag(1, 'comp enabled'),
+      detector: words[2],
+      thresholdDb: real(3, STRIP_LIMITS.comp.thresholdDb, 'comp threshold'),
+      ratio: real(4, STRIP_LIMITS.comp.ratio, 'comp ratio'),
+      kneeDb: real(5, STRIP_LIMITS.comp.kneeDb, 'comp knee'),
+      attackMs: real(6, STRIP_LIMITS.comp.attackMs, 'comp attack'),
+      releaseMs: real(7, STRIP_LIMITS.comp.releaseMs, 'comp release'),
+      makeupDb: real(8, STRIP_LIMITS.comp.makeupDb, 'comp makeup'),
+    };
+    if (comp.detector !== 'peak' && comp.detector !== 'rms') throw refuse('comp detector must be peak or rms');
+
+    const extBase = tap === 'monitor' ? extCursor : null;
+    if (tap === 'monitor') extCursor += width;
+    strips.push({sourceId, tap, width, channels, extBase, bypass, gate, eq: {enabled: eqEnabled, sections}, comp});
+  }
+
+  return {strips, shape, extTotal: extCursor, at};
+}
+
+/** Parse the `strips 1` section of an artifact, or null when absent. */
+export function parseStripsSection(text) {
+  const lines = text.split('\n').map(line => line.trim()).filter(Boolean);
+  const start = lines.findIndex(line => /^strips(\s|$)/.test(line));
+  if (start < 0) return null;
+  return readStrips(lines, start).strips;
 }
 
 // ------------------------------------------------------------- monitor section
@@ -226,7 +451,7 @@ export function bridgeArtifact(result, {presetName} = {}) {
 export const MONITOR_VERSION = 1;
 export const MONITOR_SOURCES_VERSION = 2;
 export const MONITOR_LIMITS = Object.freeze({sets: 8, foldsPerSet: 4, foldRows: 256, label: 32,
-  sources: 12, sourceRows: 64, usb: 16, net: 32, ext: 0});
+  sources: 12, sourceRows: 64, usb: 16, net: 32, ext: 384});
 const SET_ID = /^[a-z][a-z0-9-]{0,31}$/;
 const FOLD_NAME = /^[a-z0-9.]{1,16}$/;
 
@@ -365,10 +590,26 @@ export function monitorTopology(model, plan, {sources: forceSources = false} = {
   });
   // A set ID is the bus ID, which model.mjs validates against the same rule.
   if (version === MONITOR_VERSION) return {version, sets, outs, labels, channelSet, folds};
-  const inputs = {usb: io.usb, net: io.danteRx, ext: 0};
+  // Monitor-tap input strips write into contiguous `ext` input slots so
+  // overlapping sources stay dry while the striped source reads its strip.
+  const extBaseBySource = new Map();
+  let extTotal = 0;
+  for (const source of presetSources) {
+    if (source.strip?.tap === 'monitor') {
+      extBaseBySource.set(source.id, extTotal);
+      extTotal += source.width;
+    }
+  }
+  const inputs = {usb: io.usb, net: io.danteRx, ext: extTotal};
   const sources = presetSources.map(source => {
+    const extBase = extBaseBySource.get(source.id);
     const offset = source.from === 'dante' ? io.usb : 0;
-    const rows = sourceRows(source, io).map(row => [row.dest, row.input + offset, row.gain]);
+    const rows = sourceRows(source, io).map(row => {
+      const stageIn = extBase !== undefined
+        ? io.usb + io.danteRx + extBase + (row.input - source.first)
+        : row.input + offset;
+      return [row.dest, stageIn, row.gain];
+    });
     if (rows.length > MONITOR_LIMITS.sourceRows) {
       throw new Error(`${source.label}: ${rows.length} mix rows, over the ${MONITOR_LIMITS.sourceRows} a source may have`);
     }
@@ -420,7 +661,7 @@ export function monitorSection(topology, expandTags) {
  * line but the labels, words joined by single spaces), and the index of the
  * `end` line.
  */
-function readMonitor(lines, at, expandRows) {
+function readMonitor(lines, at, expandRows, parsedStrips = null) {
   let text = '';
   let words = [];
   const refuse = why => new Error(`monitor: ${why} in '${text}'`);
@@ -569,7 +810,13 @@ function readMonitor(lines, at, expandRows) {
     const count = whole(1, MONITOR_LIMITS.sources, 'sources');
     if (count === 0) throw refuse('a monitor section needs at least one source');
     keep();
-    const {usb, net} = section.inputs;
+    const {usb, net, ext} = section.inputs;
+    const extStart = usb + net;
+    const stripBySource = new Map((parsedStrips?.strips ?? []).map(s => [s.sourceId, s]));
+    const expectedExt = parsedStrips ? parsedStrips.extTotal : 0;
+    if (ext !== expectedExt) {
+      throw refuse(`inputs ext ${ext} does not match monitor strips total ${expectedExt}`);
+    }
     section.sources = [];
     for (let index = 0; index < count; index += 1) {
       next('source');
@@ -585,22 +832,43 @@ function readMonitor(lines, at, expandRows) {
       if (width === 0) throw refuse('a source has at least one channel');
       const rowCount = whole(4, MONITOR_LIMITS.sourceRows, 'source rows');
       keep();
+      const srcStrip = stripBySource.get(id);
+      const allowExtLo = srcStrip?.tap === 'monitor' ? extStart + srcStrip.extBase : (parsedStrips ? extStart + ext : extStart);
+      const allowExtHi = srcStrip?.tap === 'monitor' ? allowExtLo + srcStrip.width : extStart + ext;
       const rows = [];
       const seen = new Set();
       for (let row = 0; row < rowCount; row += 1) {
         next('a source row');
         if (words.length !== 3) throw refuse("expected 'DEST IN GAIN'");
         const dest = whole(0, 15, 'source destination');
-        const input = whole(1, low + size - 1, 'source input');
-        if (input < low) throw refuse(`a ${domain} source reads inputs ${low} to ${low + size - 1}`);
-        if (seen.has(dest * 64 + input)) throw refuse('a (DEST, IN) pair twice in one source');
-        seen.add(dest * 64 + input);
+        const input = whole(1, extStart + ext - 1, 'source input');
+        const inDomain = input >= low && input < low + size;
+        const inExt = ext > 0 && input >= allowExtLo && input < allowExtHi;
+        if (!inDomain && !inExt) throw refuse(`a ${domain} source reads inputs ${low} to ${low + size - 1}`);
+        if (seen.has(dest * 512 + input)) throw refuse('a (DEST, IN) pair twice in one source');
+        seen.add(dest * 512 + input);
         const gain = Number(words[2]);
         if (!/^[-+0-9.eE]+$/.test(words[2]) || !Number.isFinite(gain)) throw refuse('source gain must be a finite number');
         rows.push([dest, input, gain]);
         shape.push(`${dest} ${input}`);
       }
       section.sources.push({id, domain, width, rows, label: null});
+    }
+    if (parsedStrips) {
+      for (const st of parsedStrips.strips) {
+        const src = section.sources.find(s => s.id === st.sourceId);
+        if (!src) throw refuse(`strip references unknown source '${st.sourceId}'`);
+        if (src.width !== st.width) throw refuse(`strip '${st.sourceId}' width ${st.width} != source width ${src.width}`);
+        if (st.tap === 'print') {
+          if (src.domain !== 'net') throw refuse(`print strip '${st.sourceId}' must target a net source`);
+          if (st.channels.some(ch => ch >= net)) throw refuse(`print strip '${st.sourceId}' channel beyond net ${net}`);
+        } else {
+          const [lo, hi] = src.domain === 'usb' ? [0, usb] : [usb, usb + net];
+          if (st.channels.some(ch => ch < lo || ch >= hi)) {
+            throw refuse(`monitor strip '${st.sourceId}' channel outside ${src.domain} inputs`);
+          }
+        }
+      }
     }
     next('srclabel or offers');
     let lastSource = -1;
@@ -643,9 +911,11 @@ export function parseMonitorSection(text) {
   const lines = text.split('\n').map(line => line.trim()).filter(Boolean);
   const start = lines.findIndex(line => /^monitor(\s|$)/.test(line));
   if (start < 0) return null;
+  const stripsAt = lines.findIndex(line => /^strips(\s|$)/.test(line));
+  const parsedStrips = stripsAt >= 0 && stripsAt < start ? readStrips(lines, stripsAt) : null;
   const expand = lines.find(line => /^expand\s+\d+$/.test(line));
   const expandRows = expand === undefined ? undefined : Number(expand.split(/\s+/)[1]);
-  return readMonitor(lines, start, expandRows).section;
+  return readMonitor(lines, start, expandRows, parsedStrips).section;
 }
 
 /**
@@ -724,14 +994,27 @@ export function artifactShape(text) {
   }
   out.push('output 16');
   perOutput.forEach((sections, index) => out.push(`${index} ${sections}`));
+  // Optional strips section (`strips 1`) between output and monitor 2.
+  let parsedStrips = null;
+  if (at < lines.length && /^strips(\s|$)/.test(lines[at])) {
+    try { parsedStrips = readStrips(lines, at); }
+    catch (error) { throw new Error(`artifact shape: ${error.message}`); }
+    out.push(...parsedStrips.shape);
+    at = parsedStrips.at;
+  }
   // The monitor section, when there is one: every line of it but the labels,
   // as written (fold gains are shape). Without it the shape is unchanged.
   if (at < lines.length && /^monitor(\s|$)/.test(lines[at])) {
     let monitor;
-    try { monitor = readMonitor(lines, at, expandRows); }
+    try { monitor = readMonitor(lines, at, expandRows, parsedStrips); }
     catch (error) { throw new Error(`artifact shape: ${error.message}`); }
+    if (parsedStrips && monitor.section.version !== MONITOR_SOURCES_VERSION) {
+      throw new Error('artifact shape: strips section requires monitor 2');
+    }
     out.push(...monitor.shape);
     at = monitor.at;
+  } else if (parsedStrips) {
+    throw new Error('artifact shape: strips section requires monitor 2');
   }
   if (next() !== 'end' || at !== lines.length) throw new Error("artifact shape: expected 'end'");
   out.push('end');
