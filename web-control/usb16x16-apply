@@ -803,15 +803,15 @@ STRIPS_SECTION_MAX = 12
 STRIPS_SECTION_WIDTH = 32
 STRIPS_SECTION_BANDS = 4
 
-# Calibrated Pi 5 CPU budget model (matches dsp-compiler/budget.mjs).
+# Calibrated Pi 5 Cortex-A76 CPU budget model (matches dsp-compiler/budget.mjs).
 CPU_BUDGET_CEILING_US = 150.0
 CPU_MODEL = {
     "baseUs48k": 3.5,
     "biquadUs48k": 0.036,
     "sourceRowUs48k": 0.055,
-    "stripFixedUs48k": 1.0,
-    "stripChUs48k": 1.5,
-    "printChExtraUs48k": 0.25,
+    "stripFixedUs48k": 1.55,
+    "stripChUs48k": 0.92,
+    "printChExtraUs48k": 0.12,
 }
 
 

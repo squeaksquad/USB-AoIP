@@ -239,9 +239,9 @@ export const STRIP_BUDGET_MODEL = Object.freeze({
   baseUs48k: 3.5,
   biquadUs48k: 0.036,
   sourceRowUs48k: 0.055,
-  stripFixedUs48k: 1.0,
-  stripChUs48k: 1.5,
-  printChExtraUs48k: 0.25,
+  stripFixedUs48k: 1.55,
+  stripChUs48k: 0.92,
+  printChExtraUs48k: 0.12,
 });
 
 const round2 = n => Math.round(n * 100) / 100;

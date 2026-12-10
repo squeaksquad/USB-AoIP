@@ -13,19 +13,20 @@ export const CPU_BUDGET_CEILING_US = 150.0;
 
 // Calibrated constants (mean microseconds per 1 ms block at 48 kHz on Pi 5
 // Cortex-A76). Pipeline & SourceMix constants come from the Phase A Pi 5
-// measurements (PROJECT_HANDOFF.md 2026-12-10); Strip constants are initial
-// conservative Cortex-A76 estimates refined directly from
-// `usb16x16-strip-verify --bench-strips` on a Raspberry Pi 5 in Milestone B6.
-// Keep identical to `CPU_MODEL` in web-control/usb16x16-apply.
+// measurements; Strip constants are calibrated directly from
+// `usb16x16-strip-verify --bench-strips` on Pi 5 Cortex-A76 (2026-12-10:
+// full_rms 1x2=3.22 us, 1x16=15.28 us, 4x16@96k=115.90 us; ~8% safety margin).
+// Keep identical to `CPU_MODEL` in web-control/usb16x16-apply and
+// `STRIP_BUDGET_MODEL` in web-ui/strip.mjs.
 export const CPU_MODEL = Object.freeze({
-  calibrated: false,
+  calibrated: true,
   ceilingUs: CPU_BUDGET_CEILING_US,
   baseUs48k: 3.5,
   biquadUs48k: 0.036,
   sourceRowUs48k: 0.055,
-  stripFixedUs48k: 1.0,
-  stripChUs48k: 1.5,
-  printChExtraUs48k: 0.25,
+  stripFixedUs48k: 1.55,
+  stripChUs48k: 0.92,
+  printChExtraUs48k: 0.12,
 });
 
 /**

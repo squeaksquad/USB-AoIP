@@ -80,8 +80,8 @@ test('compiling a preset with monitor and print strips wires ext slots and keeps
 test('CPU budget guard budgets worst-case active strips even when bypassed and refuses over-budget presets', () => {
   const cfg = createConfig();
   cfg.io.danteRx = 32;
-  // Add four 16ch strips (64 channels total) -> at 96 kHz this exceeds the 150 us ceiling!
-  for (let i = 0; i < 4; i += 1) {
+  // Add five 16ch strips (80 channels total) -> at 96 kHz this exceeds the 150 us ceiling!
+  for (let i = 0; i < 5; i += 1) {
     const s = addSource(cfg, {id: `bus-${i}`, label: `Bus ${i}`, from: 'usb', first: 0, layout: '16'});
     s.strip = defaultStrip('monitor');
     s.strip.bypass = true; // even bypassed, worst-case must count so live un-bypass stays safe!
@@ -101,7 +101,7 @@ test('CPU budget guard budgets worst-case active strips even when bypassed and r
     sourceMixRows: 2 + 6 + 2 + 6 + 2 + 2, // offers: (0,0)=2, (0,1)=6, (1,0)=2, (1,1)=6, (2,0)=2, (2,2)=2 -> 20 rows
     strips: [{sourceId: 'usb', tap: 'monitor', width: 2, bypass: false}, {sourceId: 'console', tap: 'print', width: 6, bypass: true}],
   });
-  assert.equal(pinnedBudget.totalUs, 20.21);
+  assert.equal(pinnedBudget.totalUs, 15.89);
 });
 
 test('malformed strips sections are refused', async () => {

@@ -42,7 +42,7 @@ class StripsSectionTest(unittest.TestCase):
     def test_parse_artifact_reports_strips_and_cpu_budget(self):
         stats = apply_mod.parse_artifact(self.text, rate=48000)
         self.assertEqual(stats["stripsCount"], 2)
-        self.assertEqual(stats["cpuUs"], 20.21)
+        self.assertEqual(stats["cpuUs"], 15.89)
 
     def test_unstable_strip_biquad_refused(self):
         # a2 = 1.0 violates |a2| < 1
