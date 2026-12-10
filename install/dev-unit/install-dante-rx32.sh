@@ -139,6 +139,11 @@ if [ "$mode" = rollback ]; then
     say "no saved subscriptions were kept (there were none at install); the current ones stay"
   fi
   rm -f "$inferno_path$suffix" "$start_path$suffix"
+  usb_ret=$root/var/lib/usb16x16-apply/usb-return
+  if [ -f "$usb_ret" ] && grep -Eq '(^|[[:space:]])(1[6-9]|2[0-9]|3[01])([[:space:]]|$)' "$usb_ret"; then
+    rm -f "$usb_ret"
+    say "cleared ${usb_ret#"$root"} (it referenced Dante receive channels 17-32; USB 1-16 return to Dante 1-16)"
+  fi
   say "rolled back: RX_CHANNELS \"16\", start wrapper $(short "$WRAPPER_OLD")"
   restart
   exit 0
@@ -157,16 +162,16 @@ for kept in "$inferno_path$suffix" "$start_path$suffix" "$state_dir$suffix"; do
 done
 
 "$systemctl" stop "$unit"
-cp -p "$inferno_path" "$inferno_path$suffix"
-cp -p "$start_path" "$start_path$suffix"
-[ ! -d "$state_dir" ] || cp -a "$state_dir" "$state_dir$suffix"
 fail() {
-  place "$inferno_path$suffix" "$inferno_path" 644
-  place "$start_path$suffix" "$start_path" 755
+  [ ! -f "$inferno_path$suffix" ] || place "$inferno_path$suffix" "$inferno_path" 644
+  [ ! -f "$start_path$suffix" ] || place "$start_path$suffix" "$start_path" 755
   rm -f "$inferno_path$suffix" "$start_path$suffix"; rm -rf "$state_dir$suffix"
   restart || true
   die 7 "$1; what was installed before was put back"
 }
+cp -p "$inferno_path" "$inferno_path$suffix" || fail "could not back up ${inferno_path#"$root"}"
+cp -p "$start_path" "$start_path$suffix" || fail "could not back up ${start_path#"$root"}"
+[ ! -d "$state_dir" ] || cp -a "$state_dir" "$state_dir$suffix" || fail "could not back up ${state_dir#"$root"}"
 sed 's/^\([[:space:]]*RX_CHANNELS\) "16"[[:space:]]*$/\1 "32"/' "$inferno_path$suffix" > "$inferno_path.rx32"
 place "$inferno_path.rx32" "$inferno_path" 644
 rm -f "$inferno_path.rx32"

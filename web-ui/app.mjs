@@ -238,9 +238,10 @@ function markDraft() { editedSinceLoad = true; liveAnsweredForeign = null; sched
 
 // The USB return (Milestone D2) is not in the artifact: the map goes to the
 // device by its own request, no restart, while the editor holds the preset the
-// device runs (the same gate as a live edit). Health's map is the device's
-// word: a draft map equal to it is not sent.
+// device runs (the same gate as a live edit). Track the last map sent so a
+// quick edit-and-revert before /api/health catches up is never dropped.
 let usbReturnTimer = null;
+let lastUsbReturnSent = null;
 function scheduleUsbReturn() {
   if (usbReturnTimer !== null) { clearTimeout(usbReturnTimer); usbReturnTimer = null; }
   if (!health || !operatorRole(role) || !usbReturnEngine(health)) return;
@@ -251,9 +252,12 @@ function scheduleUsbReturn() {
     // Entries beyond what the device receives are silent there; send them as off.
     const rx = deviceIo(health)?.danteRx ?? 16;
     const map = usbReturnOf(config.io).map(v => v === null || v >= rx ? null : v);
-    if (JSON.stringify(map) === JSON.stringify(deviceUsbReturn(health))) return;
+    const key = JSON.stringify(map);
+    const baselineKey = lastUsbReturnSent ?? JSON.stringify(deviceUsbReturn(health));
+    if (key === baselineKey) return;
+    lastUsbReturnSent = key;
     try { await requestUsbReturn(map); }
-    catch (e) { toast(`The USB return was not changed: ${e.message}`); }
+    catch (e) { lastUsbReturnSent = null; toast(`The USB return was not changed: ${e.message}`); }
   }, LIVE_DEBOUNCE_MS);
 }
 

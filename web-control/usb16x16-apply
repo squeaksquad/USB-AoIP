@@ -4033,18 +4033,35 @@ class DanteApplier(Applier):
         new_text = render_owner_conf(conf.get("METERS", "0"),
                                      Path(target["dspPreset"]) if target["dspPreset"] else None, target["dspSha256"],
                                      conf.get("RATE"))
+        usb_return_path = self.state_dir / USB_RETURN_NAME
+        had_prev_usb_return = False
+        prev_usb_return_bytes: bytes | None = None
+        wrote_usb_return = False
         if usb_return_map is not None:
             if target["name"] == DANTE_DIRECT:
                 self.step("validating", f"{DANTE_DIRECT}: the USB return is left as it is")
             else:
                 try:
+                    if usb_return_path.exists():
+                        had_prev_usb_return = True
+                        prev_usb_return_bytes = usb_return_path.read_bytes()
                     self.write_usb_return(usb_return_map)
+                    wrote_usb_return = True
                 except OSError as error:
-                    return self.failed_at("writing", f"{self.state_dir / USB_RETURN_NAME} could not be written ({error.strerror or error})")
+                    return self.failed_at("writing", f"{usb_return_path} could not be written ({error.strerror or error})")
         reason = self.switch_to(new_text, target)
         if reason is None:
             return self.finish("done")
         self.step("rolling-back", f"{reason}; returning to {previous}", ok=False)
+        if wrote_usb_return:
+            try:
+                if had_prev_usb_return and prev_usb_return_bytes is not None:
+                    atomic_write(usb_return_path, prev_usb_return_bytes.decode("utf-8"), 0o644)
+                else:
+                    usb_return_path.unlink(missing_ok=True)
+                self.state.pop("usbReturn", None)
+            except OSError:
+                pass
         rollback_target = {"name": previous, "dspPreset": conf.get("DSP_PRESET") or None}
         rollback_reason = self.switch_to(previous_text, rollback_target)
         if rollback_reason is None:

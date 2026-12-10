@@ -173,7 +173,7 @@ function usbReturnSection(S) {
     <div class="row-head"><div><strong class="title">To the computer (USB return)</strong> <span class="muted">Which Dante input each of the computer's sixteen inputs records. Changes play at once on a device running this preset; no restart.</span></div>
       <div class="toolbar"><label class="inline">Dante receive <select data-f="io.danteRx" aria-label="Dante receive channels of this preset">${options([['16', '16 channels'], ['32', '32 channels']], String(width))}</select></label>
         <button type="button" data-act="usb-return-reset" ${disabledAttr(identity)} title="${identity ? 'USB 1–16 already carry Dante 1–16' : 'USB 1–16 carry Dante 1–16 again'}">Reset to 1–16</button></div></div>
-    <p class="muted usb-ret-note">Preset made for ${width} Dante receive channels.${device}</p>
+    <p class="muted usb-ret-note">Preset made for ${width} Dante receive channels.${device} Changes apply immediately to the device and persist across audio restarts.</p>
     ${engine}${problem}
     <div class="usb-ret-grid">${rows}</div>
   </section>`;
