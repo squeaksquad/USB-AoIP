@@ -471,7 +471,7 @@ dialog::backdrop { background: rgba(5, 8, 9, .7); }
 #toast.show { opacity: 1; }
 
 /* Processor > Sources: a row per source of the preset. */
-.src-rows { display: flex; flex-direction: column; }
+.src-rows { display: flex; flex-direction: column; gap: 10px; }
 /* To the computer (USB return): sixteen rows, as many columns as fit. */
 .usb-ret-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(11.5rem, 1fr)); gap: 6px 14px; }
 .usb-ret-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
@@ -479,23 +479,28 @@ dialog::backdrop { background: rgba(5, 8, 9, .7); }
 .usb-ret-arrow { color: var(--muted, inherit); }
 .usb-ret-row select { flex: 0 0 auto; width: auto; min-width: 6.5rem; height: 30px; min-height: 30px; line-height: 28px; font-size: 13px; }
 .usb-ret-note { margin: 4px 0 8px; }
-.src-row { display: flex; flex-direction: column; gap: 6px; padding: 10px 4px; border-top: 1px solid var(--line); }
+.src-row { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; min-width: 0; }
 .src-main { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
 .src-main .num { width: 22px; flex: 0 0 22px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.src-main .name { flex: 0 1 190px; width: 190px; min-width: 130px; height: 32px; background: var(--bg); border-color: var(--line-strong); font-weight: 600; }
-.src-main .name:hover, .src-main .name:focus { border-color: var(--accent); background: var(--bg); }
+.src-main .name { flex: 0 1 190px; width: 190px; min-width: 130px; height: 32px; background: var(--panel); border-color: var(--line-strong); font-weight: 600; }
+.src-main .name:hover, .src-main .name:focus { border-color: var(--accent); background: var(--panel); }
+.src-route { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.src-field { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
+.src-field select { min-width: 0; }
 .src-main select[data-f="src.from"] { min-width: 82px; }
 .src-main select[data-f="src.layout"] { min-width: 126px; }
 .src-main select[data-f="src.first"] { min-width: 84px; }
 .src-level { flex: 0 0 auto; }
 .src-level > span:first-child { flex: 0 0 auto; }
 .src-level .unit-field input { width: 58px; }
-.src-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding-left: 26px; }
+.src-main .src-remove { margin-left: auto; }
+.src-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding-top: 10px; border-top: 1px solid var(--line); }
+.src-offer-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .src-offers { display: flex; flex-wrap: wrap; gap: 4px; }
 .src-offers .toggle { min-height: 28px; padding: 2px 10px; font-size: 12px; font-weight: 600; }
-.src-meter { flex: 1 1 220px; display: flex; align-items: center; gap: 8px; min-width: 0; }
-.src-meter .mini-meter { flex: 0 0 140px; width: 140px; }
-.src-meter > span:last-child { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.src-meter { flex: 1 1 220px; display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; margin-left: auto; }
+.src-meter .mini-meter { flex: 0 1 140px; width: 140px; min-width: 40px; }
+.src-meter > span:last-child { white-space: nowrap; font-variant-numeric: tabular-nums; min-width: 4.5em; }
 .src-bounds { font-variant-numeric: tabular-nums; }
 
 /* Control Room > Sources (a version 2 monitor): a row per source, a column per set. */
@@ -688,13 +693,31 @@ body.big .cr-cue { grid-template-columns: minmax(0, 1fr) 36px 76px 36px; }
   .cr-trim > .muted { display: none; }
   .cr-trim-name { flex-wrap: wrap; gap: 0 8px; }
   .bars { gap: 3px; }
-  .bars.wide { gap: 1px; }
-  .bars.wide .bar-num { font-size: 8px; }
+  .bars.wide .bar-num { font-size: 9px; }
   .set-row { grid-template-columns: 1fr 1fr; }
   .set-head { display: none; }
   .set-row .toolbar { grid-column: 1 / -1; justify-content: flex-start; }
   .row-head.split { flex-wrap: wrap; }
   .src-budget-label { white-space: normal; }
+  .src-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "num name remove" "route route route" "level level level" "meter meter meter" "offer offer offer" "strip strip strip" "drawer drawer drawer"; align-items: center; gap: 10px; padding: 12px; }
+  .src-main, .src-sub { display: contents; }
+  .src-main .num { grid-area: num; width: auto; }
+  .src-main .name { grid-area: name; width: 100%; min-width: 0; }
+  .src-main .src-remove { grid-area: remove; margin-left: 0; }
+  .src-route { grid-area: route; display: grid; grid-template-columns: minmax(0, .85fr) minmax(0, 1.35fr) minmax(0, 1fr); gap: 8px; }
+  .src-field { flex-direction: column; align-items: stretch; gap: 4px; min-width: 0; font-size: 11px; font-weight: 600; letter-spacing: .5px; text-transform: uppercase; }
+  .src-main .src-field select { width: 100%; min-width: 0; padding: 0 22px 0 8px; background-position: right 7px center; }
+  .src-level { grid-area: level; justify-self: start; }
+  .src-meter { grid-area: meter; margin-left: 0; justify-content: flex-start; }
+  .src-meter .mini-meter { flex: 1 1 auto; width: auto; }
+  .src-offer-group { grid-area: offer; padding-top: 10px; border-top: 1px solid var(--line); }
+  .src-strip-ctl { grid-area: strip; }
+  .src-row > .strip-drawer { grid-area: drawer; min-width: 0; }
+  .usb-ret-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px; }
+  .usb-ret-row { gap: 4px; }
+  .usb-ret-row select { flex: 1 1 auto; width: 100%; min-width: 0; padding: 0 20px 0 7px; background-position: right 6px center; }
+  .usb-ret-usb { min-width: 3.7em; font-size: 13px; white-space: nowrap; }
+  .bars.wide { grid-template-columns: repeat(32, minmax(14px, 1fr)); gap: 3px; overflow-x: auto; padding-bottom: 4px; }
   .facts { grid-template-columns: minmax(0, 1fr); }
   .facts > div { grid-template-columns: 130px minmax(0, 1fr); }
 }
@@ -719,7 +742,6 @@ body.big .cr-cue { grid-template-columns: minmax(0, 1fr) 36px 76px 36px; }
   .cr-src-trim::before { content: "Trim"; font-size: 12px; color: var(--muted); padding-right: 4px; }
   .cr-src-trim .step, .cr-src-trim .cr-num { min-height: 36px; height: 36px; }
   .cr-src-pick { min-height: 38px; padding: 0 8px; gap: 5px; }
-  .src-sub { padding-left: 0; }
 }
 @media (max-width: 600px) {
   .band-chips { grid-template-columns: repeat(8, minmax(0, 1fr)); }

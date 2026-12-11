@@ -145,17 +145,19 @@ function row(S, source, n) {
     <div class="src-main">
       <span class="num">${String(n + 1).padStart(2, '0')}</span>
       <input type="text" class="name" data-f="src.label" data-i="${id}" data-k="src.label:${id}" value="${name}" maxlength="${SOURCE_LIMITS.label}" aria-label="Name of source ${n + 1}">
-      <label class="inline">From <select data-f="src.from" data-i="${id}" aria-label="Where ${name} comes from">${options(DOMAINS, source.from)}</select></label>
-      <label class="inline">Layout <select data-f="src.layout" data-i="${id}" aria-label="Layout of ${name}">${options(layouts, custom ? CUSTOM_LAYOUT : source.layout)}</select></label>
-      <label class="inline">Channels <select data-f="src.first" data-i="${id}" aria-label="${source.from === 'usb' ? 'Computer' : 'Dante'} channels of ${name}">${options(firsts, source.first)}</select></label>
+      <div class="src-route">
+        <label class="src-field"><span>From</span><select data-f="src.from" data-i="${id}" aria-label="Where ${name} comes from">${options(DOMAINS, source.from)}</select></label>
+        <label class="src-field"><span>Layout</span><select data-f="src.layout" data-i="${id}" aria-label="Layout of ${name}">${options(layouts, custom ? CUSTOM_LAYOUT : source.layout)}</select></label>
+        <label class="src-field"><span>Channels</span><select data-f="src.first" data-i="${id}" aria-label="${source.from === 'usb' ? 'Computer' : 'Dante'} channels of ${name}">${options(firsts, source.first)}</select></label>
+      </div>
       <div class="stepper src-level"><span>Level</span>
         <button type="button" data-act="src-level-step" data-v="${id},-1" aria-label="Lower the level of ${name} by 0.5 dB">−</button>
         ${numField({f: 'src.levelDb', i: source.id, value: dbText(source.levelDb), label: `Level of ${source.label}, in dB, from −60 to +12`, unit: 'dB'})}
         <button type="button" data-act="src-level-step" data-v="${id},1" aria-label="Raise the level of ${name} by 0.5 dB">+</button></div>
-      <button type="button" data-act="src-remove" data-v="${id}" ${disabledAttr(c.sources.length <= 1)} aria-label="Remove ${name}" title="${c.sources.length <= 1 ? 'A preset keeps at least one source' : 'Remove this source'}">Remove</button>
+      <button type="button" class="src-remove" data-act="src-remove" data-v="${id}" ${disabledAttr(c.sources.length <= 1)} aria-label="Remove ${name}" title="${c.sources.length <= 1 ? 'A preset keeps at least one source' : 'Remove this source'}">Remove</button>
     </div>
     <div class="src-sub">
-      <span class="muted">Offered to</span>${offers}
+      <div class="src-offer-group"><span class="muted">Offered to</span>${offers}</div>
       ${stripControls}
       <span class="src-meter"><span class="mini-meter" id="srcm-${id}" aria-hidden="true"><i></i><b></b></span><span class="muted" id="srcp-${id}">${S.connected ? 'No signal' : ''}</span></span>
     </div>
