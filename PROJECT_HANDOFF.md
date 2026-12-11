@@ -19182,3 +19182,10 @@ in `docs/NEXT_SESSION_PROMPT.md` (2026-11-24 section). Not in
 - After the restart: `DANTETX following ... playback=32`, `dante-tx.status` `playback 32`, map still the default 0..15, preset "Immersive with UDH" loaded, `MONITOR first state=applied`; health `control.danteTx.danteTx` 32.
 - FOUND and fixed on the way: the script's first run refused with "usb16x16-dante-candidate is running" while nothing was. `unit_state()` was `systemctl is-active ... || echo inactive`, and systemctl prints `inactive` and exits 3, so the value was two lines. It now takes what systemctl printed; the test's stand-in systemctl exits 3 for an inactive unit as the real one does (it exited 0, which is why the test passed). The script run on the Pi was dc3bfbe1.
 - Rollback: `sudo bash install-dante-tx32.sh rollback` (48 kHz only), before the owner's.
+
+**MEASURED 2026-12-11 15:14-15:29 UTC (session, 48 kHz at `TX_CHANNELS "32"`, owner `201667ed`, direct, 32 frames): the noise probe and the four loaded 800-impulse runs PASS at 368 / `daw_timeline` 520. Stopped there because the operator needed Pro Tools: the 600 s soak and the preset runs at this width are still OWED, so TX 32 is not ACCEPTED.**
+
+- `tx32-48-direct-noise-ch2-32f-20261211T151402Z`: zeros 0.0%, zero runs of 4 or more: 0.
+- `tx32-48-direct-r{1..4}-roundtrip-32f-20261211T{151443,151818,152153,152528}Z` (`USB16X16_OTHER_LOAD=0.1`): all four 368 x800, spread 0, score 1.000; run 4 `daw_timeline` 520 (`io_offset` 152 steady), discontinuities 0 / 0, endpoint lines +0 / +0 / +0.
+- The battery script was killed before the soak started; the preset form of owner.conf was put back and the endpoint restarted (15:29 UTC, "Immersive with UDH", start check `ok` rate 6012). The operator saw the Pulse's subscriptions to TX 1-16 intact in Dante Controller after the flip, with TX 17-32 listed.
+- To finish: `USB16X16_LOOP_CHANNELS=8 dante/measure-candidate.sh soak 600 32 tx32-48-direct` in direct, then a noise probe and two loaded 800-impulse runs on the preset.
