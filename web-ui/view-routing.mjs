@@ -3,7 +3,7 @@
 // Three kinds of crosspoint, as the preset model has them: a speaker's feed
 // (one per speaker), bass sent to a subwoofer (a level), and a headphone mix.
 import { esc, pad, pressed, numField, options, dbText, disabledAttr } from './ui.mjs';
-import { usbReturnOf, isIdentityReturn, USB_RETURN_CHANNELS } from './sources.mjs';
+import { usbReturnOf, isIdentityReturn, USB_RETURN_CHANNELS, danteOutOf, isIdentityDanteOut, DANTE_TX_CHANNELS } from './sources.mjs';
 
 /** What sits at (output row, computer column): {kind, on, text, level}. */
 export function crosspoint(config, row, col) {
@@ -65,8 +65,44 @@ export function routingView(S) {
       <span class="key x-feed">Speaker feed</span> <span class="key x-bass">bass to a subwoofer</span> <span class="key x-mix">headphone mix</span>. A number is that send's level in dB.</span></div></div>
     <div class="route-detail" id="route-detail">${detail(S)}</div>
     <div class="table-scroll dense"><table class="route-grid"><thead>${head}</thead><tbody>${body}</tbody></table></div>
-    <p class="muted">Where the outputs go on the network is set in ${S.dante ? 'Dante Controller' : 'the network\'s own controller'}; what the computer receives from the network is patched below.</p></section>
+    <p class="muted">Patch the sixteen logical outputs onto Dante transmit channels and the Dante receive channels onto USB inputs below.</p></section>
+  ${danteOutSection(S)}
   ${usbReturnSection(S)}`;
+}
+
+const bankDividerClass = (col, width) => (width > 16 && col === 16 ? ' class="bank-split"' : col > 0 && col % 8 === 0 ? ' class="bank-group"' : '');
+
+/**
+ * Dante outputs: which Dante transmit channel (1..N) each of the sixteen
+ * logical device outputs is sent on. Picking a channel already in use swaps
+ * the two outputs so two outputs never collide on the same Dante transmit slot.
+ */
+export function danteOutSection(S) {
+  const c = S.config, map = danteOutOf(c.io), width = c.io.danteTx ?? 16;
+  const identity = isIdentityDanteOut(map), cols = Array.from({length: width}, (_, n) => n);
+  const split = col => bankDividerClass(col, width);
+  const head = `<tr><th scope="col" class="corner">Output ↓ · Dante →</th>${cols.map(col => `<th scope="col"${split(col)}><span class="usb-ret-col">${col + 1}</span></th>`).join('')}</tr>`;
+  const body = Array.from({length: DANTE_TX_CHANNELS}, (_, row) => {
+    const o = c.outputs[row], v = map[row], patched = Number.isInteger(v) && v < width;
+    const label = o?.label || `Out ${row + 1}`;
+    return `<tr class="${o?.role === 'unused' ? 'row-spare' : ''}"><th scope="row" class="usb-ret-head"><span class="usb-ret-name dante-out-name">${pad(row)} ${esc(label)}</span><span class="usb-ret-tag${patched ? '' : ' off'}">${patched ? `· ${v + 1}` : 'Off'}</span></th>${cols.map(col => {
+      const on = patched && v === col;
+      return `<td${split(col)}><button type="button" class="x x-feed${on ? ' on' : ''}" data-act="dante-out-cell" data-v="${row},${col}" ${pressed(on)} aria-label="Output ${row + 1} ${esc(label)} to Dante ${col + 1}${on ? ', connected' : ', off'}">${on ? '●' : ''}</button></td>`;
+    }).join('')}</tr>`;
+  }).join('');
+  const device = S.deviceIo ? ` This device transmits ${S.deviceIo.danteTx}.` : '';
+  const engine = S.danteTxEngine === false
+    ? '<p class="banner warn dante-out-engine" role="status"><strong>Warning:</strong> This device does not take a Dante TX map now (it needs the Dante engine with the Dante TX map, and Apply). Outputs stay on Dante 1–16 until it does; the patch is kept in the preset.</p>' : '';
+  const problem = S.danteTxProblem ? `<p class="banner warn dante-out-width" role="status"><strong>Warning:</strong> ${esc(S.danteTxProblem)}</p>` : '';
+  return `<section class="panel dante-out-panel" aria-label="Dante outputs">
+    <div class="row-head"><div><strong class="title">Dante outputs</strong> <span class="tag${identity ? '' : ' on'}">${identity ? 'outputs 1–16 on Dante 1–16' : 'custom patch'}</span>
+      <span class="muted">Which of the ${width} Dante outputs each of the 16 outputs is sent on. Picking one already in use swaps the two.</span></div>
+      <div class="toolbar"><label class="inline">Dante transmit <select data-f="io.danteTx" aria-label="Dante transmit channels of this preset">${options([['16', '16 channels'], ['32', '32 channels']], String(width))}</select></label>
+        <button type="button" data-act="dante-out-reset" ${disabledAttr(identity)} title="${identity ? 'Outputs 1–16 already go to Dante 1–16' : 'Outputs 1–16 go to Dante 1–16 again'}">Reset to 1–16</button></div></div>
+    <p class="muted dante-out-note">Preset made for ${width} Dante transmit channels.${device} Changes play at once; no restart.</p>
+    ${engine}${problem}
+    <div class="table-scroll dense"><table class="route-grid usb-ret-matrix dante-out-matrix${width > 16 ? ' wide' : ''}"><thead>${head}</thead><tbody>${body}</tbody></table></div>
+  </section>`;
 }
 
 /**
@@ -81,7 +117,7 @@ export function routingView(S) {
 export function usbReturnSection(S) {
   const c = S.config, map = usbReturnOf(c.io), width = c.io.danteRx;
   const identity = isIdentityReturn(map), cols = Array.from({length: width}, (_, n) => n);
-  const split = col => (width > 16 && col === 16 ? ' class="bank-split"' : '');
+  const split = col => bankDividerClass(col, width);
   const head = `<tr><th scope="col" class="corner">USB ↓ · Dante →</th>${cols.map(col => `<th scope="col"${split(col)}><span class="usb-ret-col">${col + 1}</span></th>`).join('')}</tr>`;
   const body = Array.from({length: USB_RETURN_CHANNELS}, (_, row) => {
     const v = map[row], patched = Number.isInteger(v) && v < width;

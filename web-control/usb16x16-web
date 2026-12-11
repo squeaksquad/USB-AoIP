@@ -90,7 +90,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse, parse_qs
 
-VERSION = "1.15.0"
+VERSION = "1.16.0"
 
 RUN_DIR = Path(os.environ.get("USB16X16_RUN_DIR", "/run/usb16x16"))
 DAEMON_API = os.environ.get("USB16X16_DAEMON_API", "http://127.0.0.1:8080")
@@ -179,6 +179,10 @@ STRIPS_LOADER_MARK = b"dsp artifact: strips: "
 # Milestone D2: the owner polls the applier's usb-return file (the host's return
 # selector); its status file starts with this, a literal in the binary.
 USB_RETURN_LOADER_MARK = b"usb16x16 usb-return v1"
+# Dante TX channel map: its status file starts with this, a literal in the binary.
+DANTE_TX_LOADER_MARK = b"usb16x16 dante-tx v1"
+# Control Room talkback: its state/status v3 mark in the owner binary.
+TALKBACK_LOADER_MARK = b"usb16x16 talkback v1"
 ENGINE_BINARY_MAX = 1 << 27
 # The Inferno ALSA config whose NAME "..." line is the Dante device name.
 INFERNO_CONF = Path(os.environ.get("USB16X16_INFERNO_CONF", "/etc/usb16x16/dante/asound-inferno-owner.conf"))
@@ -1424,6 +1428,7 @@ class Collector:
             "monitor": monitor_control(dante, state["services"], reason is None),
             "strips": bool(dante and owner_knows_strips()),
             "usbReturn": usb_return_control(dante, reason is None, (state.get("device") or {}).get("danteRx", 16)),
+            "danteTx": dante_tx_control(dante, reason is None, (state.get("device") or {}).get("danteTx", 16)),
         }
 
         system: dict = {}
@@ -1735,11 +1740,14 @@ def monitor_control(dante: bool, services: dict, apply_available: bool) -> dict:
             available = status is not None
     # `sources`: the engine loads version 2 of the section (the Control
     # Room's sources); the page compiles version 2 only when it is true.
-    # A version 2 status says so too, whatever the binary.
-    sources = bool(dante and engine and (owner_knows_sources() or monitor_status_version(status) == 2))
+    # A version 2+ status says so too, whatever the binary.
+    sources = bool(dante and engine and (owner_knows_sources() or monitor_status_version(status) >= 2))
+    # `talkback`: the engine loads version 3 of the section (Control Room
+    # talkback); a version 3 status says so too, whatever the binary.
+    talkback = bool(dante and engine and (owner_knows_talkback() or monitor_status_version(status) >= 3))
     return {"available": available, "reason": "" if available else reason, "endpoint": "/api/monitor",
             "kinds": list(MONITOR_KINDS) if apply_available and dante else [], "engine": engine,
-            "sources": sources}
+            "sources": sources, "talkback": talkback}
 
 
 def monitor_engine(dante: bool | None = None) -> bool:
@@ -1779,6 +1787,13 @@ def owner_knows_sources(path: Path | None = None) -> bool:
     return owner_holds(SOURCES_LOADER_MARK, path)
 
 
+def owner_knows_talkback(path: Path | None = None) -> bool:
+    """Whether the installed owner binary holds TALKBACK_LOADER_MARK: its
+    loader reads version 3 of the section (Control Room talkback). Cached like
+    owner_knows_monitor."""
+    return owner_holds(TALKBACK_LOADER_MARK, path)
+
+
 def owner_knows_strips(path: Path | None = None) -> bool:
     """Whether the installed owner binary holds STRIPS_LOADER_MARK: its
     loader reads `strips 1` (the applier's binary_knows_strips)."""
@@ -1789,6 +1804,12 @@ def owner_knows_usb_return(path: Path | None = None) -> bool:
     """Whether the installed owner binary holds USB_RETURN_LOADER_MARK: it
     polls the usb-return file (the applier's binary_knows_usb_return)."""
     return owner_holds(USB_RETURN_LOADER_MARK, path)
+
+
+def owner_knows_dante_tx(path: Path | None = None) -> bool:
+    """Whether the installed owner binary holds DANTE_TX_LOADER_MARK: it
+    polls the dante-tx file (the applier's binary_knows_dante_tx)."""
+    return owner_holds(DANTE_TX_LOADER_MARK, path)
 
 
 # ------------------------------------------------------------- USB return
@@ -1891,6 +1912,105 @@ def usb_return_from_body(value, dante_rx: int):
         elif isinstance(entry, bool) or not isinstance(entry, int) or entry < 0 or entry >= dante_rx:
             return f"map entry {n + 1} must be null or a Dante receive channel 0-{dante_rx - 1}"
         else:
+            out.append(entry)
+    return out
+
+
+# ------------------------------------------------------------- Dante TX map
+# Which Dante transmit channel (0..31) each of the 16 logical outputs is sent on.
+# The applier writes APPLY_STATE/dante-tx (0644, kind dante-tx); the owner polls
+# it and writes DANTE_RUN_DIR/dante-tx.status. Both read here.
+DANTE_TX_FILE = APPLY_STATE / "dante-tx"
+DANTE_TX_INPUTS = 16
+DANTE_TX_MAX_TX = 32
+DANTE_TX_STATES = ("default", "applied", "clamped", "invalid")
+
+
+def identity_dante_tx() -> list:
+    return list(range(DANTE_TX_INPUTS))
+
+
+def parse_dante_tx_map(text: str | None) -> list | None:
+    """The `map` line of a dante-tx file or status: 16 entries, unique transmit
+    channels (0-based) or None for `-`. None when absent or invalid."""
+    for line in (text or "").splitlines():
+        words = line.split()
+        if words[:1] == ["map"] and len(words) == DANTE_TX_INPUTS + 1:
+            out: list = []
+            seen: set[int] = set()
+            for word in words[1:]:
+                if word == "-":
+                    out.append(None)
+                elif re.fullmatch(r"[0-9]{1,2}", word) and int(word) < DANTE_TX_MAX_TX:
+                    val = int(word)
+                    if val in seen:
+                        return None
+                    seen.add(val)
+                    out.append(val)
+                else:
+                    return None
+            return out
+    return None
+
+
+def parse_dante_tx_status(text: str | None) -> dict | None:
+    """The owner's dante-tx.status: {state, map, playback, clamped, reason},
+    or None when absent or not the owner's (first line DANTE_TX_LOADER_MARK)."""
+    if not text or not text.startswith(DANTE_TX_LOADER_MARK.decode("ascii") + "\n"):
+        return None
+    fields: dict = {}
+    for line in text.splitlines()[1:]:
+        key, _, value = line.partition(" ")
+        fields[key] = value.strip()
+    state = fields.get("state")
+    if state not in DANTE_TX_STATES:
+        return None
+    playback = fields.get("playback", "")
+    clamped = fields.get("clamped", "")
+    reason = fields.get("reason", "-")
+    return {"state": state, "map": parse_dante_tx_map(text),
+            "playback": int(playback) if playback.isdigit() else None,
+            "clamped": int(clamped) if clamped.isdigit() else 0,
+            "reason": "" if reason == "-" else reason[:200]}
+
+
+def dante_tx_control(dante: bool, apply_available: bool, dante_tx: int) -> dict:
+    """control.danteTx: whether the page may send a map now (the Dante stack,
+    Apply available, an owner that knows the Dante TX map), the map root's file
+    holds (identity when there is none), the transmit width, the owner's status."""
+    if not dante:
+        return {"available": False, "reason": "The Dante TX map is the Dante endpoint's.", "map": identity_dante_tx(),
+                "danteTx": 16, "status": None, "endpoint": "/api/apply/dante-tx"}
+    status = parse_dante_tx_status(read_text(DANTE_RUN_DIR / "dante-tx.status", 4096))
+    engine = status is not None or owner_knows_dante_tx()
+    text = read_text(DANTE_TX_FILE, 4096)
+    mapping = parse_dante_tx_map(text) if text is not None else identity_dante_tx()
+    reason = ""
+    if not engine:
+        reason = "The installed audio engine has no Dante TX map: outputs go to Dante 1-16."
+    elif not apply_available:
+        reason = "Apply is not available on this Pi."
+    return {"available": bool(engine and apply_available), "reason": reason,
+            "map": mapping if mapping is not None else identity_dante_tx(), "danteTx": dante_tx,
+            "status": status, "endpoint": "/api/apply/dante-tx"}
+
+
+def dante_tx_from_body(value, dante_tx: int):
+    """A page's map: 16 entries, each null or a unique transmit channel
+    0 .. dante_tx-1. Returns the list, or a string saying what is wrong."""
+    if not isinstance(value, list) or len(value) != DANTE_TX_INPUTS:
+        return f"map must be a list of {DANTE_TX_INPUTS} entries"
+    out = []
+    seen: set[int] = set()
+    for n, entry in enumerate(value):
+        if entry is None:
+            out.append(None)
+        elif isinstance(entry, bool) or not isinstance(entry, int) or entry < 0 or entry >= dante_tx:
+            return f"map entry {n + 1} must be null or a Dante transmit channel 0-{dante_tx - 1}"
+        elif entry in seen:
+            return f"map assigns Dante transmit channel {entry + 1} more than once"
+        else:
+            seen.add(entry)
             out.append(entry)
     return out
 
@@ -2823,11 +2943,15 @@ MONITOR_SRC_MAX_DEFAULT = 12.0
 MONITOR_SOURCES_MAX = 12
 MONITOR_SET_V2_FIELDS = ("sum", "follow", "source", "select", "cueDb")
 MONITOR_V2_KEYS = (*MONITOR_SET_V2_FIELDS, "srcTrimDb")
+# Version 3 (Control Room talkback): latch toggle, Dante RX channel, send trim.
+MONITOR_TALK_DB = (-24.0, 12.0)
+MONITOR_TALK_MAX_IN = 32
+MONITOR_V3_KEYS = ("talk", "talkIn", "talkDb")
 MONITOR_PATCH_KEYS = frozenset(("set", "sets", *MONITOR_SET_FIELDS, "active", "dimDb", "subs", "solo", "outMute", "clearSolo",
-                                *MONITOR_V2_KEYS))
+                                *MONITOR_V2_KEYS, *MONITOR_V3_KEYS))
 
 _RE_DB = re.compile(_DB)
-_RE_MONITOR_STATE_HEAD = re.compile(r"MONITOR-STATE v=([12]) seq=([0-9]{1,18})")
+_RE_MONITOR_STATE_HEAD = re.compile(r"MONITOR-STATE v=([123]) seq=([0-9]{1,18})")
 _RE_MONITOR_ACTIVE = re.compile(rf"active=(all|{_ID})")
 _RE_MONITOR_DIM_DB = re.compile(rf"dim_db=({_DB})")
 _RE_MONITOR_SUBS = re.compile(r"subs=(on|off)")
@@ -2850,7 +2974,7 @@ _RE_MONITOR_LIMITS_PATTERNS = (
 )
 _RE_MONITOR_LIMITS_REF = re.compile(rf'ref id=({_ID}) level_db=({_DB}) note="({_TEXT}{{0,64}})"')
 _RE_MONITOR_STATUS_HEAD = re.compile(
-    rf'MONITOR v=([12]) gen=([0-9]{{1,18}}) seq=([0-9]{{1,18}}|none) state=(idle|start|applied|refused) '
+    rf'MONITOR v=([123]) gen=([0-9]{{1,18}}) seq=([0-9]{{1,18}}|none) state=(idle|start|applied|refused) '
     rf'reason="({_TEXT}{{0,128}})" t_us=([0-9]{{1,20}})'
 )
 _RE_MONITOR_STATUS_DIMS = re.compile(rf"dim_db=({_DB}) subs=(on|off)")
@@ -2868,6 +2992,7 @@ _RE_MONITOR_STATUS_OUT = re.compile(
     rf'out n=([0-9]{{1,2}}) set=({_ID}) role=(speaker|sub) label="({_TEXT}{{0,64}})"'
 )
 _RE_MONITOR_SOLO_MUTE = re.compile(rf"solo=({_FLAGS}) mute=({_FLAGS})")
+_RE_MONITOR_TALK = re.compile(rf"talk on=([01]) in=([0-9]{{1,2}}) db=({_DB})")
 _RE_MONITOR_END = re.compile(r"end")
 
 
@@ -2986,7 +3111,9 @@ def parse_monitor_state(text: str) -> tuple[int, dict]:
         return match
 
     head = line(_RE_MONITOR_STATE_HEAD, "header")
-    v2 = head.group(1) == "2"
+    ver = int(head.group(1))
+    v2 = ver >= 2
+    v3 = ver >= 3
     seq = int(head.group(2))
     active = line(_RE_MONITOR_ACTIVE, "active").group(1)
     state = empty_monitor_state()
@@ -3033,6 +3160,14 @@ def parse_monitor_state(text: str) -> tuple[int, dict]:
             state["sel"][ident][src] = monitor_db(match.group(3), *MONITOR_CUE)
     state["solo"] = monitor_flags(line(_RE_MONITOR_SOLO, "solo").group(1))
     state["outMute"] = monitor_flags(line(_RE_MONITOR_MUTE, "mute").group(1))
+    if v3:
+        talk = line(_RE_MONITOR_TALK, "talk")
+        talk_in = int(talk.group(2))
+        if not 0 <= talk_in < MONITOR_TALK_MAX_IN:
+            raise ValueError(f"line {at}: talkback input out of range")
+        state["talk"] = talk.group(1) == "1"
+        state["talkIn"] = talk_in
+        state["talkDb"] = monitor_db(talk.group(3), *MONITOR_TALK_DB)
     line(_RE_MONITOR_END, "end")
     if at != len(lines):
         raise ValueError("lines after end")
@@ -3040,16 +3175,19 @@ def parse_monitor_state(text: str) -> tuple[int, dict]:
 
 
 def monitor_state_version(state: dict) -> int:
-    """2 for a state that carries what version 2 adds (sources), else 1."""
-    return 2 if "sources" in state else 1
+    """3 with talkback, 2 with sources, else 1."""
+    return 3 if "talk" in state else 2 if "sources" in state else 1
 
 
 def render_monitor_state(seq: int, state: dict, version: int | None = None) -> str:
     """The state file. `version` defaults to the state's own; version 1 of a
-    version 2 state leaves out the src and sel lines, sum and follow
-    (MONITOR-FILES.md, "Versions 1 and 2 side by side")."""
-    v2 = (monitor_state_version(state) if version is None else version) == 2
-    lines = [f"MONITOR-STATE v={2 if v2 else 1} seq={seq}", f"active={state['active']}",
+    version 2+ state leaves out the src and sel lines, sum and follow
+    (MONITOR-FILES.md, "Versions 1 and 2 side by side"), and version 2 leaves
+    out the talk line."""
+    ver = monitor_state_version(state) if version is None else version
+    v2 = ver >= 2
+    v3 = ver >= 3
+    lines = [f"MONITOR-STATE v={ver} seq={seq}", f"active={state['active']}",
              f"dim_db={monitor_fmt(state['dimDb'])}", f"subs={'on' if state['subs'] else 'off'}"]
     for ident, values in state["sets"].items():
         text = (f"set id={ident} level_db={monitor_fmt(values['levelDb'])} trim_db={monitor_fmt(values['trimDb'])} "
@@ -3064,7 +3202,10 @@ def render_monitor_state(seq: int, state: dict, version: int | None = None) -> s
         for ident in state["sets"]:
             chosen = selections.get(ident) or {}
             lines += [f"sel set={ident} src={src} cue_db={monitor_fmt(chosen[src])}" for src in sources if src in chosen]
-    lines += [f"solo={monitor_flag_text(state['solo'])}", f"mute={monitor_flag_text(state['outMute'])}", "end"]
+    lines += [f"solo={monitor_flag_text(state['solo'])}", f"mute={monitor_flag_text(state['outMute'])}"]
+    if v3:
+        lines.append(f"talk on={int(bool(state.get('talk')))} in={int(state.get('talkIn') or 0)} db={monitor_fmt(state.get('talkDb') or 0.0)}")
+    lines.append("end")
     return "\n".join(lines) + "\n"
 
 
@@ -3169,10 +3310,12 @@ def parse_monitor_status(text: str) -> dict:
         return match
 
     head = line(_RE_MONITOR_STATUS_HEAD, "header")
-    v2 = head.group(1) == "2"
+    ver = int(head.group(1))
+    v2 = ver >= 2
+    v3 = ver >= 3
     active = line(_RE_MONITOR_ACTIVE, "active").group(1)
     dims = line(_RE_MONITOR_STATUS_DIMS_V2 if v2 else _RE_MONITOR_STATUS_DIMS, "dim_db")
-    status = {"version": 2 if v2 else 1, "gen": int(head.group(2)),
+    status = {"version": ver, "gen": int(head.group(2)),
               "seq": None if head.group(3) == "none" else int(head.group(3)),
               "state": head.group(4), "reason": head.group(5), "tUs": int(head.group(6)), "active": active,
               "dimDb": monitor_db(dims.group(1), *MONITOR_DIM), "subs": dims.group(2) == "on",
@@ -3247,6 +3390,16 @@ def parse_monitor_status(text: str) -> dict:
         status["outputs"].append({"n": number, "set": owner_set, "role": match.group(3), "label": match.group(4)})
     arrays = line(_RE_MONITOR_SOLO_MUTE, "solo")
     status["solo"], status["outMute"] = monitor_flags(arrays.group(1)), monitor_flags(arrays.group(2))
+    if v3:
+        talk = line(_RE_MONITOR_TALK, "talk")
+        talk_in = int(talk.group(2))
+        if not 0 <= talk_in < MONITOR_TALK_MAX_IN:
+            raise ValueError(f"line {at}: talkback input out of range")
+        status["talk"] = {
+            "on": talk.group(1) == "1",
+            "in": talk_in,
+            "db": monitor_db(talk.group(3), *MONITOR_TALK_DB),
+        }
     line(_RE_MONITOR_END, "end")
     if at != len(lines):
         raise ValueError("lines after end")
@@ -3292,8 +3445,10 @@ def monitor_effective(status: dict) -> dict:
     """What the owner has in force. A version 2 status adds per set sum,
     follow and sumDb (None for -inf), each source's trimDb in force
     (`sources`, id to dB), the selections in force (`sel`, set id to source
-    id to cue dB) and netActive."""
-    v2 = status.get("version") == 2
+    id to cue dB) and netActive. Version 3 adds talk."""
+    ver = status.get("version", 1)
+    v2 = ver >= 2
+    v3 = ver >= 3
     set_keys = ("kind", "levelDb", "trimDb", "dim", "mute", "fold", "gainDb") + (("sum", "follow", "sumDb") if v2 else ())
     effective = {"gen": status["gen"], "seq": status["seq"], "state": status["state"], "reason": status["reason"],
                  "tUs": status["tUs"], "active": status["active"], "dimDb": status["dimDb"], "subs": status["subs"],
@@ -3303,18 +3458,20 @@ def monitor_effective(status: dict) -> dict:
         effective.update(netActive=status["netActive"],
                          sources={src["id"]: src["trimDb"] for src in status["sources"]},
                          sel={row["id"]: dict(status["sel"].get(row["id"], {})) for row in status["sets"]})
+    if v3:
+        effective["talk"] = dict(status["talk"])
     return effective
 
 
 def monitor_topology(status: dict) -> dict:
-    """The running preset's shape. A version 2 status adds `sources`, in the
+    """The running preset's shape. A version 2+ status adds `sources`, in the
     preset's order: id, from (usb or dante), first and width (channels on
     that side, from 0), label, and offer (the set ids that may select it)."""
     topology = {"sets": [{"id": s["id"], "kind": s["kind"], "folds": s["folds"],
                           "outputs": [{"n": o["n"], "role": o["role"], "label": o["label"]}
                                       for o in status["outputs"] if o["set"] == s["id"]]}
                          for s in status["sets"]]}
-    if status.get("version") == 2:
+    if status.get("version", 1) >= 2:
         topology["sources"] = [{k: (list(src[k]) if k == "offer" else src[k])
                                 for k in ("id", "from", "first", "width", "label", "offer")} for src in status["sources"]]
     return topology
@@ -3337,7 +3494,7 @@ def monitor_bool(body: dict, key: str) -> bool:
     return body[key]
 
 
-def monitor_patch(body, status: dict) -> dict:
+def monitor_patch(body, status: dict, dante_rx: int = MONITOR_TALK_MAX_IN) -> dict:
     """A POST /api/monitor body checked and normalised, against the running
     preset's sets: 400 for a body of the wrong form, 409 for a set, fold or
     active set the running preset does not have."""
@@ -3349,9 +3506,13 @@ def monitor_patch(body, status: dict) -> dict:
     patch: dict = {}
     fields = [key for key in (*MONITOR_SET_FIELDS, *MONITOR_SET_V2_FIELDS) if key in body]
     sets = {s["id"]: s for s in status["sets"]}
+    ver = status.get("version", 1)
     v2_keys = [key for key in MONITOR_V2_KEYS if key in body]
-    if v2_keys and status.get("version") != 2:
+    if v2_keys and ver < 2:
         raise MonitorRefusal(HTTPStatus.CONFLICT, f"{v2_keys[0]}: the running endpoint does not know sources")
+    v3_keys = [key for key in MONITOR_V3_KEYS if key in body]
+    if v3_keys and ver < 3:
+        raise MonitorRefusal(HTTPStatus.CONFLICT, f"{v3_keys[0]}: the running endpoint does not know talkback")
     if "set" in body and "sets" in body:
         raise MonitorRefusal(HTTPStatus.BAD_REQUEST, "set and sets together: send one")
     if "sets" in body:
@@ -3411,6 +3572,16 @@ def monitor_patch(body, status: dict) -> dict:
         patch["srcTrimDb"] = monitor_number_map(body, "srcTrimDb", *MONITOR_SRC_TRIM)
     if "subs" in body:
         patch["subs"] = monitor_bool(body, "subs")
+    if "talk" in body:
+        patch["talk"] = monitor_bool(body, "talk")
+    if "talkIn" in body:
+        rx_cap = max(1, min(dante_rx, MONITOR_TALK_MAX_IN))
+        talk_in = body["talkIn"]
+        if isinstance(talk_in, bool) or not isinstance(talk_in, int) or not 0 <= talk_in < rx_cap:
+            raise MonitorRefusal(HTTPStatus.BAD_REQUEST, f"talkIn must be an integer from 0 to {rx_cap - 1}")
+        patch["talkIn"] = talk_in
+    if "talkDb" in body:
+        patch["talkDb"] = monitor_number(body, "talkDb", *MONITOR_TALK_DB)
     for key in ("solo", "outMute"):
         if key in body:
             value = body[key]
@@ -3477,22 +3648,35 @@ def _copy_monitor_state(state: dict) -> dict:
     if "sources" in state:
         copy["sources"] = {k: dict(v) for k, v in state["sources"].items()}
         copy["sel"] = {k: dict(v) for k, v in (state.get("sel") or {}).items()}
+    if "talk" in state:
+        copy["talk"] = bool(state["talk"])
+        copy["talkIn"] = int(state["talkIn"])
+        copy["talkDb"] = float(state["talkDb"])
     return copy
 
 
 def monitor_state_v1(state: dict) -> dict:
-    """A copy of `state` as version 1 has it: no sources, selections, sum or follow."""
+    """A copy of `state` as version 1 has it: no sources, selections, sum, follow or talkback."""
     copy = _copy_monitor_state(state)
-    copy.pop("sources", None)
-    copy.pop("sel", None)
+    for key in ("sources", "sel", "talk", "talkIn", "talkDb"):
+        copy.pop(key, None)
     for row in copy["sets"].values():
         row.pop("sum", None)
         row.pop("follow", None)
     return copy
 
 
+def monitor_state_v2(state: dict) -> dict:
+    """A copy of `state` as version 2 has it: drops talkback fields."""
+    copy = _copy_monitor_state(state)
+    for key in ("talk", "talkIn", "talkDb"):
+        copy.pop(key, None)
+    return copy
+
+
 def monitor_status_version(status: dict | None) -> int:
-    return 2 if status and status.get("version") == 2 else 1
+    ver = status.get("version") if status else None
+    return ver if ver in (2, 3) else 1
 
 
 def seed_monitor_sources(state: dict, status: dict) -> dict:
@@ -3584,6 +3768,15 @@ class MonitorStore:
                 continue
             if not is_run:
                 state["solo"] = [False] * 16
+            was_on = bool(state.get("talk"))
+            if "talk" in state:
+                state["talk"] = False
+            if is_run and was_on:
+                seq += 1
+                try:
+                    write_monitor_file(self.run_path, render_monitor_state(seq, state, monitor_state_version(state)).encode("ascii"))
+                except OSError as error:
+                    print(f"monitor: could not clear talkback in {self.run_path}: {error}", file=sys.stderr, flush=True)
             self.seq, self.state, self.run_written = seq, state, is_run
             self.run_version = monitor_state_version(state) if is_run else 0
             return
@@ -3625,6 +3818,8 @@ class MonitorStore:
         if not self.run_written or self.run_version in (0, self.version):
             return
         state = self.seeded(self.state, status)
+        if self.version < 3 and "talk" in state:
+            state["talk"] = False
         try:
             self.write_run(self.seq + 1, state)
         except OSError as error:
@@ -3645,9 +3840,9 @@ class MonitorStore:
         with self._lock:
             self.follow_version(status)
             self.adopt(status)
-            # A version 2 owner's sources are seeded for the page to see (not written until a change).
-            state = self.seeded(self.state, status) if monitor_status_version(status) == 2 else self.state
-            return (_copy_monitor_state(state) if self.version == 2 else monitor_state_v1(state)), self.seq
+            # A version 2+ owner's sources/talkback are seeded for the page to see (not written until a change).
+            state = self.seeded(self.state, status) if monitor_status_version(status) >= 2 else self.state
+            return self.shown(state), self.seq
 
     @staticmethod
     def seeded(state: dict, status: dict) -> dict:
@@ -3670,8 +3865,14 @@ class MonitorStore:
             (state.get("sel") or {}).pop(ident, None)
         if state["active"] != "all" and state["active"] not in state["sets"]:
             state["active"] = "all"
-        if monitor_status_version(status) == 2:
+        ver = monitor_status_version(status)
+        if ver >= 2:
             state = seed_monitor_sources(state, status)
+        if ver >= 3 and "talk" not in state:
+            talk = status.get("talk") or {}
+            state["talk"] = False
+            state["talkIn"] = int(talk.get("in", 0))
+            state["talkDb"] = float(talk.get("db", 0.0))
         return state
 
     def change(self, patch: dict, status: dict, max_db: float,
@@ -3714,7 +3915,7 @@ class MonitorStore:
                 state["sel"][ident] = chosen
             for src, trim in patch.get("srcTrimDb", {}).items():
                 state["sources"][src] = {"trimDb": min(trim, src_max_db)}
-            for key in ("active", "dimDb", "subs", "solo", "outMute"):
+            for key in ("active", "dimDb", "subs", "solo", "outMute", "talk", "talkIn", "talkDb"):
                 if key in patch:
                     state[key] = patch[key]
             if self.run_written and state == self.state:
@@ -3727,10 +3928,17 @@ class MonitorStore:
             return self.shown(state), seq
 
     def shown(self, state: dict) -> dict:
-        return _copy_monitor_state(state) if self.version == 2 else monitor_state_v1(state)
+        if self.version >= 3:
+            return _copy_monitor_state(state)
+        if self.version == 2:
+            return monitor_state_v2(state)
+        return monitor_state_v1(state)
 
     def remembered_text(self) -> bytes:
-        return render_monitor_state(self.seq, {**self.state, "solo": [False] * 16}, self.version).encode("ascii")
+        saved = {**self.state, "solo": [False] * 16}
+        if "talk" in saved:
+            saved["talk"] = False
+        return render_monitor_state(self.seq, saved, self.version).encode("ascii")
 
     def tick(self) -> bool:
         """Write the remembered copy once MONITOR_PERSIST_S has passed since
@@ -4511,6 +4719,8 @@ class Handler(BaseHTTPRequestHandler):
             self.api_apply_password()
         elif route == "/api/apply/usb-return":
             self.api_apply_usb_return()
+        elif route == "/api/apply/dante-tx":
+            self.api_apply_dante_tx()
         elif route == "/api/apply/monitor-limits":
             self.api_apply_monitor_limits()
         elif route == "/api/apply/monitor-reference":
@@ -4603,6 +4813,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error_json(HTTPStatus.BAD_REQUEST, f"usbReturn: {mapping}")
                 return
             extra["usbReturn"] = mapping
+        if body.get("danteTx") is not None:
+            if stack() != "dante":
+                self.send_error_json(HTTPStatus.CONFLICT, "This stack has no Dante transmit side")
+                return
+            mapping = dante_tx_from_body(body["danteTx"], int(((snapshot.get("device") or {}).get("danteTx")) or 16))
+            if isinstance(mapping, str):
+                self.send_error_json(HTTPStatus.BAD_REQUEST, f"danteTx: {mapping}")
+                return
+            extra["danteTx"] = mapping
         try:
             ident = write_apply_request(target, expected, self.current_user(), extra=extra,
                                         artifact=data, rate_artifacts=rate_artifacts)
@@ -5038,13 +5257,15 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.send_error_json(HTTPStatus.BAD_REQUEST, "Expected a JSON object (4 KiB at most)")
             return
-        status, reason = monitor_available(self.collector.snapshot())
+        snapshot = self.collector.snapshot()
+        status, reason = monitor_available(snapshot)
         if status is None or self.monitor is None:
             self.send_error_json(HTTPStatus.SERVICE_UNAVAILABLE,
                                  reason or "This service was started without a monitor state.")
             return
+        dante_rx = int(((snapshot.get("device") or {}).get("danteRx")) or MONITOR_TALK_MAX_IN)
         try:
-            patch = monitor_patch(body, status)
+            patch = monitor_patch(body, status, dante_rx=dante_rx)
         except MonitorRefusal as refusal:
             self.send_error_json(refusal.status, str(refusal))
             return
@@ -5079,9 +5300,9 @@ class Handler(BaseHTTPRequestHandler):
                 extra["maxDb"] = monitor_number(body, "maxDb", *MONITOR_MAX)
             if "srcMaxDb" in body:
                 extra["srcMaxDb"] = monitor_number(body, "srcMaxDb", *MONITOR_SRC_MAX)
-                # Version 2 of the limits only for an owner whose status says so; refused, not dropped.
+                # Version 2+ of the limits only for an owner whose status says so; refused, not dropped.
                 status, _ = read_monitor_status()
-                if monitor_status_version(status) != 2:
+                if monitor_status_version(status) < 2:
                     raise MonitorRefusal(HTTPStatus.CONFLICT, "srcMaxDb needs an endpoint that knows sources")
             if "start" in body:
                 if body["start"] not in MONITOR_START_RULES:
@@ -5121,6 +5342,31 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.queue_action("usb-return", "Queued. The applier writes the USB return; no restart. "
                                         "The endpoint follows it within a moment.", {"map": mapping})
+
+    def api_apply_dante_tx(self) -> None:
+        """Dante TX channel map: {"map": [16 x null or unique 0..danteTx-1]}.
+        Operator only (not on the open-monitor allowlist). No restart: the
+        applier writes root's file and the owner follows it."""
+        body = self.small_body()
+        if body is None:
+            return
+        if stack() != "dante":
+            self.send_error_json(HTTPStatus.CONFLICT, "This stack has no Dante transmit side")
+            return
+        unknown = sorted(str(key)[:24] for key in body if key != "map")
+        if unknown:
+            self.send_error_json(HTTPStatus.BAD_REQUEST, f"unknown key {unknown[0]!r}")
+            return
+        control = (self.collector.snapshot().get("control") or {}).get("danteTx") or {}
+        if not control.get("available"):
+            self.send_error_json(HTTPStatus.CONFLICT, control.get("reason") or "The Dante TX map cannot be changed on this Pi")
+            return
+        mapping = dante_tx_from_body(body.get("map"), int(control.get("danteTx") or 16))
+        if isinstance(mapping, str):
+            self.send_error_json(HTTPStatus.BAD_REQUEST, mapping)
+            return
+        self.queue_action("dante-tx", "Queued. The applier writes the Dante TX map; no restart. "
+                                      "The endpoint follows it within a moment.", {"map": mapping})
 
     def api_apply_monitor_reference(self) -> None:
         """One set's reference level and note. Refused here when the limits

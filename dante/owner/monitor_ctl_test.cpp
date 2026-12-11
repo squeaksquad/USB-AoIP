@@ -1385,6 +1385,129 @@ void test_v2_control(const std::string& root, const std::vector<std::string>& ex
           "a monitor 1 preset: a version 2 state applies, the status stays version 1");
 }
 
+std::vector<std::string> v3_examples(const std::string& path) {
+    const std::string text = slurp(path);
+    std::vector<std::string> blocks;
+    const std::string open = "#### A version 3 file\n\n```\n";
+    std::size_t at = 0;
+    while ((at = text.find(open, at)) != std::string::npos) {
+        at += open.size();
+        const std::size_t end = text.find("```", at);
+        blocks.push_back(text.substr(at, end - at));
+        at = end;
+    }
+    return blocks;
+}
+
+void test_v3_talkback(const std::string& root, const std::string& contract) {
+    const auto ex = v3_examples(contract);
+    check(ex.size() == 2, "MONITOR-FILES.md has two version 3 examples");
+    if (ex.size() != 2) return;
+    std::string reason;
+    const auto st_parsed = m::parse_state(ex[0], reason);
+    check(st_parsed && st_parsed->version == 3 && st_parsed->talk_on && st_parsed->talk_in == 31 && st_parsed->talk_db == 0,
+          "v3 state example parses: " + reason);
+    if (st_parsed) check(m::render_state(*st_parsed) == ex[0], "v3 state round-trips byte for byte");
+    const auto su_parsed = m::parse_status(ex[1], reason);
+    check(su_parsed && su_parsed->version == 3 && su_parsed->talk_on && su_parsed->talk_in == 31 && su_parsed->talk_db == 0,
+          "v3 status example parses: " + reason);
+    if (su_parsed) check(m::render_status(*su_parsed) == ex[1], "v3 status round-trips byte for byte");
+
+    for (const auto& [from, to] : std::vector<std::pair<std::string, std::string>>{
+             {"MONITOR-STATE v=3", "MONITOR-STATE v=4"},
+             {"talk on=1 in=31 db=0.0\n", ""},
+             {"talk on=1 in=31 db=0.0", "talk on=2 in=31 db=0.0"},
+             {"talk on=1 in=31 db=0.0", "talk on=1 in=32 db=0.0"},
+             {"talk on=1 in=31 db=0.0", "talk on=1 in=31 db=-24.1"},
+             {"talk on=1 in=31 db=0.0", "talk on=1 in=31 db=12.1"},
+         }) {
+        check(!m::parse_state(replaced(ex[0], from, to), reason).has_value(), "refused malformed v3 state: " + to);
+    }
+
+    // resolve(): speaker dim (-20 dB) does not stack on manual Dim; headphones stay undimmed.
+    const auto topo = usb16x16::DspStage::load(sourced()).monitor();
+    m::Limits lim;
+    m::State s = *st_parsed;
+    s.sets[0].dim = false;   // mains
+    s.sets[2].dim = false;   // phones
+    const m::Resolved r_talk = m::resolve(topo, s, lim, 32);
+    check(r_talk.talk_on && r_talk.sets[0].total == -380 && !r_talk.sets[0].dim && r_talk.sets[2].total == -200,
+          "talkback dims speakers without setting manual dim flag and leaves headphones undimmed");
+    s.sets[0].dim = true;
+    const m::Resolved r_both = m::resolve(topo, s, lim, 32);
+    check(r_both.sets[0].total == -380 && r_both.sets[0].dim, "manual dim + talkback never double-dim to -40 dB");
+    check(m::ramp_frames(r_talk, m::resolve(topo, [&] { auto off = s; off.talk_on = false; return off; }(), lim, 32), false, 48000)[0] == 480,
+          "toggling talkback uses fast 10 ms ramp on speaker outputs");
+
+    // MonitorControl + TalkbackMix end-to-end (process_started stale file guard, net_sources_active vs status.net).
+    const std::string dir = root + "/talkback";
+    ::mkdir(dir.c_str(), 0755);
+    const m::MonitorControl::Paths paths{dir + "/state", dir + "/saved", dir + "/limits", dir + "/status"};
+    // Saved copy with talk on=1 must start off (hot-mic safety) while preserving in/db.
+    put(paths.saved, replaced(ex[0], "talk on=1 in=31 db=0.0", "talk on=1 in=19 db=3.0"));
+    auto stage = usb16x16::DspStage::load(sourced());
+    usb16x16::MonitorGains gains;
+    usb16x16::TalkbackMix talkmix;
+    const timespec now_ts{2000000000LL, 0};
+    m::MonitorControl ctl(stage, gains, paths, 48000, &talkmix, 32, now_ts);
+    ctl.poll(1);
+    const auto st0 = m::parse_status(slurp(paths.status), reason);
+    check(st0 && st0->version == 3 && !st0->talk_on && st0->talk_in == 19 && st0->talk_db == 30,
+          "start with saved talk=1 forces talk off while preserving saved mic and trim");
+    check(!ctl.net_sources_active() && !st0->net, "idle talkback keeps net inactive");
+
+    // Apply talk on=1 with recent mtime (> process_started? well subsequent poll picks up modified state).
+    const std::string live_state =
+        "MONITOR-STATE v=3 seq=20\nactive=mains\ndim_db=-20.0\nsubs=on\n"
+        "set id=mains level_db=-10.0 trim_db=0.0 dim=0 mute=0 fold=full sum=0 follow=0\n"
+        "set id=nearfield level_db=-10.0 trim_db=0.0 dim=0 mute=0 fold=full sum=0 follow=0\n"
+        "set id=phones level_db=-20.0 trim_db=0.0 dim=0 mute=0 fold=full sum=0 follow=1\n"
+        "src id=usb trim_db=0.0\nsel set=mains src=usb cue_db=0.0\n"
+        "solo=" + kZeros + "\nmute=" + kZeros + "\ntalk on=1 in=19 db=3.0\nend\n";
+    put(paths.state, live_state);
+    constexpr std::int64_t kMs = 1000000;
+    ctl.poll(10 * kMs);
+    talkmix.process(nullptr, nullptr, 0, 0);
+    const auto st1 = m::parse_status(slurp(paths.status), reason);
+    check(st1 && st1->version == 3 && st1->talk_on && st1->talk_in == 19 && st1->talk_db == 30 && !st1->net,
+          "active talkback updates status v3 without lighting status.net");
+    check(ctl.net_sources_active() && talkmix.mic_channel() == 19 && ctl.talk_publishes() >= 1,
+          "active talkback sets net_sources_active() and publishes mic channel to TalkbackMix");
+    // Turn talk off and verify 50 ms hold keeps net_sources_active() during ramp-down, then clears.
+    put(paths.state, replaced(live_state, "seq=20", "seq=21").replace(replaced(live_state, "seq=20", "seq=21").find("talk on=1"), 9, "talk on=0"));
+    ctl.poll(20 * kMs);
+    check(ctl.net_sources_active(), "talk off holds net active during 10 ms fade-out");
+    ctl.poll(71 * kMs);
+    check(!ctl.net_sources_active(), "50 ms after talk off: net goes idle");
+
+    // Stale run file (mtime < process_started) on first poll forces talk_on=false.
+    const std::string dir2 = root + "/talkback_stale";
+    ::mkdir(dir2.c_str(), 0755);
+    const m::MonitorControl::Paths p2{dir2 + "/state", dir2 + "/saved", dir2 + "/limits", dir2 + "/status"};
+    put(p2.state, live_state);
+    auto stage2 = usb16x16::DspStage::load(sourced());
+    usb16x16::MonitorGains gains2;
+    usb16x16::TalkbackMix talk2;
+    const timespec future_start{4000000000LL, 0};   // strictly newer than file just created on host
+    m::MonitorControl stale_ctl(stage2, gains2, p2, 48000, &talk2, 32, future_start);
+    stale_ctl.poll(1);
+    const auto st2 = m::parse_status(slurp(p2.status), reason);
+    check(st2 && !st2->talk_on && st2->talk_in == 19, "stale run file mtime < process_started forces talk off");
+
+    // Legacy monitor 1 preset with headphones stays version 1 even when TalkbackMix is attached.
+    const std::string dir3 = root + "/talkback_mon1";
+    ::mkdir(dir3.c_str(), 0755);
+    const m::MonitorControl::Paths p3{dir3 + "/state", dir3 + "/saved", dir3 + "/limits", dir3 + "/status"};
+    auto stage3 = usb16x16::DspStage::load(monitored());
+    usb16x16::MonitorGains gains3;
+    usb16x16::TalkbackMix talk3;
+    m::MonitorControl mon1_ctl(stage3, gains3, p3, 48000, &talk3, 32, now_ts);
+    mon1_ctl.poll(1);
+    const auto st3 = m::parse_status(slurp(p3.status), reason);
+    check(st3 && st3->version == 1 && slurp(p3.status).rfind("MONITOR v=1 ", 0) == 0 && mon1_ctl.talk_publishes() == 0,
+          "monitor 1 preset with headphones stays version 1");
+}
+
 int main(int argc, char** argv) {
     std::string contract;
     if (argc > 1) {
@@ -1429,6 +1552,7 @@ int main(int argc, char** argv) {
     test_v2_refusals(v2, examples);
     test_v2_resolve();
     test_v2_control(root, v2);
+    test_v3_talkback(root, contract);
     check(std::system(("rm -rf '" + std::string(root) + "'").c_str()) == 0, "the scratch directory is removed");
     if (failures != 0) {
         std::printf("%d failure(s)\n", failures);

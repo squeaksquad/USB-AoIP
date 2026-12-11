@@ -522,6 +522,46 @@ void test_print_strips_bank_b_and_bit_exact_bypass() {
     check(block == block_orig, "after fade-out Bank B leaves buffer bit-exact");
 }
 
+void test_talkback_wide() {
+    const std::string art =
+        "usb16x16-dsp 1\npreset talk-test\nrate 48000\nchannels 16\ninternal 4\nmaxdelay 480\n"
+        "expand 4\n0 0 1\n1 1 1\n2 2 1\n3 3 1\nbranch 0\nassign 4\n0 0 1\n1 1 1\n2 2 1\n3 3 1\noutput 0\n"
+        "monitor 2\ninputs usb 16 net 16 ext 0\nsets 2\nset mains speakers\nset phones headphones\n"
+        "outs 4\nout 0 speaker 0\nout 1 speaker 0\nout 2 speaker 1\nout 3 speaker 1\n"
+        "label 0 L\nlabel 1 R\nlabel 2 Phones L\nlabel 3 Phones R\n"
+        "sources 1\nsource usb usb 16 16\n"
+        "0 0 1\n1 1 1\n2 2 1\n3 3 1\n4 4 1\n5 5 1\n6 6 1\n7 7 1\n"
+        "8 8 1\n9 9 1\n10 10 1\n11 11 1\n12 12 1\n13 13 1\n14 14 1\n15 15 1\n"
+        "offers 2\n0 0\n1 0\nexpandsets 4\n0\n0\n1\n1\nfolds 0\nend\n";
+    auto dsp = std::make_unique<OutDsp>();
+    dsp->load(art, 48000);
+    check(dsp->has_headphones(), "OutDsp detects headphones set in monitor topology");
+
+    std::vector<std::int32_t> usb(48 * 16, 0);
+    std::vector<std::int32_t> net(48 * 32, 0);
+    for (std::size_t f = 0; f < 48; ++f) net[f * 32 + 23] = top24(2097152);   // +0.25 FS on Dante RX 24 (idx 23)
+    usb16x16::TalkbackMix::Targets tb{};
+    tb.mic_channel = 23;
+    tb.ramp_frames = 1;
+    tb.gain[2] = 0.5;
+    tb.gain[3] = 0.5;
+    std::string reason;
+    check(dsp->talkback().publish(tb, reason), "publish talkback via OutDsp");
+
+    std::vector<std::int32_t> out(48 * 16, 0);
+    dsp->to_float_wide(usb.data(), net.data(), 32, 48);
+    dsp->filter_wide(48);
+    // Pre-fader floats still silent on phones before talkback_wide.
+    check(std::abs(dsp->wide_floats()[2]) < 1e-6F, "pre-talkback floats stay clean");
+    dsp->talkback_wide(net.data(), 32, 48);
+    dsp->monitor_gains_wide(48);
+    dsp->from_float_wide(out.data(), 48);
+    const double p2 = static_cast<double>(out[47 * 16 + 2] >> 8) / 8388608.0;
+    const double p3 = static_cast<double>(out[47 * 16 + 3] >> 8) / 8388608.0;
+    check(std::abs(p2 - 0.125) < 1e-4 && std::abs(p3 - 0.125) < 1e-4, "talkback mono summed equally into phones");
+    check(out[47 * 16 + 0] == 0, "talkback does not bleed into speakers");
+}
+
 int main(int argc, char** argv) {
     test_unloaded_is_inert();
     test_unity_is_bit_exact();
@@ -535,6 +575,7 @@ int main(int argc, char** argv) {
     test_wide_path();
     test_snap_sources();
     test_print_strips_bank_b_and_bit_exact_bypass();
+    test_talkback_wide();
     for (int i = 1; i < argc; ++i) run_artifact(argv[i]);
     std::printf(failures == 0 ? "dsp_path_test: all passed\n" : "dsp_path_test: %d FAILED\n", failures);
     return failures == 0 ? 0 : 1;

@@ -56,7 +56,7 @@ jobs:
         working-directory: dante/owner
         run: |
           mkdir -p "$RUNNER_TEMP/owner"
-          for t in servo chan_holes seq_check rate_check net_mix usb_return; do
+          for t in servo chan_holes seq_check rate_check net_mix usb_return dante_tx; do
             c++ $CXXFLAGS_STRICT -I ../../dsp-core/include -o "$RUNNER_TEMP/owner/${t}_test" "${t}_test.cpp"
             "$RUNNER_TEMP/owner/${t}_test"
           done
@@ -120,6 +120,8 @@ jobs:
         run: bash install/dev-unit/test-owner-idlephase.sh
       - name: The development unit's 32-channel Dante receive update, against a stand-in root
         run: bash install/dev-unit/test-dante-rx32.sh
+      - name: The development unit's 32-channel Dante transmit update, against a stand-in root
+        run: bash install/dev-unit/test-dante-tx32.sh
       - name: The development unit's owner-sources update, against a stand-in root
         run: bash install/dev-unit/test-owner-sources.sh
       - name: The development unit's owner-strips update, against a stand-in root

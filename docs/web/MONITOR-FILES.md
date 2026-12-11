@@ -504,3 +504,66 @@ time and rolled back one at a time, so each must live beside an older one.
   is a version 2 file whose `set` lines lack `sum=` and `follow=`.
 - **No status** (the endpoint is stopped, or an owner before phase 3): the
   web service and the applier write version 1.
+
+## Version 3 (Talkback)
+
+Added 2026-12-11 with Control Room Talkback. An owner carrying `usb16x16 talkback v1`
+writes `MONITOR v=3` while the loaded preset has a `monitor 2` section with at least
+one `headphones` set; otherwise it stays at `MONITOR v=2` (or `v=1`) byte for byte.
+
+- **One added line in both files:** right before `end`,
+  `talk on=<0|1> in=<0..31> db=<tenths>` where:
+  - `on`: `0` (idle) or `1` (active).
+  - `in`: zero-based Dante receive channel (`0..31`) supplying the mono talkback mic.
+  - `db`: send trim in tenths of dB (`-24.0` to `12.0`, default `0.0`).
+- **Speaker dim interaction:** when `talk on=1` (with a headphones set), every
+  `speakers` set is dimmed by `dim_db` (`-20 dB` default), without stacking on
+  top of manual `dim=1`: effective dim is `(dim || talk_on) ? dim_db : 0`.
+  Headphones sets are never dimmed by talkback.
+- **Headphone injection:** the mono Dante receive channel `in` at gain `10^(db/20)`
+  sums equally into L and R of every headphones set before its volume knob and
+  mute (smooth 10 ms fade on engage, disengage, and mic change). `monitor-in` (Pre)
+  stays before talkback dimming and injection; `dante-playback` (Post) reflects both.
+- **Hot-mic safety:** `talk on=1` never persists across restarts or reboots.
+  The web service clears `talk=0` when loading `/run/usb-aoip-monitor/state` and
+  always writes `talk on=0` to `/var/lib/usb-aoip-monitor/state` (keeping `in`
+  and `db`). The owner forces `on=0` when starting without a valid current run
+  file (including any state file older than process start).
+
+#### A version 3 file
+
+```
+MONITOR-STATE v=3 seq=12
+active=mains
+dim_db=-20.0
+subs=on
+set id=mains level_db=-18.0 trim_db=0.0 dim=0 mute=0 fold=full sum=0 follow=0
+set id=phones level_db=-20.0 trim_db=0.0 dim=0 mute=0 fold=full sum=0 follow=1
+src id=usb trim_db=0.0
+sel set=mains src=usb cue_db=0.0
+sel set=phones src=usb cue_db=0.0
+solo=0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+mute=0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+talk on=1 in=31 db=0.0
+end
+```
+
+#### A version 3 file
+
+```
+MONITOR v=3 gen=4 seq=12 state=applied reason="" t_us=18402000
+active=mains
+dim_db=-20.0 subs=on net=idle
+set id=mains kind=speakers level_db=-18.0 trim_db=0.0 dim=0 mute=0 fold=full folds=full,mono gain_db=-38.0 sum=0 follow=0 sum_db=0.0
+set id=phones kind=headphones level_db=-20.0 trim_db=0.0 dim=0 mute=0 fold=full folds=full gain_db=-20.0 sum=0 follow=1 sum_db=0.0
+src id=usb from=usb first=0 width=16 label="Computer" trim_db=0.0 offer=all
+sel set=mains src=usb cue_db=0.0
+sel set=phones src=usb cue_db=0.0
+out n=0 set=mains role=speaker label="Left"
+out n=1 set=mains role=speaker label="Right"
+out n=2 set=phones role=speaker label="Phones L"
+out n=3 set=phones role=speaker label="Phones R"
+solo=0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 mute=0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+talk on=1 in=31 db=0.0
+end
+```

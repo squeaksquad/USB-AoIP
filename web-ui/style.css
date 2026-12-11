@@ -482,17 +482,19 @@ dialog::backdrop { background: rgba(5, 8, 9, .7); }
 .usb-ret-matrix th[scope="row"], .usb-ret-matrix .corner { position: sticky; left: 0; z-index: 2; background: var(--panel); }
 .usb-ret-head { padding: 0 10px 0 4px; text-align: left; font-weight: 400; white-space: nowrap; }
 .usb-ret-name { display: inline-block; min-width: 4.6em; font-variant-numeric: tabular-nums; }
+.dante-out-name { min-width: 7.4em; max-width: 9.5em; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
 .usb-ret-tag { display: inline-block; min-width: 3em; margin-left: 6px; padding: 1px 5px; border: 1px solid var(--line); border-radius: 4px; color: var(--feed); font-size: 11px; font-weight: 600; text-align: center; font-variant-numeric: tabular-nums; }
 .usb-ret-tag.off { color: var(--muted); font-weight: 400; }
 .usb-ret-matrix tbody tr:hover th { background: var(--raised); }
 .usb-ret-matrix tbody tr:hover td .x:not(.on) { border-color: var(--line-strong); }
 .usb-ret-matrix.wide .x, body.big .usb-ret-matrix.wide .x { min-width: 26px; width: 26px; height: 24px; min-height: 0; font-size: 11px; }
 .usb-ret-matrix.wide th[scope="col"] { min-width: 26px; font-size: 11px; }
+.usb-ret-matrix .bank-group { border-left: 1px solid var(--line); padding-left: 4px; }
 .usb-ret-matrix .bank-split { border-left: 1px solid var(--line-strong); padding-left: 4px; }
 body.big .usb-ret-matrix .x { min-height: 0; }
 .usb-ret-matrix .x[aria-pressed="true"] { outline: none; }
 .usb-ret-matrix .x:focus-visible { outline: 2px solid var(--text); outline-offset: -1px; }
-.usb-ret-note { margin: 4px 0 8px; }
+.usb-ret-note, .dante-out-note { margin: 4px 0 8px; }
 /* A source is one flat card (.src-card). Its children are ordered and broken
    into rows here: two on a desktop, three on a landscape phone or tablet, four
    on a portrait phone. ::before and ::after are the hairline row dividers.
@@ -541,17 +543,20 @@ body.big .src-card .src-level-ctl > button { flex-basis: 34px; width: 34px; }
 
 /* Control Room > Sources (a version 2 monitor): a row per source, a column per set. */
 .cr-sources { --seg-gap: #141C20; display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; background: #141C20; border: 1px solid var(--line-strong); border-radius: 10px; }
+.cr-sources .cr-room-title .muted, .cr-sources .cr-net { font-size: 12px; line-height: 18px; min-height: 18px; }
 .cr-edit-sources { min-height: 28px; padding: 2px 12px; font-size: 12px; font-weight: 600; }
 .cr-src-hint { margin: 0; font-size: 12px; }
 .cr-net { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--accent); }
+.cr-net .dot { flex: none; }
 .cr-src-scroll { overflow-x: auto; }
 .cr-src-grid { --cols: 1; display: flex; flex-direction: column; min-width: calc(330px + var(--cols) * 104px); }
 .cr-src-grid.cols-2 { --cols: 2; } .cr-src-grid.cols-3 { --cols: 3; } .cr-src-grid.cols-4 { --cols: 4; }
 .cr-src-grid.cols-5 { --cols: 5; } .cr-src-grid.cols-6 { --cols: 6; } .cr-src-grid.cols-7 { --cols: 7; } .cr-src-grid.cols-8 { --cols: 8; }
 .cr-src-row { display: grid; grid-template-columns: minmax(180px, 1.6fr) 142px repeat(var(--cols), minmax(96px, 1fr)); align-items: center; gap: 6px; padding: 5px 2px; border-top: 1px solid var(--line); }
-.cr-src-head { align-items: center; border-top: 0; padding-top: 0; padding-bottom: 6px; }
-.cr-src-col { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px 6px; text-align: center; }
-.cr-src-col strong { max-width: 100%; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cr-src-head { align-items: end; border-top: 0; padding-top: 0; padding-bottom: 6px; }
+.cr-src-head > .muted { font-size: 12px; line-height: 18px; }
+.cr-src-col { min-width: 0; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; gap: 4px; text-align: center; }
+.cr-src-col strong { max-width: 100%; font-size: 13px; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cr-src-col.kind-headphones strong { color: var(--mix); }
 .cr-src-toggles { display: flex; gap: 4px; }
 .cr-src-toggles button, body.big .cr-src-toggles button { min-height: 26px; padding: 2px 9px; font-size: 12px; font-weight: 700; }
@@ -585,6 +590,16 @@ body.big .cr-cue { grid-template-columns: minmax(0, 1fr) 36px 76px 36px; }
 .cr-cue { flex: 1 1 250px; grid-template-columns: minmax(0, 1fr) 30px 76px 30px; padding: 3px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
 .cr-cue-name { min-width: 0; padding: 0 8px; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cr-hearing.silent { font-style: italic; }
+.cr-talkback { display: grid; grid-template-columns: 96px minmax(140px, 220px) auto; align-items: center; gap: 8px; padding-top: 8px; border-top: 1px solid #2A373D; }
+.cr-tb-btn, body.big .cr-tb-btn { min-height: 32px; height: 32px; padding: 0 10px; font-size: 12px; font-weight: 700; background: #223036; border-color: var(--line-strong); color: #E6EDEF; border-radius: 8px; }
+.cr-tb-btn[aria-pressed="true"], body.big .cr-tb-btn[aria-pressed="true"] { background: #F5D547; border-color: #F5D547; color: #0F1416; }
+.cr-tb-in, body.big .cr-tb-in { min-height: 32px; height: 32px; line-height: 30px; padding: 0 24px 0 10px; font-size: 12px; }
+.cr-tb-trim { display: grid; grid-template-columns: auto 30px 76px 30px; align-items: center; gap: 4px; justify-self: start; }
+.cr-tb-trim > .muted { font-size: 12px; padding-right: 4px; }
+.cr-tb-trim .step, .cr-tb-trim .cr-num { min-height: 30px; height: 30px; padding: 0 4px; }
+body.big .cr-tb-btn, body.big .cr-tb-in { min-height: 38px; height: 38px; line-height: 36px; }
+body.big .cr-tb-trim { grid-template-columns: auto 36px 76px 36px; }
+body.big .cr-tb-trim .step, body.big .cr-tb-trim .cr-num { min-height: 36px; height: 36px; }
 
 /* Phase B: Input DSP strips, GR bars & CPU budget bar */
 .src-budget { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 10px; margin: 8px 0; background: var(--bg); border: 1px solid var(--line-strong); border-radius: 8px; font-size: 13px; }
@@ -795,14 +810,21 @@ body.big .cr-cue { grid-template-columns: minmax(0, 1fr) 36px 76px 36px; }
   .cr-loose .cr-tile { width: calc(50% - 3px); grid-template-columns: minmax(0, 1fr) 40px 40px; }
   .cr-loose .cr-tile button { min-height: 40px; height: auto; font-size: 13px; }
   .cr-loose .cr-tile .cr-s, .cr-loose .cr-tile .cr-m { min-width: 40px; }
-  .cr-src-grid { min-width: calc(130px + var(--cols) * 82px); }
+  .cr-src-grid { min-width: calc(120px + var(--cols) * 102px); }
   .cr-src-grid.cols-1, .cr-src-grid.cols-2 { min-width: 0; }
-  .cr-src-row { grid-template-columns: minmax(0, 1.35fr) repeat(var(--cols), minmax(80px, 1fr)); gap: 6px; padding: 8px 2px; }
+  .cr-src-row { grid-template-columns: minmax(0, 1.15fr) repeat(var(--cols), minmax(0, 1fr)); row-gap: 8px; column-gap: 6px; padding: 10px 2px; }
+  .cr-src-grid:not(.cols-1):not(.cols-2) .cr-src-row { grid-template-columns: minmax(120px, 1.15fr) repeat(var(--cols), minmax(94px, 1fr)); }
+  .cr-src-head { padding: 0 2px 6px; }
   .cr-src-head > .muted:nth-child(2) { display: none; }
-  .cr-src-trim, body.big .cr-src-trim { grid-row: 2; grid-column: 1 / -1; grid-template-columns: auto 36px 76px 36px; justify-content: start; gap: 6px; }
+  .cr-src-toggles { gap: 3px; }
+  .cr-src-toggles button, body.big .cr-src-toggles button { min-height: 32px; padding: 2px 6px; font-size: 11px; }
+  .cr-src-meter { grid-template-columns: minmax(28px, 1fr) auto; gap: 6px; }
+  .cr-src-trim, body.big .cr-src-trim { grid-row: 2; grid-column: 1 / -1; grid-template-columns: auto 36px 76px 36px; justify-content: start; gap: 6px; padding-top: 2px; }
   .cr-src-trim::before { content: "Trim"; font-size: 12px; color: var(--muted); padding-right: 4px; }
   .cr-src-trim .step, .cr-src-trim .cr-num { min-height: 36px; height: 36px; }
   .cr-src-pick { min-height: 38px; padding: 0 8px; gap: 5px; }
+  .cr-talkback { grid-template-columns: 96px minmax(0, 1fr); }
+  .cr-tb-trim, body.big .cr-tb-trim { grid-column: 1 / -1; grid-template-columns: auto 36px 76px 36px; }
 }
 @media (max-width: 600px) {
   .band-chips { grid-template-columns: repeat(8, minmax(0, 1fr)); }
@@ -824,6 +846,9 @@ body.big .cr-cue { grid-template-columns: minmax(0, 1fr) 36px 76px 36px; }
   .cr-src-trim .step, .cr-cue .step, .cr-src-trim .cr-num, .cr-cue .cr-num { min-height: 36px; height: 36px; }
   .cr-cue { grid-template-columns: minmax(0, 1fr) 36px 76px 36px; }
   .cr-src-pick { min-height: 40px; }
+  .cr-tb-btn, .cr-tb-in { min-height: 38px; height: 38px; line-height: 36px; }
+  .cr-tb-trim { grid-template-columns: auto 36px 76px 36px; }
+  .cr-tb-trim .step, .cr-tb-trim .cr-num { min-height: 36px; height: 36px; }
 }
 @media (max-width: 760px) and (pointer: coarse) {
   .cr-trim { grid-template-columns: minmax(0, 1fr) 44px 76px 44px; }
@@ -832,7 +857,9 @@ body.big .cr-cue { grid-template-columns: minmax(0, 1fr) 36px 76px 36px; }
   .cr-room .cr-tile { grid-template-columns: minmax(0, 1fr) 44px 44px; }
   .cr-room .cr-tile button, .cr-loose .cr-tile button { min-height: 44px; }
   .cr-room .cr-tile .cr-s, .cr-room .cr-tile .cr-m, .cr-loose .cr-tile .cr-s, .cr-loose .cr-tile .cr-m { min-width: 44px; }
-  .cr-src-row { grid-template-columns: minmax(0, 1.35fr) repeat(var(--cols), minmax(80px, 1fr)); }
+  .cr-src-toggles button, body.big .cr-src-toggles button { padding: 2px 6px; font-size: 11px; }
+  .cr-src-row { grid-template-columns: minmax(0, 1.15fr) repeat(var(--cols), minmax(0, 1fr)); }
+  .cr-src-grid:not(.cols-1):not(.cols-2) .cr-src-row { grid-template-columns: minmax(120px, 1.15fr) repeat(var(--cols), minmax(94px, 1fr)); }
   .cr-src-trim { grid-template-columns: auto 36px 76px 36px; }
 }
 @media (hover: none) and (pointer: coarse) {

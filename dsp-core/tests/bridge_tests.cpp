@@ -2834,6 +2834,67 @@ void test_strips_bank_a_monitor_tap_and_overlap() {
     check(stage.monitor_strip_gr(0).comp_db == 0.0, "Bank A settled bypass GR is 0 dB");
 }
 
+void test_talkback_mix() {
+    usb16x16::TalkbackMix mix;
+    check(mix.at_rest_silent(), "talkback starts resting silent");
+
+    std::vector<std::int32_t> net(32 * 32, 0);
+    for (std::size_t f = 0; f < 32; ++f) {
+        net[f * 32 + 0] = static_cast<std::int32_t>(0.25 * 2147483648.0);   // ch 0: +0.25
+        net[f * 32 + 19] = static_cast<std::int32_t>(0.5 * 2147483648.0);   // ch 19: +0.5
+    }
+    std::vector<float> out(32 * 16, 0.125F);
+    const std::vector<float> orig = out;
+
+    // Silent fast path touches nothing.
+    mix.process(out.data(), net.data(), 32, 32);
+    check(out == orig, "silent talkback is bit-identical");
+
+    // Engage ch 19 onto outputs 14 & 15 (phones L/R) over a 4-frame ramp at unity.
+    usb16x16::TalkbackMix::Targets t{};
+    t.mic_channel = 19;
+    t.ramp_frames = 4;
+    t.gain[14] = 1.0;
+    t.gain[15] = 1.0;
+    std::string reason;
+    check(mix.publish(t, reason), "publish talkback: " + reason);
+    std::fill(out.begin(), out.end(), 0.0F);
+    mix.process(out.data(), net.data(), 32, 8);
+    check(std::abs(out[0 * 16 + 14] - 0.125F) < 1e-6F, "frame 0 ramps 1/4 of 0.5 = 0.125");
+    check(std::abs(out[3 * 16 + 14] - 0.5F) < 1e-6F, "frame 3 settles to 0.5");
+    check(std::abs(out[3 * 16 + 15] - 0.5F) < 1e-6F, "mono sums equally into headphones R");
+    check(out[3 * 16 + 0] == 0.0F, "speaker output 0 untouched");
+    check(!mix.at_rest_silent(), "active talkback is not resting silent");
+
+    // Mic channel switch while active ramps down to 0, swaps mic, and ramps back up to 0.5x (+ch 0).
+    t.mic_channel = 0;
+    t.ramp_frames = 4;
+    t.gain[14] = 0.5;
+    t.gain[15] = 0.5;
+    check(mix.publish(t, reason), "publish mic switch: " + reason);
+    std::fill(out.begin(), out.end(), 0.0F);
+    mix.process(out.data(), net.data(), 32, 12);
+    check(mix.mic_channel() == 0, "mic switched cleanly to ch 0");
+    // Final frames carry ch 0 (0.25) * 0.5 = 0.125 cleanly on L/R.
+    check(std::abs(out[11 * 16 + 14] - 0.125F) < 1e-6F, "new mic ramps up to target gain");
+    check(std::abs(out[11 * 16 + 15] - 0.125F) < 1e-6F, "new mic sums equally into R");
+
+    // Out-of-range mic channel does not read out of bounds or crash.
+    t.mic_channel = 31;
+    t.ramp_frames = 1;
+    check(mix.publish(t, reason), "publish out-of-range mic on 16ch ring");
+    std::fill(out.begin(), out.end(), 0.2F);
+    mix.process(out.data(), net.data(), 16, 4);
+    check(out[3 * 16 + 14] == 0.2F, "out-of-range mic channel contributes 0 safely");
+
+    // Null-buffer zero-frame process advances generation cleanly.
+    t.gain.fill(0.0);
+    t.ramp_frames = 1;
+    check(mix.publish(t, reason), "publish off");
+    mix.process(nullptr, nullptr, 0, 0);
+    check(mix.generation() == 4, "zero-frame take advances generation");
+}
+
 int main() {
     test_monitor_default_is_untouched();
     test_monitor_ramp_reaches_its_target_exactly();
@@ -2891,6 +2952,7 @@ int main() {
     test_sources_requests_cross_threads();
     test_strips_vector_and_shape();
     test_strips_bank_a_monitor_tap_and_overlap();
+    test_talkback_mix();
 
     test_level_meter_measures_a_window();
     test_level_meter_closes_windows_on_block_boundaries();

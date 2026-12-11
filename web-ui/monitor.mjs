@@ -32,6 +32,7 @@ export const SRC_TRIM_RANGE = [-24, 12];
 export const CUE_RANGE = [-60, 12];
 export const SRC_MAX_RANGE = [0, 12];
 export const SRC_MAX_DEFAULT = 12;
+export const TALK_DB_RANGE = [-24, 12];
 export const LEGACY_HEARING = 'Hearing the computer';
 
 export const FOLD_LABELS = {full: 'Full', '5.1': '5.1', stereo: 'Stereo', mono: 'Mono'};
@@ -52,6 +53,8 @@ export const clampSrcTrim = (value, srcMaxDb = SRC_MAX_DEFAULT) => Math.max(SRC_
 /** A headphone cue: -60 to the limit (at most +12). */
 export const clampCue = (value, srcMaxDb = SRC_MAX_DEFAULT) => Math.max(CUE_RANGE[0], Math.min(CUE_RANGE[1], srcMaxDb, roundHalf(value)));
 export const clampSrcMax = value => Math.max(SRC_MAX_RANGE[0], Math.min(SRC_MAX_RANGE[1], roundHalf(value)));
+/** Talkback level trim: -24 to +12 dB in 0.5 dB steps. */
+export const clampTalkDb = value => Math.max(TALK_DB_RANGE[0], Math.min(TALK_DB_RANGE[1], roundHalf(value)));
 
 /** A level in words: "−18.5 dB", "+1.0 dB", "0.0 dB" (a typographic minus). */
 export function dbWords(value) {
@@ -100,7 +103,8 @@ export function reduceMonitor(body) {
       outputs: (Array.isArray(s.outputs) ? s.outputs : []).filter(o => Number.isInteger(o?.n) && o.n >= 0 && o.n < 16)
         .map(o => ({n: o.n, role: o.role === 'sub' ? 'sub' : 'speaker', label: String(o.label || `Out ${o.n + 1}`)})).sort((a, b) => a.n - b.n)}));
   const ids = sets.map(s => s.id);
-  const v2 = body.version === 2 && Array.isArray(body.topology?.sources);
+  const v2 = body.version >= 2 && Array.isArray(body.topology?.sources);
+  const v3 = v2 && body.version >= 3 && isObject(eff.talk);
   const sources = !v2 ? [] : body.topology.sources.filter(s => isObject(s) && typeof s.id === 'string' && s.id)
     .map(s => ({id: s.id, label: String(s.label || '').trim() || s.id, from: s.from === 'dante' ? 'dante' : 'usb',
       first: Number.isInteger(s.first) && s.first >= 0 ? s.first : 0, width: Number.isInteger(s.width) && s.width > 0 ? s.width : 1,
@@ -123,7 +127,14 @@ export function reduceMonitor(body) {
     }));
     effective.netActive = eff.netActive === true;
   }
-  return {available: true, reason: '', limits, version: v2 ? 2 : 1, sources, sets, effective};
+  if (v3) {
+    effective.talk = {
+      on: eff.talk.on === true,
+      in: Number.isInteger(eff.talk.in) && eff.talk.in >= 0 && eff.talk.in < 32 ? eff.talk.in : 0,
+      db: finite(eff.talk.db, 0),
+    };
+  }
+  return {available: true, reason: '', limits, version: v3 ? 3 : v2 ? 2 : 1, sources, sets, effective};
 }
 
 /** What the reference of a set is: its ref line, else -10 dB; both at most the limit. */
@@ -193,7 +204,7 @@ export function patchKeys(body) {
   const out = {};
   const ids = body.sets || (body.set ? [body.set] : []);
   for (const id of ids) for (const field of ['levelDb', 'trimDb', 'dim', 'mute', 'fold', 'sum', 'follow']) if (field in body) out[`set.${id}.${field}`] = body[field];
-  for (const key of ['active', 'dimDb', 'subs', 'solo', 'outMute']) if (key in body) out[key] = body[key];
+  for (const key of ['active', 'dimDb', 'subs', 'solo', 'outMute', 'talk', 'talkIn', 'talkDb']) if (key in body) out[key] = body[key];
   if (body.clearSolo) out.solo = Array(16).fill(false);
   if (isObject(body.srcTrimDb)) for (const [id, db] of Object.entries(body.srcTrimDb)) out[`src.${id}.trimDb`] = db;
   return out;
@@ -229,15 +240,18 @@ export function monitorValues(model, overlay = new Overlay()) {
   for (const s of model.sets) {
     const row = eff.sets[s.id];
     sets[s.id] = Object.fromEntries(['levelDb', 'trimDb', 'dim', 'mute', 'fold'].map(f => [f, pick(`set.${s.id}.${f}`, row[f])]));
-    if (model.version === 2) for (const f of ['sum', 'follow']) sets[s.id][f] = pick(`set.${s.id}.${f}`, row[f]);
+    if (model.version >= 2) for (const f of ['sum', 'follow']) sets[s.id][f] = pick(`set.${s.id}.${f}`, row[f]);
   }
   const values = {active: pick('active', eff.active), dimDb: pick('dimDb', eff.dimDb), subs: pick('subs', eff.subs),
     solo: pick('solo', eff.solo), outMute: pick('outMute', eff.outMute), sets};
-  if (model.version === 2) {
+  if (model.version >= 2) {
     values.srcTrim = Object.fromEntries(model.sources.map(src => [src.id, pick(`src.${src.id}.trimDb`, eff.srcTrim[src.id])]));
     values.sel = Object.fromEntries(model.sets.map(s => [s.id, pick(`sel.${s.id}`, eff.sel[s.id])]));
     // The page is ahead of the device on what plays: its own sum is shown, not the device's sumDb.
     values.sourcesAhead = [...overlay.entries.keys()].some(key => /^(sel\.|src\.|active$|set\..*\.(sum|follow)$)/.test(key));
+  }
+  if (model.version >= 3 && eff.talk) {
+    values.talk = {on: pick('talk', eff.talk.on), in: pick('talkIn', eff.talk.in), db: pick('talkDb', eff.talk.db)};
   }
   return values;
 }
@@ -341,6 +355,8 @@ export const toggleSourcePatch = (set, source, on) => ({set, select: {[source]: 
 export const setCueDbPatch = (set, source, db, srcMaxDb = SRC_MAX_DEFAULT) => ({set, cueDb: {[source]: clampCue(db, srcMaxDb)}});
 /** A source's trim, the same in every set that plays it. */
 export const setSourceTrimPatch = (source, db, srcMaxDb = SRC_MAX_DEFAULT) => ({srcTrimDb: {[source]: clampSrcTrim(db, srcMaxDb)}});
+/** Talkback level trim patch. */
+export const setTalkDbPatch = db => ({talkDb: clampTalkDb(db)});
 /** Whether a body is a press on the sources (sent again even when the same words went last). */
 export const sourcePress = body => 'source' in body || 'select' in body || 'sum' in body || 'follow' in body;
 
@@ -402,9 +418,10 @@ export function ledRing(level, {maxDb = 0, ref = REF_DEFAULT, dim = false, mute 
 export const knobAngle = level => Math.round((-135 + (level - LEVEL_MIN) / -LEVEL_MIN * 270) * 10) / 10;
 
 /** What the card says under its title. tone: '' | 'muted' | 'dim' | 'idle'. */
-export function stateLine({playing = true, mute = false, dim = false, level, dimDb = DIM_DEFAULT, ref = REF_DEFAULT, note = ''}) {
+export function stateLine({playing = true, mute = false, dim = false, talkDim = false, level, dimDb = DIM_DEFAULT, ref = REF_DEFAULT, note = ''}) {
   if (!playing) return {text: 'Not playing', tone: 'idle'};
   if (mute) return {text: 'Muted', tone: 'muted'};
+  if (talkDim) return {text: 'Dimmed for talkback', tone: 'dim'};
   if (dim) return {text: `Dimmed to ${dbWords(level + dimDb)}`, tone: 'dim'};
   const d = Math.round((level - ref) * 10) / 10 + 0;
   if (d === 0) return {text: `At reference${note ? ` · ${note}` : ''}`, tone: ''};
@@ -454,10 +471,10 @@ export function bankTag(output, kind, index) {
 // owner writes the monitor-in tap.
 export const OVERVIEW_TAPS = [['pre', 'Pre', 'Meters before the level knob and Dim'], ['post', 'Post', 'Meters after the level knob']];
 
-export function keyList({several, first}) {
+export function keyList({several, first, talkback = false}) {
   const what = first === 'headphones' ? 'the headphones' : 'the speakers';
   return [['↑ ↓', `${first === 'main' ? 'Main volume' : 'Volume'} up or down 1 dB`], ['M', `Mute ${what}`], ['D', `Dim ${what}`], ['R', 'Go to the reference level'],
-    ...(several ? [['1 – 9', 'Switch speaker set'], ['0', 'Play every speaker set']] : []), ['Esc', 'Clear solo'], ['?', 'Show or hide this list']];
+    ...(several ? [['1 – 9', 'Switch speaker set'], ['0', 'Play every speaker set']] : []), ...(talkback ? [['T', 'Talkback on or off']] : []), ['Esc', 'Clear solo'], ['?', 'Show or hide this list']];
 }
 
 // ------------------------------------------------------ sources (version 2)
@@ -512,7 +529,7 @@ export const hearingText = sources => sources.length ? `Hearing ${sources.map(s 
  *   netActive  a Dante source is playing, with or without the computer
  */
 export function sourcesPanel(model, values, labels) {
-  if (model.version !== 2 || !model.sources.length) return null;
+  if (model.version < 2 || !model.sources.length) return null;
   const playing = sourcesPlaying(model, values);
   const columns = model.sets.map(set => {
     const p = playing[set.id], v = values.sets[set.id];
@@ -545,7 +562,7 @@ export function sourcesPanel(model, values, labels) {
  * panel (sourcesPanel); every card's `hearing` then names what its set plays.
  */
 export function controlRoom({model, values, labels, meters = null, keysOpen = false, refOpen = {}, groups = {}, groupEdit = null, busy = false,
-  preMeters = false, overview = 'pre', canStore = true}) {
+  preMeters = false, overview = 'pre', canStore = true, danteRx = 16}) {
   const limits = model.limits, maxDb = limits.maxDb, sets = model.sets;
   const speakers = sets.filter(s => s.kind === 'speakers'), phones = sets.filter(s => s.kind === 'headphones');
   const several = speakers.length > 1;
@@ -553,23 +570,35 @@ export function controlRoom({model, values, labels, meters = null, keysOpen = fa
   const plays = id => active === 'all' || active === id;
   const anchor = several ? (speakers.find(s => s.id === active) || speakers[0]) : null;
 
-  // Version 2: what each set listens to. Null for a version 1 monitor, and the tab is as it was.
+  // Version 2+: what each set listens to. Version 3+: talkback when the preset has headphones.
   const sources = sourcesPanel(model, values, labels);
+  const talkback = model.version >= 3 && phones.length > 0 && values.talk ? (() => {
+    const rxCount = Math.max(1, Math.min(32, Math.max(Number(danteRx) || 16, values.talk.in + 1)));
+    return {
+      on: Boolean(values.talk.on),
+      in: values.talk.in,
+      db: values.talk.db,
+      options: Array.from({length: rxCount}, (_, n) => ({n, label: `Dante in ${n + 1}`, selected: n === values.talk.in})),
+      title: values.talk.on ? 'The microphone is in the headphones and the speakers are dimmed.' : 'Sends the microphone to the headphones and dims the speakers.',
+      aria: values.talk.on ? 'Stop talkback. The microphone is in the headphones and the speakers are dimmed.' : 'Start talkback. Sends the microphone to the headphones and dims the speakers.',
+    };
+  })() : null;
 
   const card = (key, title, set, ids, isMain) => {
     const v = values.sets[set.id];
     const level = v.levelDb;
     const dim = ids.every(id => values.sets[id].dim), mute = ids.every(id => values.sets[id].mute);
+    const talkDim = set.kind === 'speakers' && Boolean(talkback?.on);
     const ref = referenceOf(limits, set.id);
     const playing = set.kind === 'headphones' || isMain || plays(set.id);
-    const st = stateLine({playing, mute, dim, level, dimDb: values.dimDb, ref: ref.levelDb, note: ref.note});
+    const st = stateLine({playing, mute, dim, talkDim, level, dimDb: values.dimDb, ref: ref.levelDb, note: ref.note});
     const folds = set.folds.map(f => ({fold: f, label: FOLD_LABELS[f] || f, on: v.fold === f}));
     const hasSub = set.kind === 'speakers' && (isMain ? speakers : [set]).some(s => s.outputs.some(o => o.role === 'sub'));
     const outputs = set.outputs.map((o, i) => ({n: o.n, tag: bankTag(o, set.kind, i), sub: o.role === 'sub', label: o.label}));
     const peak = meters ? outputs.reduce((best, o) => Math.max(best, meters[o.n]?.peak ?? -Infinity), -Infinity) : null;
-    return {key, title, hearing: sources ? sources.columns.find(col => col.id === set.id).hearing : LEGACY_HEARING, kind: set.kind, isMain, refSet: set.id, ids, level, maxDb, dim, mute, dimDb: values.dimDb,
+    return {key, title, hearing: sources ? sources.columns.find(col => col.id === set.id).hearing : LEGACY_HEARING, kind: set.kind, isMain, refSet: set.id, ids, level, maxDb, dim, mute, talkDim, dimDb: values.dimDb,
       ref: ref.levelDb, note: ref.note, locked: limits.lock, canStore, refOpen: Boolean(refOpen[key]), playing, state: st.text, tone: st.tone,
-      leds: ledRing(level, {maxDb, ref: ref.levelDb, dim, mute}), angle: knobAngle(level),
+      leds: ledRing(level, {maxDb, ref: ref.levelDb, dim: dim || talkDim, mute}), angle: knobAngle(level),
       folds, showFolds: folds.length > 1, subs: hasSub ? {on: values.subs} : null, outputs, vertical: outputs.length > 2,
       peakText: peakText(peak), busy,
       trims: isMain ? speakers.map(s => ({id: s.id, label: labels[s.id], trim: values.sets[s.id].trimDb, plays: dbWords(level + values.sets[s.id].trimDb), playing: plays(s.id)})) : null,
@@ -600,12 +629,14 @@ export function controlRoom({model, values, labels, meters = null, keysOpen = fa
   });
 
   const overviewPre = preMeters && overview !== 'post';
-  const taps = !preMeters ? null : OVERVIEW_TAPS.map(([id, label, title]) => ({id, label, title, on: (id === 'pre') === overviewPre}));
+  const taps = !preMeters ? null : OVERVIEW_TAPS.map(([id, label, title]) => ({
+    id, label, title: id === 'pre' && talkback ? 'Meters before the level knob, Dim and talkback' : title, on: (id === 'pre') === overviewPre,
+  }));
   const first = cards[0];
   return {
-    empty: sets.length === 0, canStore, hasSources: Boolean(sources), sources, cards, several, setSwitch, rooms, keysOpen, taps, overviewPre,
+    empty: sets.length === 0, canStore, hasSources: Boolean(sources), sources, talkback, cards, several, setSwitch, rooms, keysOpen, taps, overviewPre,
     overviewNote: overviewPre ? 'meters before the level knob' : 'meters after the level knob',
-    keys: keyList({several, first: !first ? 'speakers' : first.isMain ? 'main' : first.kind}),
+    keys: keyList({several, first: !first ? 'speakers' : first.isMain ? 'main' : first.kind, talkback: Boolean(talkback)}),
     anySolo: solo.some(Boolean), anyClip: Boolean(meters?.some(m => m?.clip)),
     refused: model.effective.state === 'refused' ? (model.effective.reason || 'no reason given') : '',
   };
@@ -631,8 +662,10 @@ export function safetyNotes(limits) {
 /** Whether the device offers the Control Room now (health's control.monitor). */
 export const monitorOffered = health => health?.control?.monitor?.available === true;
 /** Whether the device takes a limits kind now. */
-/** Whether the device's engine takes Control Room sources (version 2 of the monitor section). */
+/** Whether the device's engine takes Control Room sources (version 2+ of the monitor section). */
 export const monitorSources = health => health?.control?.monitor?.sources === true;
+/** Whether the device's engine supports Control Room talkback (version 3). */
+export const monitorTalkback = health => health?.control?.monitor?.talkback === true;
 export const monitorKind = (health, kind) => Array.isArray(health?.control?.monitor?.kinds) && health.control.monitor.kinds.includes(kind);
 
 // --------------------------------------------------------- custom groups

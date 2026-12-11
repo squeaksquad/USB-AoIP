@@ -186,7 +186,7 @@ export function readPreset(text) {
   // before, and is left without one (usbReturnOf reads it as the identity), so an
   // older preset reads and saves as it was; one with a map is normalised (-1 is off,
   // an entry beyond io.danteRx is off).
-  if (parsed?.io && typeof parsed.io === 'object' && parsed.io.usbReturn !== undefined) normalizeIo(parsed.io);
+  if (parsed?.io && typeof parsed.io === 'object' && (parsed.io.usbReturn !== undefined || parsed.io.danteOut !== undefined)) normalizeIo(parsed.io);
   if (Array.isArray(parsed?.sources)) {
     for (const s of parsed.sources) {
       if (s && typeof s === 'object' && s.strip !== null && s.strip !== undefined) {

@@ -188,7 +188,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "1.15.0"
+VERSION = "1.16.0"
 
 INBOX_DIR = Path(os.environ.get("USB16X16_APPLY_INBOX", "/var/spool/usb-aoip/inbox"))
 STATE_DIR = Path(os.environ.get("USB16X16_APPLY_STATE", "/var/lib/usb16x16-apply"))
@@ -255,14 +255,21 @@ MONITOR_KINDS = ("monitor-limits", "monitor-reference")
 SYSTEM_KINDS = ("reboot", "restart-audio", "restart-clock", "ptp-timestamps", "bundle", "password", *MONITOR_KINDS)
 # The host's return selector (Milestone D2): root's file the Dante owner polls.
 USB_RETURN_KINDS = ("usb-return",)
-SYSTEM_KINDS = (*SYSTEM_KINDS, *USB_RETURN_KINDS)
+# Dante TX channel map: root's file the Dante owner polls.
+DANTE_TX_KINDS = ("dante-tx",)
+SYSTEM_KINDS = (*SYSTEM_KINDS, *USB_RETURN_KINDS, *DANTE_TX_KINDS)
 # What a drain may take more of in the same run: nothing here restarts or stops audio.
-NO_RESTART_KINDS = ("live", "commit", "bundle", "password", *MONITOR_KINDS, *USB_RETURN_KINDS)
+NO_RESTART_KINDS = ("live", "commit", "bundle", "password", *MONITOR_KINDS, *USB_RETURN_KINDS, *DANTE_TX_KINDS)
 USB_RETURN_NAME = "usb-return"
 USB_RETURN_STATUS_NAME = "usb-return.status"   # the owner's, in the endpoint's run directory
 USB_RETURN_OUTPUTS = 16
 USB_RETURN_MAX_RX = 32
 USB_RETURN_STATUS_MAX = 4096
+DANTE_TX_NAME = "dante-tx"
+DANTE_TX_STATUS_NAME = "dante-tx.status"       # the owner's, in the endpoint's run directory
+DANTE_TX_INPUTS = 16
+DANTE_TX_MAX_TX = 32
+DANTE_TX_STATUS_MAX = 4096
 MONITOR_LIMITS_NAME = "monitor-limits"
 MONITOR_LIMITS_MAX = 8192
 MONITOR_REFS_MAX = 16
@@ -1682,6 +1689,17 @@ def binary_knows_usb_return(path: Path) -> bool:
     return binary_holds(path, USB_RETURN_LOADER_MARK)
 
 
+# The owner's capability marker for the Dante TX map: the first line of its
+# dante-tx.status, a literal in the binary (dante/owner/dante_tx.hpp, kMark).
+DANTE_TX_LOADER_MARK = b"usb16x16 dante-tx v1"
+
+
+def binary_knows_dante_tx(path: Path) -> bool:
+    """True when `path` is a regular file holding DANTE_TX_LOADER_MARK (an
+    owner that polls the dante-tx file); False otherwise or unreadable."""
+    return binary_holds(path, DANTE_TX_LOADER_MARK)
+
+
 def inferno_widths(text: str | None) -> tuple[int, int]:
     """(RX_CHANNELS, TX_CHANNELS) of an Inferno config, as the start wrapper reads
     them: the last line of each, quoted or not; 16 when absent or unreadable."""
@@ -1728,6 +1746,53 @@ def parse_usb_return(text: str) -> list | None:
                     out.append(None)
                 elif re.fullmatch(r"[0-9]{1,2}", word) and int(word) < USB_RETURN_MAX_RX:
                     out.append(int(word))
+                else:
+                    return None
+            return out
+    return None
+
+
+def check_dante_tx_map(value, tx_channels: int) -> list:
+    """The page's map: 16 entries, each None (silence) or a unique transmit
+    channel 0 .. tx_channels-1. Duplicates are refused. Returns it as a new list."""
+    if not isinstance(value, list) or len(value) != DANTE_TX_INPUTS:
+        raise Refused(f"map must be a list of {DANTE_TX_INPUTS} entries")
+    out = []
+    seen: set[int] = set()
+    for n, entry in enumerate(value):
+        if entry is None:
+            out.append(None)
+            continue
+        if isinstance(entry, bool) or not isinstance(entry, int) or entry < 0 or entry >= tx_channels:
+            raise Refused(f"map entry {n + 1} must be null or a Dante transmit channel 0-{tx_channels - 1}")
+        if entry in seen:
+            raise Refused(f"map assigns Dante transmit channel {entry + 1} more than once")
+        seen.add(entry)
+        out.append(entry)
+    return out
+
+
+def render_dante_tx(mapping: list) -> str:
+    """The file the owner reads (dante/owner/dante_tx.hpp)."""
+    return "DANTE_TX v=1\nmap " + " ".join("-" if entry is None else str(entry) for entry in mapping) + "\n"
+
+
+def parse_dante_tx(text: str) -> list | None:
+    """The map in a dante-tx file or status line `map ...`, or None."""
+    for line in text.splitlines():
+        words = line.split()
+        if words[:1] == ["map"] and len(words) == DANTE_TX_INPUTS + 1:
+            out = []
+            seen: set[int] = set()
+            for word in words[1:]:
+                if word == "-":
+                    out.append(None)
+                elif re.fullmatch(r"[0-9]{1,2}", word) and int(word) < DANTE_TX_MAX_TX:
+                    val = int(word)
+                    if val in seen:
+                        return None
+                    seen.add(val)
+                    out.append(val)
                 else:
                     return None
             return out
@@ -2582,6 +2647,8 @@ class Applier:
             return self.monitor_limits(kind, request)
         if kind in USB_RETURN_KINDS:
             return self.usb_return(request)
+        if kind in DANTE_TX_KINDS:
+            return self.dante_tx(request)
         return self.password(request)
 
     def failed_at(self, name: str, reason: str) -> dict:
@@ -2937,17 +3004,24 @@ class Applier:
     def rx_channels(self) -> int:
         return 16
 
+    def dante_tx(self, request: dict) -> dict:
+        """Dante TX map: the Dante stack's (DanteApplier)."""
+        raise Refused("this stack has no Dante transmit side; the Dante TX map is the Dante owner's")
+
+    def tx_channels(self) -> int:
+        return 16
+
     def monitor_status_version(self) -> int:
-        """2 when the owner's monitor status (in this applier's run directory)
-        reads as MONITOR v=2 whole: no link, a regular file within its cap,
-        ASCII, ending with its end line. 1 otherwise, also with no status (the
-        endpoint stopped, or an owner before phase 3)."""
+        """2 or 3 when the owner's monitor status (in this applier's run
+        directory) reads as MONITOR v=2 or v=3 whole: no link, a regular file
+        within its cap, ASCII, ending with its end line. 1 otherwise, also with
+        no status (the endpoint stopped, or an owner before phase 3)."""
         try:
             data, _ = read_plain(self.run_dir / MONITOR_STATUS_NAME, MONITOR_STATUS_MAX)
             text = data.decode("ascii")
         except (Missing, Refused, ValueError, OSError):
             return 1
-        return 2 if text.startswith("MONITOR v=2 ") and text.endswith("\nend\n") else 1
+        return 2 if text.startswith(("MONITOR v=2 ", "MONITOR v=3 ")) and text.endswith("\nend\n") else 1
 
     def check_system(self, request: dict) -> str:
         """--check for the System kinds: what can be judged without acting."""
@@ -2976,6 +3050,11 @@ class Applier:
                 raise Refused("this stack has no Dante receive side; the USB return is the Dante owner's")
             mapping = check_usb_return_map(request.get("map"), self.rx_channels())
             return f"would write {self.state_dir / USB_RETURN_NAME}: map {render_usb_return(mapping).split(chr(10))[1][4:]}"
+        if kind in DANTE_TX_KINDS:
+            if self.STACK != "dante":
+                raise Refused("this stack has no Dante transmit side; the Dante TX map is the Dante owner's")
+            mapping = check_dante_tx_map(request.get("map"), self.tx_channels())
+            return f"would write {self.state_dir / DANTE_TX_NAME}: map {render_dante_tx(mapping).split(chr(10))[1][4:]}"
         return f"would {kind}"
 
     def consume(self) -> dict | None:
@@ -3253,6 +3332,45 @@ class DanteApplier(Applier):
         except OSError as error:
             return self.failed_at("writing", f"{self.state_dir / USB_RETURN_NAME} could not be written ({error.strerror or error})")
         return self.finish("done")
+
+    # ---- Dante TX channel map
+
+    def tx_channels(self) -> int:
+        """The Dante transmit width of the installed Inferno config (16 when unreadable)."""
+        return inferno_widths(read_text(DANTE_INFERNO_CONF, 1 << 16))[1]
+
+    def checked_dante_tx(self, value) -> list:
+        if not binary_knows_dante_tx(DANTE_OWNER):
+            raise Refused(f"the installed owner ({DANTE_OWNER}) has no Dante TX map; update the owner")
+        return check_dante_tx_map(value, self.tx_channels())
+
+    def write_dante_tx(self, mapping: list) -> None:
+        path = self.state_dir / DANTE_TX_NAME
+        self.step("writing", f"{path}, 0644; no restart: the owner polls it")
+        write_bytes_atomic(path, render_dante_tx(mapping).encode("ascii"), mode=0o644)
+        self.state["danteTx"] = mapping
+
+    def dante_tx(self, request: dict) -> dict:
+        """dante-tx: the 16-entry map written whole; nothing restarted."""
+        mapping = self.checked_dante_tx(request.get("map"))
+        self.state["profile"] = self.live_profile()
+        self.step("validating", "dante-tx: " + " ".join("-" if e is None else str(e + 1) for e in mapping)
+                  + f" (Dante transmit channels, 1-based; {self.tx_channels()} transmitted)")
+        try:
+            self.write_dante_tx(mapping)
+        except OSError as error:
+            return self.failed_at("writing", f"{self.state_dir / DANTE_TX_NAME} could not be written ({error.strerror or error})")
+        return self.finish("done")
+
+    def _restore_live_map(self, path: Path, had_prev: bool, prev_bytes: bytes | None, state_key: str) -> None:
+        try:
+            if had_prev and prev_bytes is not None:
+                write_bytes_atomic(path, prev_bytes, mode=0o644)
+            else:
+                path.unlink(missing_ok=True)
+            self.state.pop(state_key, None)
+        except OSError:
+            pass
 
     def __init__(self, inbox: Path = INBOX_DIR, state_dir: Path = STATE_DIR, conf_path: Path = DANTE_CONF_PATH,
                  run_dir: Path = DANTE_RUN_DIR, runner: Runner | None = None, start_timeout: float = DANTE_START_TIMEOUT_S,
@@ -3980,6 +4098,9 @@ class DanteApplier(Applier):
             usb_return_map = None
             if kind in ("preset", "profile") and request.get("usbReturn") is not None:
                 usb_return_map = self.checked_usb_return(request["usbReturn"])
+            dante_tx_map = None
+            if kind in ("preset", "profile") and request.get("danteTx") is not None:
+                dante_tx_map = self.checked_dante_tx(request["danteTx"])
             if kind == "preset":
                 spec = self.validate_preset(request, conf)
                 self.step("validating", f"{spec['stats']['biquads']} biquads, internal {spec['stats']['internal']}, "
@@ -4049,19 +4170,32 @@ class DanteApplier(Applier):
                     wrote_usb_return = True
                 except OSError as error:
                     return self.failed_at("writing", f"{usb_return_path} could not be written ({error.strerror or error})")
+        dante_tx_path = self.state_dir / DANTE_TX_NAME
+        had_prev_dante_tx = False
+        prev_dante_tx_bytes: bytes | None = None
+        wrote_dante_tx = False
+        if dante_tx_map is not None:
+            if target["name"] == DANTE_DIRECT:
+                self.step("validating", f"{DANTE_DIRECT}: the Dante TX map is left as it is")
+            else:
+                try:
+                    if dante_tx_path.exists():
+                        had_prev_dante_tx = True
+                        prev_dante_tx_bytes = dante_tx_path.read_bytes()
+                    self.write_dante_tx(dante_tx_map)
+                    wrote_dante_tx = True
+                except OSError as error:
+                    if wrote_usb_return:
+                        self._restore_live_map(usb_return_path, had_prev_usb_return, prev_usb_return_bytes, "usbReturn")
+                    return self.failed_at("writing", f"{dante_tx_path} could not be written ({error.strerror or error})")
         reason = self.switch_to(new_text, target)
         if reason is None:
             return self.finish("done")
         self.step("rolling-back", f"{reason}; returning to {previous}", ok=False)
         if wrote_usb_return:
-            try:
-                if had_prev_usb_return and prev_usb_return_bytes is not None:
-                    atomic_write(usb_return_path, prev_usb_return_bytes.decode("utf-8"), 0o644)
-                else:
-                    usb_return_path.unlink(missing_ok=True)
-                self.state.pop("usbReturn", None)
-            except OSError:
-                pass
+            self._restore_live_map(usb_return_path, had_prev_usb_return, prev_usb_return_bytes, "usbReturn")
+        if wrote_dante_tx:
+            self._restore_live_map(dante_tx_path, had_prev_dante_tx, prev_dante_tx_bytes, "danteTx")
         rollback_target = {"name": previous, "dspPreset": conf.get("DSP_PRESET") or None}
         rollback_reason = self.switch_to(previous_text, rollback_target)
         if rollback_reason is None:

@@ -10,12 +10,12 @@ import { resetBand } from './reset-band.mjs';
 import { getBus, applyBusLayout, setHeadphoneMode, setHeadphonePair, setHeadphoneMatrix, createHeadphoneBus, removeBus, setBusEqLink, setBusOutputs, speakerGroupSourceIds, addSpeakerSet, speakerSetSize, subShareChoices } from './buses.mjs';
 import { resetEq, setEqBypass, mirrorLinkedEq, exportEq, importEq } from './eq-tools.mjs';
 import { polarityNote } from './crossover-notes.mjs';
-import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, deviceModeLabel, formatRate, deviceName, fetchLogs, systemFacts, browserStore, piStore, POLL_MS, requestProfile, fetchApplyStatus, applyFinished, applyLine, applyStepLabel, profileChoices, APPLY_POLL_MS, compileDraft, compileOtherRates, runningRate, monitorEngine, presetSummary, requestPreset, removePreset, userPresets, fetchMeters, METER_POLL_MS, liveState, requestLive, requestCommit, awaitReceipt, requestShutdown, requestReboot, requestRestartAudio, requestRestartClock, requestPtpTimestamps, requestBundle, requestPassword, fetchSupportBundle, stackTerms, statusCards, meterRows, TAP_MAX_CHANNELS, preFaderBank, fetchMonitor, postMonitor, requestMonitorLimits, requestMonitorReference, sourcesEngine, sourcesProblem, stripsEngine, stripsProblem, sourceBanks, sourceGrMap, usbReturnEngine, deviceIo, deviceUsbReturn, requestUsbReturn, danteRxProblem } from './backend.mjs';
+import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, deviceModeLabel, formatRate, deviceName, fetchLogs, systemFacts, browserStore, piStore, POLL_MS, requestProfile, fetchApplyStatus, applyFinished, applyLine, applyStepLabel, profileChoices, APPLY_POLL_MS, compileDraft, compileOtherRates, runningRate, monitorEngine, presetSummary, requestPreset, removePreset, userPresets, fetchMeters, METER_POLL_MS, liveState, requestLive, requestCommit, awaitReceipt, requestShutdown, requestReboot, requestRestartAudio, requestRestartClock, requestPtpTimestamps, requestBundle, requestPassword, fetchSupportBundle, stackTerms, statusCards, meterRows, TAP_MAX_CHANNELS, preFaderBank, fetchMonitor, postMonitor, requestMonitorLimits, requestMonitorReference, sourcesEngine, sourcesProblem, stripsEngine, stripsProblem, sourceBanks, sourceGrMap, usbReturnEngine, deviceIo, deviceUsbReturn, requestUsbReturn, danteRxProblem, danteTxEngine, deviceDanteTx, requestDanteTx, danteTxProblem } from './backend.mjs';
 import { confirmDialog, passwordProblem, actionNote, bundlePath, BUNDLE_FILE } from './actions.mjs';
 import { reduceMonitor, Overlay, patchKeys, monitorValues, MonitorSender, setPatch, patchKey, soloPress, mutePress, setLabels, controlRoom, safetyNotes, clampLevel, clampTrim, clampMax,
   monitorOffered, monitorKind, readGroups, saveGroups, addGroup, removeGroup, peakText, dbWords, ledRing, knobAngle, stateLine,
   LEVEL_MIN, MONITOR_POLL_MS, DRAG_DB_PER_PX, KEY_STEP_DB, BUTTON_STEP_DB, TRIM_STEP_DB,
-  selectionKeys, sourcePress, setSumPatch, setFollowPatch, selectSourcePatch, toggleSourcePatch, setCueDbPatch, setSourceTrimPatch, clampSrcMax } from './monitor.mjs';
+  selectionKeys, sourcePress, setSumPatch, setFollowPatch, selectSourcePatch, toggleSourcePatch, setCueDbPatch, setSourceTrimPatch, clampSrcMax, clampTalkDb, setTalkDbPatch } from './monitor.mjs';
 import { controlRoomView, controlUnavailableView } from './view-control.mjs';
 import { pageRole, operatorRole, tabsShown, settleTab } from './role.mjs';
 import { LiveQueue, LIVE_DEBOUNCE_MS } from './live.mjs';
@@ -23,7 +23,7 @@ import { History } from './history.mjs';
 import { delaysFromDistances, parseDistance } from './align.mjs';
 import { MeterHold, levelPercent, FLOOR_DB } from './meter-hold.mjs';
 import { countChanges, changeBar, sourceChanges } from './changes.mjs';
-import { addSource, removeSource, setSourceLayout, setSourceFrom, setSourceOffered, sourcePeakDb, sourceReadout, SOURCE_LIMITS, setUsbReturn, resetUsbReturn, setDanteRx, usbReturnOf } from './sources.mjs';
+import { addSource, removeSource, setSourceLayout, setSourceFrom, setSourceOffered, sourcePeakDb, sourceReadout, SOURCE_LIMITS, setUsbReturn, resetUsbReturn, setDanteRx, usbReturnOf, setDanteOut, resetDanteOut, setDanteTx, danteOutOf, identityDanteOut, outputMeters } from './sources.mjs';
 import { defaultStrip, addStripToSource, removeStripFromSource, setStripTap, grFraction, STRIP_LIMITS } from './strip.mjs';
 import { knobSpec, toFrac, fromFrac, knobText, knobDefault, knobGeometry, stripField, grHeight, grReadout, xferGeometry, eqGraphGeometry, eqFromGraph, bandPillText, isPassBand } from './strip-ui.mjs';
 import { sourcesView } from './view-sources.mjs';
@@ -84,7 +84,7 @@ let access = null;
 let role = 'operator';
 // The engine's meter taps: the last window, when it was read, and a hold per row.
 let meterBody = null, meterAt = 0, meterBusy = false, meterShown = null;
-const holds = {computer: new MeterHold(), 'to-network': new MeterHold(), 'from-network': new MeterHold(TAP_MAX_CHANNELS)};
+const holds = {computer: new MeterHold(), 'to-network': new MeterHold(TAP_MAX_CHANNELS), 'from-network': new MeterHold(TAP_MAX_CHANNELS)};
 // The owner's monitor-in tap (before the level knob), for the Control Room's
 // overview only: not a Status row, so not in `holds`.
 const preHold = new MeterHold();
@@ -221,7 +221,7 @@ function scheduleLive() {
     if (!health || !operatorRole(role) || seq !== liveCompileSeq) return;
     if (gate(liveState(health, null)).state !== 'live') { liveQueue.cancel(); return; }
     let compiled;
-    const problem = sourcesProblem(config, health) || stripsProblem(config, health) || danteRxProblem(config, health);
+    const problem = sourcesProblem(config, health) || stripsProblem(config, health) || danteRxProblem(config, health) || danteTxProblem(config, health);
     if (problem) { liveQueue.cancel(); liveLine = `Not sent to the device: ${problem}`; renderBar(); return; }
     // At the rate the engine runs: an artifact for another rate is refused by it.
     // A preset installed before sources keeps its shape, so its edits stay live (preferShape).
@@ -238,7 +238,7 @@ function scheduleLive() {
   }, LIVE_DEBOUNCE_MS);
 }
 
-function markDraft() { editedSinceLoad = true; liveAnsweredForeign = null; scheduleLive(); scheduleUsbReturn(); }
+function markDraft() { editedSinceLoad = true; liveAnsweredForeign = null; scheduleLive(); scheduleUsbReturn(); scheduleDanteTx(); }
 
 // The USB return (Milestone D2) is not in the artifact: the map goes to the
 // device by its own request, no restart, while the editor holds the preset the
@@ -263,6 +263,31 @@ function scheduleUsbReturn() {
     try { await requestUsbReturn(map); }
     catch (e) { lastUsbReturnSent = null; toast(`The USB return was not changed: ${e.message}`); }
   }, LIVE_DEBOUNCE_MS);
+}
+
+let danteTxTimer = null;
+let lastDanteTxSent = null;
+function scheduleDanteTx() {
+  if (danteTxTimer !== null) { clearTimeout(danteTxTimer); danteTxTimer = null; }
+  if (!health || !operatorRole(role) || !danteTxEngine(health)) return;
+  danteTxTimer = setTimeout(async () => {
+    danteTxTimer = null;
+    if (!health || !operatorRole(role) || !danteTxEngine(health)) return;
+    if (gate(liveState(health, null)).state !== 'live' || danteTxProblem(config, health)) return;
+    const tx = deviceIo(health)?.danteTx ?? 16;
+    const map = danteOutOf(config.io).map(v => v === null || v >= tx ? null : v);
+    const key = JSON.stringify(map);
+    const baselineKey = lastDanteTxSent ?? JSON.stringify(deviceDanteTx(health));
+    if (key === baselineKey) return;
+    lastDanteTxSent = key;
+    try { await requestDanteTx(map); }
+    catch (e) { lastDanteTxSent = null; toast(`The Dante outputs map was not changed: ${e.message}`); }
+  }, LIVE_DEBOUNCE_MS);
+}
+
+function liveDanteTxMap() {
+  if (gate(liveState(health, null))?.state === 'live' && !danteTxProblem(config, health)) return danteOutOf(config.io);
+  return deviceDanteTx(health) || identityDanteOut();
 }
 
 /**
@@ -409,7 +434,7 @@ function began() { applyStatus = {current: null, pending: true, inFlight: false}
 
 /** Install the draft on the device under a name and restart audio on it. */
 async function applyDraft({saveAs = false} = {}) {
-  const problem = sourcesProblem(config, health) || stripsProblem(config, health) || danteRxProblem(config, health);
+  const problem = sourcesProblem(config, health) || stripsProblem(config, health) || danteRxProblem(config, health) || danteTxProblem(config, health);
   if (problem) { toast(problem); return; }
   const taken = Object.keys(presetStore.cache || {});
   const own = !saveAs && !fresh ? storeName(config.name) : null;
@@ -428,7 +453,7 @@ async function applyDraft({saveAs = false} = {}) {
   try {
     // The Dante engine keeps one file per sample rate; the AES67 bridge runs 48 kHz only.
     const others = health?.stack === 'dante' ? await compileOtherRates(config, undefined, {monitor: monitorFlag(), sources: compiled.sourcesSection}) : null;
-    const result = await requestPreset(config.name, compiled.artifact, liveProfile(), undefined, others, usbReturnEngine(health) ? usbReturnOf(config.io) : null);
+    const result = await requestPreset(config.name, compiled.artifact, liveProfile(), undefined, others, usbReturnEngine(health) ? usbReturnOf(config.io) : null, danteTxEngine(health) ? danteOutOf(config.io) : null);
     toast(`${result.replacing ? 'Replacing' : 'Installing'} ${name}. ${result.note || ''}`);
     await saveDraft();
     began();
@@ -479,6 +504,7 @@ async function discardChanges() {
   if (JSON.stringify(before) !== JSON.stringify(config)) history.record(before);
   draftShapeKey = null; draftPlainShapeKey = null; cancelLiveCompile(); liveQueue.cancel();
   scheduleUsbReturn();
+  scheduleDanteTx();
   if (state?.previewing) {
     applyBusy = true; render();
     try { await requestLive(null, state.profile, state.liveSha256); liveLastSent = state.installedSha256; began(); }
@@ -509,7 +535,7 @@ async function runPreset(kind, name) {
   if (row && !row.installed) {
     try { document = normalise(parsePreset(JSON.stringify(presetStore.cache[name]))); compiled = await compileDraft(document, undefined, {monitor: monitorFlag(), sources: sourcesFlag()}); }
     catch (e) { toast(`${name} cannot be built: ${e.message}`); return; }
-    const problem = sourcesProblem(document, health) || stripsProblem(document, health) || danteRxProblem(document, health);
+    const problem = sourcesProblem(document, health) || stripsProblem(document, health) || danteRxProblem(document, health) || danteTxProblem(document, health);
     if (problem) { toast(problem); return; }
   }
   const text = compiled ? presetSummary(compiled, name, health)
@@ -519,7 +545,7 @@ async function runPreset(kind, name) {
   try {
     if (compiled) {
       const others = health?.stack === 'dante' ? await compileOtherRates(document, undefined, {monitor: monitorFlag(), sources: compiled.sourcesSection}) : null;
-      await requestPreset(name, compiled.artifact, liveProfile(), undefined, others, usbReturnEngine(health) ? usbReturnOf(document.io) : null);
+      await requestPreset(name, compiled.artifact, liveProfile(), undefined, others, usbReturnEngine(health) ? usbReturnOf(document.io) : null, danteTxEngine(health) ? danteOutOf(document.io) : null);
     } else await requestProfile(target, liveProfile());
     // With nothing unsaved in the editor, show what is about to run.
     if (row?.stored && !changes() && !fresh) { try { adopt(validateConfig(parsePreset(JSON.stringify(presetStore.cache[name]))), {from: name}); } catch { /* the list still runs it */ } }
@@ -794,7 +820,7 @@ function viewState() {
     addSet, addSetLayouts: addSet ? addSetLayouts() : [], mainSubs, setsSwitchable: !health || monitorFlag(),
     sourcesEngine: health ? sourcesFlag() : null,
     stripsEngine: health ? stripsFlag() : null,
-    usbReturnEngine: health ? usbReturnEngine(health) : null, deviceIo: deviceIo(health), danteRxProblem: danteRxProblem(config, health),
+    usbReturnEngine: health ? usbReturnEngine(health) : null, danteTxEngine: health ? danteTxEngine(health) : null, deviceIo: deviceIo(health), danteRxProblem: danteRxProblem(config, health), danteTxProblem: danteTxProblem(config, health),
     openStrip, stripBand,
     sourceChanges: sourceChanges(baseline, config, {engine: (!health || sourcesFlag()) && effectiveLive()?.state !== 'needs-apply', stripsEngine: !health || stripsFlag()}),
     chooserNotes: chooser?.mode === 'layout' ? chooserNotes(chooser.layoutId) : [],
@@ -806,7 +832,7 @@ function viewState() {
     chooser, layouts: LAYOUTS.map(l => ({id: l.id, label: l.label, outputs: l.routing.length, fits: chooser?.mode === 'new' || l.routing.length <= (main?.outputIds.length || 0) + free})),
     facts: systemFacts(health), generated: health?.generated, big: prefs.big, busy: busyNow(), shutdownRequested, rebootRequested,
     actions: Array.isArray(health?.control?.apply?.actions) ? health.control.apply.actions : [], actionNote: actionLocal || actionNote(current),
-    safety: monitorKind(health, 'monitor-limits') && monitor ? {limits: monitor.limits, notes: safetyNotes(monitor.limits), note: safetyNote, busy: busyNow(), sources: monitor.version === 2} : null,
+    safety: monitorKind(health, 'monitor-limits') && monitor ? {limits: monitor.limits, notes: safetyNotes(monitor.limits), note: safetyNote, busy: busyNow(), sources: monitor.version >= 2} : null,
     ptpTimestamps: operatorRole(role) && health?.clock?.timestamps?.changeable ? {...health.clock.timestamps, note: ptpTsNote, busy: busyNow()} : null,
     canApply: Boolean(health) && choices.available, applyReason: health && !choices.available ? (choices.reason || 'This device cannot switch presets.') : '',
     outage: terms().outage, presetRows: rowsNow(), editing: draftStoreName,
@@ -1033,7 +1059,7 @@ function patchActions(node, html) {
 function monitorFingerprint() {
   if (!monitor) return 'none';
   if (!monitor.available) return `off:${monitor.reason}:${JSON.stringify(monitor.limits)}`;
-  return JSON.stringify([monitor.limits, monitor.version, monitor.sources, monitor.sets, monitor.effective, [...overlay.entries.entries()].map(([k, e]) => [k, e.value])]);
+  return JSON.stringify([monitor.limits, monitor.version, monitor.sources, monitor.sets, monitor.effective, health?.device?.danteRx ?? 16, [...overlay.entries.entries()].map(([k, e]) => [k, e.value])]);
 }
 
 async function refreshMonitor() {
@@ -1064,8 +1090,8 @@ function controlHtml() {
   // The monitor role reads no presets: the labels are the device's own.
   const operator = operatorRole(role);
   crModel = controlRoom({model: monitor, values: monitorValues(monitor, overlay), labels: setLabels(monitor.sets, operator ? presetForLiveProfile(health)?.document : null),
-    meters: freshMeters()?.['to-network'] || null, keysOpen: crKeys, refOpen: crRefOpen, groups: crGroups, groupEdit: crGroupEdit, busy: busyNow(),
-    preMeters: Boolean(freshPre()), overview: prefs.overview, canStore: operator});
+    meters: outputMeters(freshMeters()?.['to-network'] || null, liveDanteTxMap()), keysOpen: crKeys, refOpen: crRefOpen, groups: crGroups, groupEdit: crGroupEdit, busy: busyNow(),
+    preMeters: Boolean(freshPre()), overview: prefs.overview, canStore: operator, danteRx: Math.max(1, Math.min(32, Number(health?.device?.danteRx) || 16))});
   return controlRoomView(crModel);
 }
 
@@ -1088,6 +1114,11 @@ function morph(node, next) {
   for (const {name, value} of [...next.attributes]) if (node.getAttribute(name) !== value) node.setAttribute(name, value);
   if (node.tagName === 'INPUT' && node !== document.activeElement) { const value = next.getAttribute('value') ?? ''; if (node.value !== value) node.value = value; }
   morphChildren(node, next);
+  if (node.tagName === 'SELECT' && node !== document.activeElement) {
+    const sel = next.querySelector('option[selected]');
+    const value = sel ? sel.getAttribute('value') ?? sel.textContent : '';
+    if (value && node.value !== value) node.value = value;
+  }
 }
 function morphChildren(parent, next) {
   const have = [...parent.childNodes], want = [...next.childNodes];
@@ -1189,8 +1220,8 @@ const roomOf = id => crModel?.rooms.find(r => r.id === id) || null;
 function change(body, {immediate = true} = {}) {
   if (!monitor?.available) return;
   // What the selection becomes is worked out from what is shown now, before the overlay moves.
-  const selection = monitor.version === 2 ? selectionKeys(body, monitorValues(monitor, overlay)) : {};
-  if (sender.submit(patchKey(body), body, {immediate, repeat: sourcePress(body)})) {
+  const selection = monitor.version >= 2 ? selectionKeys(body, monitorValues(monitor, overlay)) : {};
+  if (sender.submit(patchKey(body), body, {immediate, repeat: sourcePress(body) || 'talk' in body})) {
     for (const [key, value] of Object.entries(patchKeys(body))) overlay.set(key, value);
     for (const [key, value] of Object.entries(selection)) overlay.setVia(key, value, body);
   }
@@ -1198,11 +1229,11 @@ function change(body, {immediate = true} = {}) {
 }
 /** A source's trim or a headphone cue, typed or stepped. */
 function setSourceTrim(id, value, options) {
-  if (monitor?.version !== 2 || !monitor.sources.some(src => src.id === id)) return;
+  if ((monitor?.version ?? 1) < 2 || !monitor.sources.some(src => src.id === id)) return;
   change(setSourceTrimPatch(id, value, monitor.limits.srcMaxDb), options);
 }
 function setCue(set, id, value, options) {
-  if (monitor?.version !== 2 || !(id in (monitorValues(monitor, overlay).sel[set] || {}))) return;
+  if ((monitor?.version ?? 1) < 2 || !(id in (monitorValues(monitor, overlay).sel[set] || {}))) return;
   change(setCueDbPatch(set, id, value, monitor.limits.srcMaxDb), options);
 }
 function setLevel(c, value, options) {
@@ -1295,6 +1326,8 @@ function controlClick(spec, event) {
     case 'follow': { const col = crModel.sources?.columns.find(x => x.id === a); if (col && col.follow !== null) change(setFollowPatch(a, !col.follow)); return; }
     case 'src-trim-step': if (values.srcTrim && a in values.srcTrim) setSourceTrim(a, values.srcTrim[a] + Number(b) * TRIM_STEP_DB); return;
     case 'cue-step': { const [src, dir] = String(b).split(','); const cue = values.sel?.[a]?.[src]; if (cue !== undefined) setCue(a, src, cue + Number(dir) * TRIM_STEP_DB); return; }
+    case 'talk': if (crModel.talkback) change({talk: !crModel.talkback.on}); return;
+    case 'talk-db-step': if (crModel.talkback) change(setTalkDbPatch(crModel.talkback.db + Number(a) * TRIM_STEP_DB)); return;
     case 'solo': case 'group-solo': { const r = roomOf(a); if (r) change({solo: soloPress(values.solo, r.setOuts, outs(b), additive)}); return; }
     case 'out-mute': case 'group-mute': change({outMute: mutePress(values.outMute, outs(b))}); return;
     case 'clear-solo': change({clearSolo: true}); return;
@@ -1315,6 +1348,7 @@ function controlClick(spec, event) {
 /** A typed value in the Control Room or the Level safety panel. */
 function controlField(m, v, text) {
   if (m === 'group-name') return;
+  if (m === 'talk-in') { const n = Number(text); if (Number.isInteger(n) && n >= 0) change({talkIn: n}); return; }
   const value = m === 'note' ? null : parseNumber(text);
   if (value !== null && Number.isNaN(value)) { toast('Type a level in dB, like -18.5.'); if (tab === 'control') renderControl(); else render(); return; }
   const c = cardOf(v);
@@ -1325,6 +1359,7 @@ function controlField(m, v, text) {
     case 'note': if (c) storeReference(c, c.ref, text.trim()); return;
     case 'src-trim': setSourceTrim(v, value); return;
     case 'cue': { const [set, src] = v.split(','); setCue(set, src, value); return; }
+    case 'talk-db': if (crModel?.talkback) change(setTalkDbPatch(value)); return;
     case 'sf-src-max': if (monitor) changeLimits({srcMaxDb: clampSrcMax(value)}); return;
     case 'sf-max': if (monitor) changeLimits({maxDb: clampMax(value)}); return;
     case 'sf-start-db': if (monitor) changeLimits({startDb: clampLevel(value, monitor.limits.maxDb)}); return;
@@ -1354,6 +1389,7 @@ function controlKey(event, typing) {
   else if (k === 'm' || k === 'M') change(setPatch(first.ids, {mute: !first.mute}));
   else if (k === 'd' || k === 'D') change(setPatch(first.ids, {dim: !first.dim}));
   else if (k === 'r' || k === 'R') setLevel(first, first.ref);
+  else if ((k === 't' || k === 'T') && crModel.talkback) change({talk: !crModel.talkback.on});
   else if (/^[0-9]$/.test(k) && crModel.several) {
     const n = Number(k), sets = crModel.setSwitch;
     if (n === 0) change({active: 'all'}); else if (n < sets.length) change({active: sets[n - 1].id}); else hit = false;
@@ -1373,12 +1409,12 @@ function patchDraggedCard(drag) {
   drag.node.setAttribute('aria-valuetext', dbWords(level));
   if (drag.levelEl && drag.levelEl !== document.activeElement) drag.levelEl.value = dbWords(level);
   if (drag.stateEl) {
-    const st = stateLine({playing: c.playing, mute: c.mute, dim: c.dim, level, dimDb: c.dimDb, ref: c.ref, note: c.note});
+    const st = stateLine({playing: c.playing, mute: c.mute, dim: c.dim, talkDim: c.talkDim, level, dimDb: c.dimDb, ref: c.ref, note: c.note});
     drag.stateEl.textContent = st.text;
     drag.stateEl.className = `cr-state${st.tone ? ` tone-${st.tone}` : ''}`;
   }
   if (drag.ledEls?.length) {
-    const leds = ledRing(level, {maxDb: c.maxDb, ref: c.ref, dim: c.dim, mute: c.mute});
+    const leds = ledRing(level, {maxDb: c.maxDb, ref: c.ref, dim: c.dim || c.talkDim, mute: c.mute});
     for (let k = 0; k < drag.ledEls.length; k += 1) drag.ledEls[k].className = `led${leds[k] ? ` ${leds[k]}` : ''}`;
   }
   if (c.trims && drag.trimEls?.length) {
@@ -1477,9 +1513,14 @@ function runStepHold(spec) {
     const [src, way] = String(b).split(','), cur = values.sel?.[a]?.[src];
     if (cur === undefined) { clearStepHold(); return; }
     setCue(a, src, cur + Number(way) * TRIM_STEP_DB, {immediate: false});
+  } else if (op === 'talk-db-step') {
+    const cur = values.talk?.db;
+    if (cur === undefined) { clearStepHold(); return; }
+    const next = clampTalkDb(cur + Number(a) * TRIM_STEP_DB);
+    if (next !== cur) change(setTalkDbPatch(next), {immediate: false});
   }
 }
-const STEP_OPS = ['step;', 'trim-step;', 'src-trim-step;', 'cue-step;'];
+const STEP_OPS = ['step;', 'trim-step;', 'src-trim-step;', 'cue-step;', 'talk-db-step;'];
 const isStepOp = spec => STEP_OPS.some(prefix => spec.startsWith(prefix));
 document.addEventListener('pointerdown', event => {
   const btn = event.target.closest?.('[data-cr]');
@@ -1629,10 +1670,10 @@ function drawMeters(force = false) {
     }
     if (cache.clear && cache.anyClip !== anyClip) { cache.anyClip = anyClip; cache.clear.hidden = !anyClip; }
   } else if (tab === 'control' && crModel) {
-    drawControlMeters(live?.['to-network'] || null, freshPre());
+    drawControlMeters(outputMeters(live?.['to-network'] || null, liveDanteTxMap()), freshPre());
   } else if (tab === 'processor' && ptab === 'outputs' && !chooser) {
     if (meterCache?.tab !== 'outputs') meterCache = buildOutputsMeterCache();
-    const bank = live?.['to-network'];
+    const bank = outputMeters(live?.['to-network'] || null, liveDanteTxMap());
     for (let i = 0; i < CHANNELS; i += 1) patchMeter(meterCache.items[i], bank?.[i] || null, !bank, 'clip');
   } else if (tab === 'processor' && ptab === 'sources' && !chooser && health) {
     if (meterCache?.tab !== 'sources') meterCache = buildSourcesMeterCache();
@@ -1659,9 +1700,11 @@ async function pollMeters() {
       meterShown = Object.fromEntries(rows.map(row => [row.id, row.bank ? holds[row.id].update(row.bank, now).slice(0, row.bank.length) : null]));
       // The Status row for the network side widens to 32 (or back to 16) with the tap: redraw it.
       if (tab === 'status') {
-        const drawn = document.getElementById('sm-from-network-bars')?.dataset.channels;
-        const want = rows.find(row => row.id === 'from-network');
-        if (drawn && want.bank && Number(drawn) !== want.channels) render();
+        for (const id of ['to-network', 'from-network']) {
+          const drawn = document.getElementById(`sm-${id}-bars`)?.dataset.channels;
+          const want = rows.find(row => row.id === id);
+          if (drawn && want.bank && Number(drawn) !== want.channels) { render(); break; }
+        }
       }
       const sides = sourceBanks(body);
       srcShown = {usb: sides.usb ? srcHolds.usb.update(sides.usb, now).slice(0, sides.usb.length) : null,
@@ -2090,6 +2133,7 @@ function setField(f, i, text) {
       case 'set.pair': { const [id, ear] = i.split(','); const pair = [...getBus(c, id).inputPair]; pair[Number(ear)] = Number(text); return setHeadphonePair(c, id, pair); }
       case 'usb.return': return setUsbReturn(c, Number(i), text === '' ? null : Number(text));
       case 'io.danteRx': return setDanteRx(c, Number(text));
+      case 'io.danteTx': return setDanteTx(c, Number(text));
       case 'src.label': c.sources.find(s => s.id === i).label = text.trim(); return null;
       case 'src.levelDb': c.sources.find(s => s.id === i).levelDb = number(text, 'Level'); return null;
       case 'src.first': c.sources.find(s => s.id === i).first = Number(text); return null;
@@ -2234,6 +2278,8 @@ function act(name, v, i) {
     case 'src-remove': if (openStrip === v) openStrip = null; edit(d => removeSource(d, v)); return;
     case 'usb-return-reset': edit(d => resetUsbReturn(d)); return;
     case 'usb-return-cell': { const [row, col] = v.split(',').map(Number); const current = usbReturnOf(c.io)[row]; edit(d => setUsbReturn(d, row, current === col ? null : col)); return; }
+    case 'dante-out-reset': edit(d => resetDanteOut(d)); return;
+    case 'dante-out-cell': { const [row, col] = v.split(',').map(Number); const current = danteOutOf(c.io)[row]; edit(d => setDanteOut(d, row, current === col ? null : col)); return; }
     case 'src-offer': { const [id, busId] = v.split(','); edit(d => { const s = d.sources.find(x => x.id === id); return setSourceOffered(d, id, busId, !(s.offered === null || s.offered.includes(busId))); }); return; }
     case 'src-offer-all': edit(d => { d.sources.find(s => s.id === v).offered = null; }); return;
     case 'src-level-step': { const [id, direction] = v.split(','); const s = c.sources.find(x => x.id === id); if (s) setField('src.levelDb', id, String(Math.max(SOURCE_LIMITS.levelDb[0], Math.min(SOURCE_LIMITS.levelDb[1], Math.round((s.levelDb + Number(direction) * 0.5) * 10) / 10)))); return; }

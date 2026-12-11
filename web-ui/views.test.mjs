@@ -125,10 +125,10 @@ test('Routing: the three kinds of crosspoint come from the preset model', () => 
   assert.equal(crosspoint(config, 15, 2).text, '-3.0');
   const html = routingView(state(config));
   assert.equal((html.match(/data-act="route-cell"/g) || []).length, 256);
-  assert.doesNotMatch(html, /Dante outputs/, 'the network outputs wait for the engine');
+  assert.match(html, /Dante outputs/, 'the Dante outputs map is patched in Routing');
   assert.match(html, /To the computer \(USB return\)/, 'the USB return is patched in Routing');
   assert.doesNotMatch(html, /reaches the computer unchanged/);
-  assert.match(html, /what the computer receives from the network is patched below/);
+  assert.match(html, /Patch the sixteen logical outputs onto Dante transmit channels/);
 });
 
 test('Bass management: no subwoofer, nothing to manage; with one, a row per source', () => {
@@ -517,8 +517,13 @@ test('Control Room, version 2, Sum: sources add, the headroom readout warns abov
   assert.match(html, /title="Hearing Computer \+ Stage &lt;1&gt;"/);
   // The nearfield set sums nothing: its other sources say Off, not Add.
   assert.match(html, /data-cr="src;nearfield;stage" aria-pressed="false"[^>]*>.*?<span>Off<\/span>/);
-  // A Dante source keeps playing without the computer, and the page says so.
-  assert.match(html, /class="cr-net" role="status"[^>]*>.*Dante source live, with or without the computer/);
+  // A Dante source keeps playing without the computer, replacing the subtitle in place without growing the header.
+  assert.match(html, /<div class="cr-room-title"><strong>Sources<\/strong><span class="cr-net" role="status"[^>]*>.*Dante source live, with or without the computer<\/span><\/div>/);
+  assert.doesNotMatch(html, /what each set of speakers and headphones listens to/);
+  const monHtml = crHtml(monitorV2({netActive: true}), {canStore: false});
+  const monSrc = monHtml.slice(monHtml.indexOf('<section class="cr-sources"'), monHtml.indexOf('<div class="cr-src-scroll"'));
+  assert.match(monSrc, /<div class="cr-room-title"><strong>Sources<\/strong><span class="cr-net"/);
+  assert.doesNotMatch(monSrc, /<div class="toolbar">/);
   // With Sum on, a source not yet in is offered as Add.
   const add = crHtml(monitorV2({sets: {mains: {sum: true}}}));
   assert.match(add, /data-cr="src;mains;stage" aria-pressed="false" +aria-label="Add Stage &lt;1&gt; to Speakers"[^>]*>.*?<span>Add<\/span>/);
@@ -708,4 +713,34 @@ test('Control Room: Edit sources goes to Processor for an operator and is never 
   const monitorRole = crHtml(monitorV2(), {canStore: false});
   noInline(monitorRole, 'control room, monitor role');
   assert.doesNotMatch(monitorRole, /edit-sources|Edit sources/);
+});
+
+test('Control Room, version 3 (Talkback): latch toggle, Dante mic selector, level trim and keyboard key, no inline attrs', () => {
+  const idleBody = monitorV2();
+  idleBody.version = 3;
+  idleBody.effective.talk = {on: false, in: 15, db: -2.0};
+  const idle = crHtml(idleBody, {danteRx: 16, keysOpen: true, preMeters: true});
+  noInline(idle, 'talkback idle');
+  assert.match(idle, /<div class="cr-talkback" role="group" aria-label="Talkback">/);
+  assert.match(idle, /data-cr="talk" aria-pressed="false"[^>]*>Talkback<\/button>/);
+  assert.match(idle, /<select class="cr-tb-in" data-m="talk-in" aria-label="Talkback microphone">/);
+  assert.match(idle, /<option value="15" selected>Dante in 16<\/option>/);
+  assert.doesNotMatch(idle, /<option value="16">/, '16ch device bounds selector to Dante in 1..16');
+  assert.match(idle, /data-m="talk-db" value="−2\.0 dB"/);
+  assert.match(idle, /data-cr="talk-db-step;-1"/);
+  assert.match(idle, /data-cr="talk-db-step;1"/);
+  assert.match(idle, /<kbd>T<\/kbd>/);
+  assert.match(idle, /title="Meters before the level knob, Dim and talkback"/);
+
+  const activeBody = monitorV2();
+  activeBody.version = 3;
+  activeBody.effective.talk = {on: true, in: 31, db: 0.0};
+  const active = crHtml(activeBody, {danteRx: 32});
+  noInline(active, 'talkback active');
+  assert.match(active, /data-cr="talk" aria-pressed="true"[^>]*>Talking<\/button>/);
+  assert.match(active, /<option value="31" selected>Dante in 32<\/option>/);
+  assert.match(active, /class="cr-state tone-dim"[^>]*>Dimmed for talkback<\/button>/);
+
+  // Version 2 hides talkback bar completely.
+  assert.doesNotMatch(crHtml(monitorV2()), /cr-talkback|data-cr="talk"/);
 });

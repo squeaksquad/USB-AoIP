@@ -388,7 +388,7 @@ test('the keyboard list follows what the first card is', () => {
 // ---- Sources (version 2 of GET /api/monitor)
 
 import { sourcesPlaying, sourcesPanel, selectionKeys, sourcePress, setSumPatch, setFollowPatch, selectSourcePatch, toggleSourcePatch, setCueDbPatch, setSourceTrimPatch,
-  clampSrcTrim, clampCue, clampSrcMax, monitorSources, sourceBadge, hearingText, LEGACY_HEARING } from './monitor.mjs';
+  clampSrcTrim, clampCue, clampSrcMax, clampTalkDb, setTalkDbPatch, monitorSources, monitorTalkback, sourceBadge, hearingText, LEGACY_HEARING } from './monitor.mjs';
 
 /**
  * A version 2 answer: mains and nearfield speakers, phones. Three sources:
@@ -641,4 +641,55 @@ test('Level safety and health: the source limit\'s words, and whether the engine
   assert.equal(monitorSources({control: {monitor: {available: true, engine: true, sources: true}}}), true);
   assert.equal(monitorSources({control: {monitor: {available: true, engine: true}}}), false);
   assert.equal(monitorSources(null), false);
+  assert.equal(monitorTalkback({control: {monitor: {available: true, engine: true, talkback: true}}}), true);
+  assert.equal(monitorTalkback({control: {monitor: {available: true, engine: true}}}), false);
+});
+
+test('Talkback (version 3): stateLine, LED ring, keyList, overlay and danteRx options', () => {
+  const body = bodyV2();
+  body.version = 3;
+  body.effective.talk = {on: false, in: 15, db: -3.5};
+  const m = reduceMonitor(body);
+  assert.equal(m.version, 3);
+  assert.deepEqual(m.effective.talk, {on: false, in: 15, db: -3.5});
+  const overlay = new Overlay();
+  overlay.set('talk', true);
+  overlay.set('talkIn', 19);
+  overlay.set('talkDb', 2.5);
+  assert.deepEqual(patchKeys({talk: true, talkIn: 19, talkDb: 2.5}), {talk: true, talkIn: 19, talkDb: 2.5});
+  const values = monitorValues(m, overlay);
+  assert.deepEqual(values.talk, {on: true, in: 19, db: 2.5});
+  assert.equal(clampTalkDb(-30), -24);
+  assert.equal(clampTalkDb(20), 12);
+  assert.deepEqual(setTalkDbPatch(-6.24), {talkDb: -6});
+
+  const C = controlRoom({model: m, values, labels: setLabels(m.sets), danteRx: 32, preMeters: true});
+  assert.equal(C.talkback.on, true);
+  assert.equal(C.talkback.options.length, 32);
+  assert.equal(C.talkback.options[19].selected, true);
+  assert.equal(C.talkback.options[0].label, 'Dante in 1');
+  const main = C.cards.find(c => c.isMain);
+  const phones = C.cards.find(c => c.kind === 'headphones');
+  assert.equal(main.talkDim, true);
+  assert.deepEqual([main.state, main.tone], ['Dimmed for talkback', 'dim']);
+  assert.ok(main.leds.includes('lit dim'), 'speaker LEDs show dimmed while talkback active');
+  assert.equal(phones.talkDim, false);
+  assert.doesNotMatch(phones.state, /talkback/);
+  assert.ok(phones.leds.includes('lit'), 'headphones LEDs stay undimmed');
+  assert.ok(C.keys.some(([k]) => k === 'T'), 'T shortcut shown with talkback');
+  assert.equal(C.taps[0].title, 'Meters before the level knob, Dim and talkback');
+
+  // Muted or not playing speakers win over Dimmed for talkback.
+  assert.equal(stateLine({playing: false, talkDim: true, level: -18}).text, 'Not playing');
+  assert.equal(stateLine({playing: true, mute: true, talkDim: true, level: -18}).text, 'Muted');
+  assert.deepEqual(stateLine({playing: true, mute: false, talkDim: true, level: -18}), {text: 'Dimmed for talkback', tone: 'dim'});
+
+  // Without headphones, talkback is omitted even on a version 3 answer.
+  const noHp = reduceMonitor({
+    ...body,
+    topology: {...body.topology, sets: body.topology.sets.filter(s => s.kind !== 'headphones')},
+  });
+  const C2 = controlRoom({model: noHp, values: monitorValues(noHp), labels: setLabels(noHp.sets), danteRx: 16});
+  assert.equal(C2.talkback, null);
+  assert.equal(C2.keys.some(([k]) => k === 'T'), false);
 });

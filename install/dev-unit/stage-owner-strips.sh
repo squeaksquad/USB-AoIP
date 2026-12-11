@@ -14,9 +14,11 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 out=${1:-$repo/build/usb-aoip-owner-strips}
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -c1-64; else shasum -a 256 "$1" | cut -c1-64; fi; }
 
-# Collect live dante/owner/main.cpp (Phase B strips + Milestone D2 usb-return)
-# and every local header it includes transitively, placing usb16x16/* under
-# dsp-core/include and the rest under dante/owner.
+# Collect frozen 22f73f2f dante/owner/main.cpp (Phase B strips + Milestone D2 usb-return)
+# from install/dev-unit/owner-strips-src/ and every local header it includes
+# transitively, placing usb16x16/* under dsp-core/include and the rest under
+# dante/owner.
+frozen=install/dev-unit/owner-strips-src
 headers=()
 pending=(dante/owner/main.cpp)
 while [ ${#pending[@]} -gt 0 ]; do
@@ -27,12 +29,12 @@ while [ ${#pending[@]} -gt 0 ]; do
     else
       src_rel="dante/owner/$name"
     fi
-    [ -f "$repo/$src_rel" ] || { echo "stage-owner-strips: $file includes \"$name\", which is not at $src_rel" >&2; exit 1; }
+    [ -f "$repo/$frozen/$src_rel" ] || { echo "stage-owner-strips: $file includes \"$name\", which is not at $src_rel" >&2; exit 1; }
     case " ${headers[*]:-} " in *" $src_rel "*) continue ;; esac
     headers+=("$src_rel"); pending+=("$src_rel")
-  done < <(sed -n 's/^[[:space:]]*#[[:space:]]*include[[:space:]]*"\([^"]*\)".*/\1/p' "$repo/$file")
+  done < <(sed -n 's/^[[:space:]]*#[[:space:]]*include[[:space:]]*"\([^"]*\)".*/\1/p' "$repo/$frozen/$file")
 done
-copy_in() { mkdir -p "$out/src/$(dirname "$2")"; cp "$repo/$1" "$out/src/$2"; }
+copy_in() { mkdir -p "$out/src/$(dirname "$2")"; cp "$repo/$frozen/$1" "$out/src/$2"; }
 
 rm -rf "$out"
 mkdir -p "$out/src"

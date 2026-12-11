@@ -65,6 +65,15 @@ public:
     [[nodiscard]] const DspStage& stage() const noexcept { return stage_; }
     [[nodiscard]] MonitorGains& monitor() noexcept { return monitor_; }
     [[nodiscard]] const MonitorGains& monitor() const noexcept { return monitor_; }
+    [[nodiscard]] TalkbackMix& talkback() noexcept { return talkback_; }
+    [[nodiscard]] const TalkbackMix& talkback() const noexcept { return talkback_; }
+    [[nodiscard]] bool has_headphones() const noexcept {
+        if (!stage_.loaded() || !stage_.has_monitor()) return false;
+        for (const auto& set : stage_.monitor().sets) {
+            if (set.kind == MonitorTopology::Kind::headphones) return true;
+        }
+        return false;
+    }
     // Bank B: Dante RX print-tap input strips. Runs in place on Dante RX
     // before NetSourceRing and service_rx so monitoring and DAW hear the print.
     [[nodiscard]] bool has_print_strips() const noexcept { return !print_strips_.empty(); }
@@ -126,6 +135,7 @@ public:
     void take() noexcept {
         stage_.process(float_.data(), 0);
         monitor_.process(float_.data(), 0);
+        talkback_.process(nullptr, nullptr, 0, 0);
     }
 
     // `frames` of 16 interleaved channels, in place. Does nothing unloaded.
@@ -198,6 +208,9 @@ public:
     void filter_wide(std::size_t frames) noexcept {
         stage_.process(in_float_.data(), wide_inputs(), out_float_.data(), frames);
     }
+    void talkback_wide(const std::int32_t* net, std::size_t net_channels, std::size_t frames) noexcept {
+        talkback_.process(out_float_.data(), net, net_channels, frames);
+    }
     void monitor_gains_wide(std::size_t frames) noexcept { monitor_.process(out_float_.data(), frames); }
     void from_float_wide(std::int32_t* out, std::size_t frames) noexcept {
         const std::size_t samples = frames * kProgrammeChannels;
@@ -217,6 +230,7 @@ private:
     DspStage stage_;
     StripBank print_strips_;
     MonitorGains monitor_;
+    TalkbackMix talkback_;
     std::array<float, kMaxFrames * kChannels> float_{};
     // The wide path's scratch, sized once: no allocation in process_wide().
     std::array<float, kMaxFrames * (kUsbChannels + kMaxDanteRx)> in_float_{};

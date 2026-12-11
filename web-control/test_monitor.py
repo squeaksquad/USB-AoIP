@@ -1368,6 +1368,159 @@ class ApplierMonitorV2Tests(unittest.TestCase):
         self.status.unlink()
         self.assertEqual(self.applier.monitor_status_version(), 1, "no status")
 
+    def test_version_3_status_allows_version_2_limits(self):
+        v3_status = V3_STATUS
+        self.status.write_text(v3_status)
+        self.assertEqual(self.applier.monitor_status_version(), 2)
+        result = self.applier.apply(self.request(kind="monitor-limits", srcMaxDb=6.0))
+        self.assertEqual((result["state"], result["limits"]["srcMaxDb"]), ("done", 6.0))
+        self.assertIn("src_max_db=6.0\n", self.path.read_text())
+
+
+def contract_v3_examples():
+    """MONITOR-FILES.md's two version 3 files, in order: state, status."""
+    blocks = re.findall(r"#### A version 3 file\n\n```\n(.*?)```", CONTRACT.read_text(), re.S)
+    assert len(blocks) == 2, len(blocks)
+    return blocks
+
+
+V3_STATE, V3_STATUS = contract_v3_examples()
+
+
+class FormatV3Tests(unittest.TestCase):
+    """Version 3 (Talkback): round-trip parsing/rendering and validation."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.web = base.load(base.make_spool(root), root / "aes67.conf")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_the_version_3_state_parses_and_renders_byte_for_byte(self):
+        seq, state = self.web.parse_monitor_state(V3_STATE)
+        self.assertEqual(seq, 12)
+        self.assertEqual((state["talk"], state["talkIn"], state["talkDb"]), (True, 31, 0.0))
+        self.assertEqual(self.web.monitor_state_version(state), 3)
+        self.assertEqual(self.web.render_monitor_state(seq, state), V3_STATE)
+        v2_rendered = self.web.render_monitor_state(seq, state, 2)
+        self.assertTrue(v2_rendered.startswith("MONITOR-STATE v=2 seq=12\n"))
+        self.assertNotIn("talk ", v2_rendered)
+
+    def test_hostile_version_3_state_files_are_refused(self):
+        cases = {
+            "missing talk": V3_STATE.replace("talk on=1 in=31 db=0.0\n", ""),
+            "version 4": V3_STATE.replace("MONITOR-STATE v=3", "MONITOR-STATE v=4"),
+            "talk on=2": V3_STATE.replace("talk on=1", "talk on=2"),
+            "talk in=32": V3_STATE.replace("in=31", "in=32"),
+            "talk db under -24": V3_STATE.replace("db=0.0", "db=-24.1"),
+            "talk db over 12": V3_STATE.replace("db=0.0", "db=12.1"),
+            "talk line in v2 state": V2_STATE.replace("end\n", "talk on=0 in=0 db=0.0\nend\n"),
+        }
+        for name, text in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                self.web.parse_monitor_state(text)
+
+    def test_the_version_3_status_parses(self):
+        status = self.web.parse_monitor_status(V3_STATUS)
+        self.assertEqual(status["version"], 3)
+        self.assertEqual(status["talk"], {"on": True, "in": 31, "db": 0.0})
+        eff = self.web.monitor_effective(status)
+        self.assertEqual(eff["talk"], {"on": True, "in": 31, "db": 0.0})
+        self.assertIn("sources", self.web.monitor_topology(status))
+
+
+class StoreV3Tests(unittest.TestCase):
+    """Hot-mic safety and v3 <-> v2 downgrades in MonitorStore."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.web = base.load(base.make_spool(root), root / "aes67.conf")
+        self.run_dir, self.keep_dir = root / "run", root / "keep"
+        self.run_dir.mkdir()
+        self.keep_dir.mkdir()
+        self.clock = Clock()
+        self.v3 = self.web.parse_monitor_status(V3_STATUS)
+        self.v2 = self.web.parse_monitor_status(v2_status())
+        self.stderr = mock.patch.object(sys, "stderr", new=io.StringIO())
+        self.stderr.start()
+
+    def tearDown(self):
+        self.stderr.stop()
+        self.tmp.cleanup()
+
+    def store(self):
+        return self.web.MonitorStore(self.run_dir, self.keep_dir, clock=self.clock)
+
+    def test_hot_mic_never_persists_across_restart_or_remembered_copy(self):
+        # Active talk in run file on load is forced off and rewritten at once.
+        (self.run_dir / "state").write_text(V3_STATE.replace("db=0.0", "db=3.5"))
+        store = self.store()
+        state, seq = store.view(self.v3)
+        self.assertEqual((state["talk"], state["talkIn"], state["talkDb"]), (False, 31, 3.5))
+        _, disk = self.web.parse_monitor_state((self.run_dir / "state").read_text())
+        self.assertFalse(disk["talk"])
+        self.assertEqual(seq, 13)
+        # Turning talk on remembers talk=False in keep_dir while preserving talkIn/talkDb.
+        state, _ = store.change({"talk": True, "talkIn": 12, "talkDb": -4.0}, self.v3, 0.0)
+        self.assertTrue(state["talk"])
+        kept_seq, kept = self.web.parse_monitor_state(store.remembered_text().decode("ascii"))
+        self.assertEqual(kept_seq, 14)
+        self.assertEqual((kept["talk"], kept["talkIn"], kept["talkDb"]), (False, 12, -4.0))
+        # Loading from keep_dir with talk=True forces talk=False as well.
+        (self.run_dir / "state").unlink()
+        (self.keep_dir / "state").write_text(V3_STATE)
+        reloaded, _ = self.store().view(self.v3)
+        self.assertEqual((reloaded["talk"], reloaded["talkIn"]), (False, 31))
+
+    def test_version_3_downgrades_to_version_2_and_returns(self):
+        store = self.store()
+        store.change({"talk": True, "talkIn": 9, "talkDb": 1.5}, self.v3, 0.0)
+        v2_state, _ = store.view(self.v2)
+        self.assertNotIn("talk", v2_state)
+        self.assertTrue((self.run_dir / "state").read_text().startswith("MONITOR-STATE v=2 "))
+        v3_back, _ = store.view(self.v3)
+        self.assertEqual((v3_back["talkIn"], v3_back["talkDb"]), (9, 1.5))
+
+
+class MonitorRouteV3Tests(MonitorServerCase):
+    def setUp(self):
+        super().setUp()
+        self.write_status(V3_STATUS)
+
+    def test_get_and_post_talkback_and_dante_rx_bounds(self):
+        answer = self.get()
+        self.assertEqual(answer["version"], 3)
+        self.assertEqual(answer["effective"]["talk"], {"on": True, "in": 31, "db": 0.0})
+        self.assertEqual(answer["state"]["talk"], False, "GET clears/seeds talk=False")
+        self.set_snapshot()
+        self.web.Handler.collector._snapshot["device"] = {"name": "USB-AoIP", "danteRx": 16, "danteTx": 16}
+        self.assertEqual(self.post({"talkIn": 16})[0], 400, "talkIn past 16ch danteRx refused")
+        status, ok = self.post({"talk": True, "talkIn": 15, "talkDb": -3.24})
+        self.assertEqual((status, ok["version"]), (200, 3))
+        self.assertEqual((ok["state"]["talk"], ok["state"]["talkIn"], ok["state"]["talkDb"]), (True, 15, -3.2))
+        self.web.Handler.collector._snapshot["device"] = {"name": "USB-AoIP", "danteRx": 32, "danteTx": 32}
+        self.assertEqual(self.post({"talkIn": 31})[0], 200)
+        for bad in ({"talk": 1}, {"talkIn": True}, {"talkIn": -1}, {"talkIn": 32}, {"talkDb": -24.1}, {"talkDb": 12.1}):
+            self.assertEqual(self.post(bad)[0], 400, bad)
+        # Apply srcMaxDb works against version 3 owner.
+        self.assertEqual(self.post({"srcMaxDb": 5.0}, route="/api/apply/monitor-limits")[0], 202)
+        # Against version 2 owner: talkback keys are 409 Conflict.
+        self.write_status(v2_status())
+        for body in ({"talk": True}, {"talkIn": 0}, {"talkDb": 0.0}):
+            self.assertEqual(self.post(body)[0], 409, body)
+
+    def test_health_says_talkback_from_version_3_status(self):
+        ctl = self.web.monitor_control(True, {"dante": {"state": "active"}}, True)
+        self.assertTrue(ctl["talkback"])
+        self.assertTrue(ctl["sources"])
+        self.write_status(v2_status())
+        ctl2 = self.web.monitor_control(True, {"dante": {"state": "active"}}, True)
+        self.assertFalse(ctl2["talkback"])
+        self.assertTrue(ctl2["sources"])
+
 
 if __name__ == "__main__":
     unittest.main()

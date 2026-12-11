@@ -714,6 +714,68 @@ private:
     bool ramping_{false};
 };
 
+// Control Room Talkback: adds one mono Dante RX channel into headphones outputs
+// before MonitorGains, with smooth 10 ms ramps on engage/disengage and
+// click-free mic channel switches (fade down -> swap -> fade up).
+// When resting silent it touches no audio samples.
+class TalkbackMix {
+public:
+    static constexpr double kMaxGain = 4.0;   // covers up to +12.0 dB (3.981x)
+
+    struct Targets {
+        std::size_t mic_channel{0};
+        // Linear per-output gain applied to the mono talkback mic (0 silent).
+        std::array<double, kChannels> gain{};
+        // Frames over which gain transitions ramp; 0 is taken as 1.
+        std::uint32_t ramp_frames{1};
+    };
+
+    TalkbackMix() noexcept = default;
+    TalkbackMix(const TalkbackMix&) = delete;
+    TalkbackMix& operator=(const TalkbackMix&) = delete;
+
+    // Control thread only. False with `reason` set when a gain is invalid or
+    // the previous publish has not been taken yet.
+    bool publish(const Targets& targets, std::string& reason) noexcept;
+    [[nodiscard]] std::uint64_t generation() const noexcept {
+        return seen_.load(std::memory_order_acquire);
+    }
+
+    // Audio thread only. Takes pending targets (even with frames=0 / null
+    // buffers) and, when non-silent or ramping, sums `net_ring[frame * net_channels + mic]`
+    // (as float) * per-output gain into `out`. Out-of-range mic indices contribute 0.
+    void process(float* out, const std::int32_t* net_ring, std::size_t net_channels, std::size_t frames) noexcept;
+    void reset() noexcept;
+
+    [[nodiscard]] bool at_rest_silent() const noexcept { return rest_silent_; }
+    [[nodiscard]] double gain(const std::size_t channel) const noexcept { return gain_[channel]; }
+    [[nodiscard]] std::size_t mic_channel() const noexcept { return active_mic_; }
+
+private:
+    void take() noexcept;
+    void update_rest() noexcept;
+    void start_mic_ramp(const std::array<double, kChannels>& dest, std::uint32_t frames) noexcept;
+
+    std::array<Targets, 2> sets_{};
+    alignas(64) std::atomic<unsigned> active_{0};
+    std::atomic<std::uint64_t> published_{0};
+    alignas(64) std::atomic<std::uint64_t> seen_{0};
+
+    unsigned taken_{0};
+    std::uint64_t last_seen_{0};
+    std::size_t active_mic_{0};
+    std::size_t wanted_mic_{0};
+    bool pending_mic_switch_{false};
+    std::uint32_t switch_ramp_{1};
+    std::array<double, kChannels> gain_{};
+    std::array<double, kChannels> target_{};
+    std::array<double, kChannels> wanted_gain_{};
+    std::array<double, kChannels> step_{};
+    std::array<std::uint32_t, kChannels> remaining_{};
+    bool rest_silent_{true};
+    bool ramping_{false};
+};
+
 class AudioRing {
 public:
     explicit AudioRing(std::size_t capacity_frames);

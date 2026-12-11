@@ -16,7 +16,7 @@ export const METERS_PATH = '/api/meters';
 export const METER_POLL_MS = 100;
 
 import { actionNote, isActionReceipt } from './actions.mjs';
-import { isDefaultUsbOnlySources, USB_RETURN_CHANNELS } from './sources.mjs';
+import { isDefaultUsbOnlySources, USB_RETURN_CHANNELS, DANTE_TX_CHANNELS } from './sources.mjs';
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -908,6 +908,37 @@ export function danteRxProblem(config, health) {
   return `${config.name || 'This preset'} is made for ${want} Dante receive channels and this device receives ${device.danteRx}. Set the preset's Dante receive channels to ${device.danteRx}, or open the device's receive side to ${want} first.`;
 }
 
+/** Whether the device takes Dante TX maps now (control.danteTx.available). */
+export const danteTxEngine = health => health?.control?.danteTx?.available === true;
+
+/** The Dante TX map the device holds (control.danteTx.map), or null. */
+export function deviceDanteTx(health) {
+  const map = health?.control?.danteTx?.map;
+  return Array.isArray(map) && map.length === DANTE_TX_CHANNELS ? map : null;
+}
+
+/** Send one Dante TX map: POST /api/apply/dante-tx {map}. No restart. */
+export async function requestDanteTx(map, fetchImpl = globalThis.fetch) {
+  if (!Array.isArray(map) || map.length !== DANTE_TX_CHANNELS) throw new Error(`The Dante outputs map needs ${DANTE_TX_CHANNELS} entries`);
+  const response = await sendRequest('/api/apply/dante-tx', {body: {map}}, fetchImpl);
+  const result = await response.json().catch(() => null);
+  if (!response.ok || !isObject(result) || result.ok !== true) {
+    throw new Error(isObject(result) && result.error ? result.error : `Dante TX request failed (${response.status})`);
+  }
+  return result;
+}
+
+/**
+ * Why this preset cannot go to this device, or '' when it can: it is made
+ * for more Dante transmit channels than the device has (io.danteTx against
+ * device.danteTx).
+ */
+export function danteTxProblem(config, health) {
+  const device = deviceIo(health), want = config?.io?.danteTx;
+  if (!device || !Number.isInteger(want) || want <= device.danteTx) return '';
+  return `${config.name || 'This preset'} is made for ${want} Dante transmit channels and this device transmits ${device.danteTx}. Set the preset's Dante transmit channels to ${device.danteTx}, or open the device's transmit side to ${want} first.`;
+}
+
 /** Whether a preset needs an engine that takes sources: anything but the
  *  computer's sixteen channels as its one source, or 32 Dante channels. */
 export function presetNeedsSources(config) {
@@ -980,11 +1011,12 @@ export function presetSummary(compiled, name, health = null) {
   return lines.join('\n');
 }
 
-export async function requestPreset(name, artifact, expectedProfile, fetchImpl = globalThis.fetch, rateArtifacts = null, usbReturn = null) {
+export async function requestPreset(name, artifact, expectedProfile, fetchImpl = globalThis.fetch, rateArtifacts = null, usbReturn = null, danteTx = null) {
   const payload = {name, artifact, expectedProfile};
   if (rateArtifacts && Object.keys(rateArtifacts).length) payload.rateArtifacts = rateArtifacts;
-  // The preset's USB return goes with it (D2): the applier writes it before the restart.
+  // The preset's USB return and Dante TX maps go with it: the applier writes them before the restart.
   if (Array.isArray(usbReturn)) payload.usbReturn = usbReturn;
+  if (Array.isArray(danteTx)) payload.danteTx = danteTx;
   const response = await sendRequest('/api/apply/preset', {body: payload}, fetchImpl);
   const body = await response.json().catch(() => null);
   if (!response.ok || !isObject(body) || body.ok !== true) {
@@ -1276,7 +1308,7 @@ export function meterRows(meters) {
   const row = (id, title, note, bank) => ({id, title, note, bank, channels: bank ? bank.length : 16});
   return [
     row('computer', 'From the computer', 'USB, before the processing', statusBank(taps['usb-capture'])),
-    row('to-network', 'To the network', 'After the processing: what the outputs carry', statusBank(taps['dante-playback'] ?? taps['ravenna-playback'])),
+    row('to-network', 'To the network', 'After the processing: what the outputs carry', wideBank(taps['dante-playback'] ?? taps['ravenna-playback'])),
     row('from-network', 'From the network', 'On its way to the computer, unchanged', wideBank(taps['dante-capture'] ?? taps['ravenna-capture'])),
   ];
 }

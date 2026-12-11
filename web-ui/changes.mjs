@@ -2,7 +2,7 @@
 // it already or needs a restart to take it. The split is not decided here: it
 // is liveState's answer (backend.mjs), which compares the draft's compiled
 // shape with the running preset's. This module counts and words it.
-import { usbReturnOf } from './sources.mjs';
+import { usbReturnOf, danteOutOf } from './sources.mjs';
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -34,11 +34,11 @@ export function countChanges(base, draft) {
   for (const id of ids) {
     if (!same((base.buses || []).find(bus => bus.id === id), (draft.buses || []).find(bus => bus.id === id))) n += 1;
   }
-  // The io widths, one per field; the USB return is counted by its own entries below.
-  const widths = io => { if (!io || typeof io !== 'object') return io; const {usbReturn, ...rest} = io; void usbReturn; return rest; };
+  // The io widths, one per field; the USB return and Dante outputs maps are counted by their own entries below.
+  const widths = io => { if (!io || typeof io !== 'object') return io; const {usbReturn, danteOut, ...rest} = io; void usbReturn; void danteOut; return rest; };
   fields(widths(base.io), widths(draft.io));
   const sources = sourceChanges(base, draft);
-  return n + sources.live + sources.restart + usbReturnChanges(base, draft).live;
+  return n + sources.live + sources.restart + usbReturnChanges(base, draft).live + danteTxChanges(base, draft).live;
 }
 
 /**
@@ -51,6 +51,17 @@ export function countChanges(base, draft) {
  */
 export function usbReturnChanges(base, draft) {
   const a = usbReturnOf(base?.io), b = usbReturnOf(draft?.io);
+  const channels = [];
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) if ((a[i] ?? null) !== (b[i] ?? null)) channels.push(i);
+  return {live: channels.length, restart: 0, channels};
+}
+
+/**
+ * What differs between two drafts' Dante outputs maps (io.danteOut, which
+ * Dante transmit channel carries each of the 16 outputs): {live, restart: 0, channels}.
+ */
+export function danteTxChanges(base, draft) {
+  const a = danteOutOf(base?.io), b = danteOutOf(draft?.io);
   const channels = [];
   for (let i = 0; i < Math.max(a.length, b.length); i += 1) if ((a[i] ?? null) !== (b[i] ?? null)) channels.push(i);
   return {live: channels.length, restart: 0, channels};

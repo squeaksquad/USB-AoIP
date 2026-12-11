@@ -34,6 +34,7 @@ GATED = (
     ("POST", "/api/apply/restart-audio"), ("POST", "/api/apply/restart-clock"),
     ("POST", "/api/apply/ptp-timestamps"),
     ("POST", "/api/apply/bundle"), ("POST", "/api/apply/password"),
+    ("POST", "/api/apply/dante-tx"),
     ("POST", "/api/apply/monitor-limits"), ("POST", "/api/apply/monitor-reference"),
     ("POST", "/api/nothing"), ("POST", "/"), ("POST", "/api/meters"), ("POST", "/api/health"),
     ("PUT", "/api/presets/Room"), ("PUT", "/api/monitor"), ("PUT", "/"),

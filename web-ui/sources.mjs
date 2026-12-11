@@ -98,10 +98,16 @@ export function sourceRows(source, io = null) {
 
 /** The USB return's width: the sixteen channels the computer records ("To the computer"). */
 export const USB_RETURN_CHANNELS = 16;
+export const DANTE_TX_CHANNELS = 16;
 
 /** The USB return as it always was: USB n carries Dante receive channel n. */
 export function identityReturn() {
   return Array.from({length: USB_RETURN_CHANNELS}, (_, i) => i);
+}
+
+/** Dante outputs as they always were: logical output n goes to Dante transmit channel n. */
+export function identityDanteOut() {
+  return Array.from({length: DANTE_TX_CHANNELS}, (_, i) => i);
 }
 
 /** Whether a USB return map is the identity (a missing map is). */
@@ -110,28 +116,67 @@ export function isIdentityReturn(map) {
   return Array.isArray(map) && map.length === USB_RETURN_CHANNELS && map.every((v, i) => v === i);
 }
 
+/** Whether a Dante outputs map is the identity (a missing map is). */
+export function isIdentityDanteOut(map) {
+  if (map === undefined || map === null) return true;
+  return Array.isArray(map) && map.length === DANTE_TX_CHANNELS && map.every((v, i) => v === i);
+}
+
 /** The USB return in force for an io block: its map, or the identity when it has none. */
 export const usbReturnOf = io => (Array.isArray(io?.usbReturn) ? io.usbReturn : identityReturn());
+
+/** The Dante outputs map in force for an io block: its map, or the identity when it has none. */
+export const danteOutOf = io => (Array.isArray(io?.danteOut) ? io.danteOut : identityDanteOut());
+
+/**
+ * Remap a physical dante-playback meter bank through the Dante outputs map
+ * (`io.danteOut`) so logical output `i` always shows its assigned Dante TX channel.
+ */
+export function outputMeters(bank, danteOut) {
+  if (!Array.isArray(bank)) return null;
+  if (isIdentityDanteOut(danteOut)) return bank.slice(0, DANTE_TX_CHANNELS);
+  return Array.from({length: DANTE_TX_CHANNELS}, (_, i) => {
+    const ch = danteOut[i];
+    return Number.isInteger(ch) && ch >= 0 ? (bank[ch] ?? null) : null;
+  });
+}
 
 /**
  * An io block made whole, in place, and returned: a missing usbReturn becomes
  * the identity; -1 (the owner's file's "off") becomes null; an entry at or
- * beyond io.danteRx becomes null (the receive side it named is gone). Entries
- * that are not whole numbers are left for validateIo to refuse.
+ * beyond io.danteRx / io.danteTx becomes null (the side it named is gone), and
+ * duplicate danteOut targets become null. Entries that are not whole numbers
+ * are left for validateIo to refuse.
  */
 export function normalizeIo(io) {
   if (!io || typeof io !== 'object' || Array.isArray(io)) return io;
-  if (io.usbReturn === undefined || io.usbReturn === null) { io.usbReturn = identityReturn(); return io; }
-  if (!Array.isArray(io.usbReturn)) return io;
-  const width = Number.isInteger(io.danteRx) ? io.danteRx : 16;
-  io.usbReturn = io.usbReturn.map(v => (v === -1 || (Number.isInteger(v) && v >= width) ? null : v));
+  if (io.usbReturn === undefined || io.usbReturn === null) {
+    io.usbReturn = identityReturn();
+  } else if (Array.isArray(io.usbReturn)) {
+    const rxWidth = Number.isInteger(io.danteRx) ? io.danteRx : 16;
+    io.usbReturn = io.usbReturn.map(v => (v === -1 || (Number.isInteger(v) && v >= rxWidth) ? null : v));
+  }
+  if (io.danteOut === null) {
+    io.danteOut = identityDanteOut();
+  } else if (Array.isArray(io.danteOut)) {
+    const txWidth = Number.isInteger(io.danteTx) ? io.danteTx : 16;
+    const seen = new Set();
+    io.danteOut = io.danteOut.map(v => {
+      if (v === -1 || (Number.isInteger(v) && v >= txWidth)) return null;
+      if (Number.isInteger(v) && v >= 0) {
+        if (seen.has(v)) return null;
+        seen.add(v);
+      }
+      return v;
+    });
+  }
   return io;
 }
 
 /**
  * The io block of a preset: sixteen USB channels, 16 or 32 Dante each way,
- * and, when present, the USB return: 16 entries, each null (silence) or a
- * Dante receive channel 0 .. danteRx - 1 (0-based; the same one twice is fine).
+ * optionally `usbReturn` (16 entries, null or 0..danteRx-1), and optionally
+ * `danteOut` (16 entries, null or unique 0..danteTx-1).
  */
 export function validateIo(io) {
   const fail = message => { throw new Error(message); };
@@ -143,6 +188,16 @@ export function validateIo(io) {
     if (!Array.isArray(io.usbReturn) || io.usbReturn.length !== USB_RETURN_CHANNELS) fail(`The USB return needs ${USB_RETURN_CHANNELS} entries`);
     io.usbReturn.forEach((v, i) => {
       if (v !== null && (!Number.isInteger(v) || v < 0 || v >= io.danteRx)) fail(`USB ${i + 1}: expected off or Dante 1–${io.danteRx}`);
+    });
+  }
+  if (io.danteOut !== undefined) {
+    if (!Array.isArray(io.danteOut) || io.danteOut.length !== DANTE_TX_CHANNELS) fail(`The Dante outputs map needs ${DANTE_TX_CHANNELS} entries`);
+    const seen = new Set();
+    io.danteOut.forEach((v, i) => {
+      if (v === null) return;
+      if (!Number.isInteger(v) || v < 0 || v >= io.danteTx) fail(`Output ${i + 1}: expected off or Dante 1–${io.danteTx}`);
+      if (seen.has(v)) fail(`Dante ${v + 1} cannot carry two outputs`);
+      seen.add(v);
     });
   }
   return io;
@@ -168,6 +223,32 @@ export function resetUsbReturn(config) {
 }
 
 /**
+ * Point one logical device output (0-based) at a Dante transmit channel
+ * (0-based) or null, in place. Picking a channel already in use swaps the two
+ * rows so two outputs never collide on the same Dante transmit slot.
+ */
+export function setDanteOut(config, out, dante) {
+  if (!Number.isInteger(out) || out < 0 || out >= DANTE_TX_CHANNELS) throw new Error('Unknown output channel');
+  if (dante !== null && (!Number.isInteger(dante) || dante < 0 || dante >= config.io.danteTx)) {
+    throw new Error(`Output ${out + 1}: expected off or Dante 1–${config.io.danteTx}`);
+  }
+  const map = [...danteOutOf(config.io)];
+  if (dante !== null) {
+    const other = map.indexOf(dante);
+    if (other >= 0 && other !== out) map[other] = map[out];
+  }
+  map[out] = dante;
+  config.io.danteOut = map;
+  return config;
+}
+
+/** Dante outputs back to 1–16, in place. */
+export function resetDanteOut(config) {
+  config.io.danteOut = identityDanteOut();
+  return config;
+}
+
+/**
  * The Dante receive width of the preset (16 or 32), in place. The USB return
  * loses entries the narrower side no longer has; a source beyond it is
  * refused by validateSources, so the caller's edit is put back.
@@ -175,6 +256,18 @@ export function resetUsbReturn(config) {
 export function setDanteRx(config, width) {
   if (![16, 32].includes(width)) throw new Error('Dante receive channels: expected 16 or 32');
   config.io = normalizeIo({...config.io, usbReturn: [...usbReturnOf(config.io)], danteRx: width});
+  return config;
+}
+
+/**
+ * The Dante transmit width of the preset (16 or 32), in place. Dante outputs
+ * mapped past a narrowed transmit width become off.
+ */
+export function setDanteTx(config, width) {
+  if (![16, 32].includes(width)) throw new Error('Dante transmit channels: expected 16 or 32');
+  const hadReturn = config.io.usbReturn !== undefined;
+  config.io = normalizeIo({...config.io, danteOut: [...danteOutOf(config.io)], danteTx: width});
+  if (!hadReturn) delete config.io.usbReturn;
   return config;
 }
 

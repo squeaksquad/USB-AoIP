@@ -182,6 +182,7 @@
 #include "net_mix.hpp"
 #include "chan_holes.hpp"
 #include "usb_return.hpp"
+#include "dante_tx.hpp"
 #include "rate_check.hpp"
 #include "seq_check.hpp"
 #include "servo.hpp"
@@ -302,6 +303,10 @@ struct Options {
     std::string usb_return_file{"/var/lib/usb16x16-apply/usb-return"};
     std::string usb_return_status{"/run/usb16x16-dante/usb-return.status"};
     bool no_usb_return{false};
+    // Dante transmit channel map (dante_tx.hpp). Compiled-in defaults, as the return's.
+    std::string dante_tx_file{"/var/lib/usb16x16-apply/dante-tx"};
+    std::string dante_tx_status{"/run/usb16x16-dante/dante-tx.status"};
+    bool no_dante_tx{false};
     // The Inferno PCMs' widths (1..32; 16 is every installed config).
     unsigned dante_rx_channels{16};
     unsigned dante_tx_channels{16};
@@ -352,6 +357,7 @@ struct Options {
                "                     [--monitor-state PATH] [--monitor-saved PATH] [--monitor-limits PATH]\n"
                "                     [--monitor-status PATH] [--no-monitor]\n"
                "                     [--usb-return-file PATH] [--usb-return-status PATH] [--no-usb-return]\n"
+               "                     [--dante-tx-file PATH] [--dante-tx-status PATH] [--no-dante-tx]\n"
                "                     [--dante-rx-channels 16] [--dante-tx-channels 16]\n"
                "                     [--gap-trace MICROSECONDS] [--event-trace] [--seq-check N] [--chan-holes N] [--open-phase] [--impulse-trace] [--prime-drop D]\n"
                "                     [--capture-drain]\n"
@@ -387,9 +393,15 @@ struct Options {
                "  --usb-return-status  where the selector in force is written\n"
                "                     (default /run/usb16x16-dante/usb-return.status)\n"
                "  --no-usb-return    no selector thread or status: the return is receive channels 1-16\n"
+               "  --dante-tx-file    which transmit channel carries each of the 16 outputs\n"
+               "                     (default /var/lib/usb16x16-apply/dante-tx; missing: channels 1-16)\n"
+               "  --dante-tx-status  where the Dante TX map in force is written\n"
+               "                     (default /run/usb16x16-dante/dante-tx.status)\n"
+               "  --no-dante-tx      no Dante TX map thread or status: outputs go to transmit channels 1-16\n"
                "  --dante-rx-channels, --dante-tx-channels   the Inferno capture and playback widths (1 to 32,\n"
                "                     default 16, as the Inferno config has them); the host's return is the 16\n"
-               "                     receive channels the selector names, and transmit channels past 16 carry silence\n"
+               "                     receive channels the selector names, and the Dante TX map places the\n"
+               "                     16 outputs across the transmit channels (unmapped slots carry silence)\n"
                "  --guard     frames behind the clock that are not cleared yet\n"
                "  --seconds   stop after this long; 0 runs until a signal\n"
                "  --stall-at, --stall-ms   test only: stall the loop once, MS long, SECONDS after it starts\n"
@@ -433,6 +445,7 @@ Options parse_options(int argc, char** argv) {
         if (a == "--capture-drain") { o.capture_drain = true; continue; }
         if (a == "--no-monitor") { o.no_monitor = true; continue; }
         if (a == "--no-usb-return") { o.no_usb_return = true; continue; }
+        if (a == "--no-dante-tx") { o.no_dante_tx = true; continue; }
         if (a == "--help" || i + 1 >= argc) { usage(); }
         const char* v = argv[++i];
         if (a == "--pcm") o.pcm = v;
@@ -456,6 +469,8 @@ Options parse_options(int argc, char** argv) {
         else if (a == "--monitor-status") o.monitor_status = v;
         else if (a == "--usb-return-file") o.usb_return_file = v;
         else if (a == "--usb-return-status") o.usb_return_status = v;
+        else if (a == "--dante-tx-file") o.dante_tx_file = v;
+        else if (a == "--dante-tx-status") o.dante_tx_status = v;
         else if (a == "--rate-request-file") o.rate_request_file = v;
         else if (a == "--dante-rx-channels") o.dante_rx_channels = static_cast<unsigned>(parse_number(v, "--dante-rx-channels"));
         else if (a == "--dante-tx-channels") o.dante_tx_channels = static_cast<unsigned>(parse_number(v, "--dante-tx-channels"));
@@ -1159,6 +1174,34 @@ void* usb_return_entry(void* argument) {
     return nullptr;
 }
 
+struct DanteTxContext {
+    usb16x16::owner::dante_tx::DanteTxControl* control;
+};
+
+void print_dante_tx(const char* why, const usb16x16::owner::dante_tx::DanteTxControl& control) {
+    std::printf("DANTETX %s state=%s map=%s clamped=%zu reason=%s\n", why,
+                usb16x16::owner::dante_tx::state_name(control.state()),
+                usb16x16::owner::dante_tx::map_text(control.current().dest).c_str(), control.clamped(),
+                control.reason().empty() ? "-" : control.reason().c_str());
+}
+
+// Never real-time: polls the Dante TX map file every 50 ms (dante_tx.hpp).
+void* dante_tx_entry(void* argument) {
+    const DanteTxContext context = *static_cast<DanteTxContext*>(argument);
+    usb16x16::owner::dante_tx::DanteTxControl& control = *context.control;
+    std::uint64_t writes = control.status_writes();
+    while (!stop_requested.load(std::memory_order_relaxed)) {
+        timespec nap{0, 50000000};
+        nanosleep(&nap, nullptr);
+        control.poll();
+        if (control.status_writes() != writes) {
+            writes = control.status_writes();
+            print_dante_tx("changed", control);
+        }
+    }
+    return nullptr;
+}
+
 // ---- the Inferno PCMs ------------------------------------------------------------------
 
 [[noreturn]] void fail(const std::string& what, int code) {
@@ -1286,6 +1329,11 @@ struct NetHalf {
     snd_pcm_uframes_t ring_margin{0};
     std::array<std::int32_t, kScratchFrames * usb16x16::kMaxDanteRx> ring_block{};
     Scratch render{};
+    // The Dante TX channel map: updated before each wake from the control thread's TxMap.
+    usb16x16::owner::dante_tx::TxMap* tx_ring{nullptr};
+    usb16x16::owner::dante_tx::Map tx_map{usb16x16::owner::dante_tx::identity_map()};
+    std::array<std::int32_t, kScratchFrames * usb16x16::kMaxDanteTx> tx_meter_s32{};
+    std::array<float, kScratchFrames * usb16x16::kMaxDanteTx> tx_meter_float{};
 };
 
 void net_error(Telemetry& t, std::int64_t code) noexcept {
@@ -1310,18 +1358,14 @@ bool commit_playback(NetHalf& net, const std::int32_t* source, snd_pcm_uframes_t
         if (offset != net.appl % net.playback.buffer) {
             t.offset_mismatches.fetch_add(1, std::memory_order_relaxed);
         }
-        if (source != nullptr && net.playback.channels == kChannels) {
+        if (source != nullptr && net.playback.channels == kChannels && net.tx_map.identity) {
             std::memcpy(net.playback.base + offset * net.playback.stride, source, run * net.playback.stride);
             source += run * kChannels;
         } else if (source != nullptr) {
-            // Another width: the 16 channels the owner makes, then silence (or the first channels only).
-            const std::size_t width = net.playback.channels;
-            const std::size_t carried = std::min<std::size_t>(width, kChannels);
-            for (snd_pcm_uframes_t frame = 0; frame < run; ++frame) {
-                auto* const row = reinterpret_cast<std::int32_t*>(net.playback.base + (offset + frame) * net.playback.stride);
-                std::memcpy(row, source + frame * kChannels, carried * sizeof(std::int32_t));
-                if (width > carried) std::memset(row + carried, 0, (width - carried) * sizeof(std::int32_t));
-            }
+            // Mapped or widened playback: scatter the 16 outputs into the TX slots; unmapped slots carry silence.
+            usb16x16::owner::dante_tx::scatter(
+                source, run, net.playback.channels, net.tx_map,
+                reinterpret_cast<std::int32_t*>(net.playback.base + offset * net.playback.stride));
             source += run * kChannels;
         } else {
             std::memset(net.playback.base + offset * net.playback.stride, 0, run * net.playback.stride);
@@ -2083,15 +2127,38 @@ void add_meter_cost(Telemetry& t, std::int64_t spent) noexcept {
     t.meter_calls.fetch_add(1, std::memory_order_relaxed);
 }
 
+void observe_tx_direct_s32(UsbHalf& usb, NetHalf& net, const std::int32_t* block, std::size_t frames) noexcept {
+    if (usb.meters == nullptr || frames == 0 || frames > kScratchFrames) return;
+    const std::size_t width = usb.meters->dante_playback.channels();
+    if (net.tx_map.identity && width == kChannels) {
+        usb.meters->observe(block, frames, usb.meters->usb_capture, &usb.meters->dante_playback);
+        return;
+    }
+    usb.meters->observe(block, frames, usb.meters->usb_capture);
+    usb16x16::owner::dante_tx::scatter(block, frames, width, net.tx_map, net.tx_meter_s32.data());
+    usb.meters->observe(net.tx_meter_s32.data(), frames, usb.meters->dante_playback);
+}
+
+void observe_dante_playback_float(UsbHalf& usb, NetHalf& net, const float* block, std::size_t frames) noexcept {
+    if (usb.meters == nullptr || frames == 0 || frames > kScratchFrames) return;
+    const std::size_t width = usb.meters->dante_playback.channels();
+    if (net.tx_map.identity && width == kChannels) {
+        usb.meters->dante_playback.observe(block, frames);
+        return;
+    }
+    usb16x16::owner::dante_tx::scatter_float(block, frames, width, net.tx_map, net.tx_meter_float.data());
+    usb.meters->dante_playback.observe(net.tx_meter_float.data(), frames);
+}
+
 // The outgoing block through the DSP stage, in place, and past the two
 // outgoing meters, each with what it cost. Without a preset the block is not
 // changed and both meters see the same samples.
-void run_dsp(UsbHalf& usb, std::int32_t* block, std::int64_t frames, Telemetry& t) noexcept {
+void run_dsp(UsbHalf& usb, NetHalf& net, std::int32_t* block, std::int64_t frames, Telemetry& t) noexcept {
     const auto count = static_cast<std::size_t>(frames);
     if (usb.dsp == nullptr || !usb.dsp->ready(count)) {
         if (usb.meters != nullptr) {
             const std::int64_t before = now_ns();
-            usb.meters->observe(block, count, usb.meters->usb_capture, &usb.meters->dante_playback);
+            observe_tx_direct_s32(usb, net, block, count);
             add_meter_cost(t, now_ns() - before);
         }
         return;
@@ -2134,7 +2201,7 @@ void run_dsp(UsbHalf& usb, std::int32_t* block, std::int64_t frames, Telemetry& 
     // is part of dsp_us_max.
     usb.dsp->monitor_gains(count);
     const std::int64_t t3 = now_ns();
-    usb.meters->dante_playback.observe(usb.dsp->floats(), count);
+    observe_dante_playback_float(usb, net, usb.dsp->floats(), count);
     const std::int64_t t4 = now_ns();
     usb.dsp->from_float(block, count);
     // dsp_us = to_float + filter + monitor_gains + from_float; the taps are meter cost.
@@ -2158,7 +2225,7 @@ bool net_mixing(const UsbHalf& usb, const NetHalf& net) noexcept {
 // playback positions (`ring`, net.ring.channels() wide) through the stage and
 // the monitor gains into 16 channels at `out` (which may be `usb`), past the
 // taps as run_dsp passes them. Only when usb.dsp->ready(frames).
-void run_dsp_wide(UsbHalf& usb, const NetHalf& net, const std::int32_t* usb_block, const std::int32_t* ring,
+void run_dsp_wide(UsbHalf& usb, NetHalf& net, const std::int32_t* usb_block, const std::int32_t* ring,
                   std::int32_t* out, std::size_t frames, Telemetry& t) noexcept {
     usb16x16::owner::OutDsp& dsp = *usb.dsp;
     const std::int64_t t0 = now_ns();
@@ -2180,10 +2247,11 @@ void run_dsp_wide(UsbHalf& usb, const NetHalf& net, const std::int32_t* usb_bloc
         usb.meters->monitor_in.observe(dsp.wide_floats(), frames);
         taps += now_ns() - before;
     }
+    dsp.talkback_wide(ring, net.ring.channels(), frames);
     dsp.monitor_gains_wide(frames);
     if (usb.meters != nullptr) {
         const std::int64_t before = now_ns();
-        usb.meters->dante_playback.observe(dsp.wide_floats(), frames);
+        observe_dante_playback_float(usb, net, dsp.wide_floats(), frames);
         taps += now_ns() - before;
     }
     dsp.from_float_wide(out, frames);
@@ -2389,7 +2457,7 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
             run_dsp_wide(usb, net, primed, net.ring_block.data(), primed, static_cast<std::size_t>(take), t);
             t.net_mix_frames.fetch_add(static_cast<std::uint64_t>(take), std::memory_order_relaxed);
         } else {
-            run_dsp(usb, primed, take, t);
+            run_dsp(usb, net, primed, take, t);
         }
         usb.net_rendering = mixing;
         if (!commit_playback(net, primed, static_cast<snd_pcm_uframes_t>(take), t)) {
@@ -2420,7 +2488,7 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
         t.net_mix_frames.fetch_add(static_cast<std::uint64_t>(frames), std::memory_order_relaxed);
         usb.net_rendering = true;
     } else {
-        run_dsp(usb, usb.tx_scratch.data(), frames, t);
+        run_dsp(usb, net, usb.tx_scratch.data(), frames, t);
         usb.net_rendering = false;
     }
     if (!commit_playback(net, usb.tx_scratch.data(), static_cast<snd_pcm_uframes_t>(frames), t)) return false;
@@ -2675,6 +2743,8 @@ bool service(NetHalf& net, UsbHalf& usb, UsbHandles& handles, const Options& o, 
         }
     }
 
+    // The newest Dante TX map, taken whether or not a host is there, so the writer is never kept waiting.
+    if (net.tx_ring != nullptr) net.tx_ring->take(net.tx_map);
     if (usb.attached && !service_tx(usb, handles, net, depth, resynced, t)) return false;
     if (marks != nullptr) marks[2] = now_ns();
     if (usb.meters != nullptr && received > 0) {
@@ -2848,6 +2918,7 @@ int main(int argc, char** argv) {
     // With or without the USB half: the Dante capture tap is always observed.
     const bool meters_enabled = !options.meter_file.empty();
     meters.dante_capture.set_channels(options.dante_rx_channels);
+    meters.dante_playback.set_channels(options.dante_tx_channels);
     if (dsp.enabled() && dsp.stage().has_strips()) {
         meters.configure_strips(dsp.stage().strip_specs());
     }
@@ -2864,16 +2935,18 @@ int main(int argc, char** argv) {
     // can go out; the thread then owns every later poll. With or without the USB half.
     static usb16x16::owner::monitor::MonitorControl monitor_control(
         dsp.stage(), dsp.monitor(),
-        {options.monitor_state, options.monitor_saved, options.monitor_limits, options.monitor_status}, options.rate);
+        {options.monitor_state, options.monitor_saved, options.monitor_limits, options.monitor_status}, options.rate,
+        &dsp.talkback(), options.dante_rx_channels, process_started);
     MonitorContext monitor_context{&monitor_control};
     pthread_t monitor_thread{};
     const bool monitor_enabled = !options.no_monitor && !options.no_usb;
     if (monitor_enabled) {
         usb.monitor_ctl = &monitor_control;
         monitor_control.poll(now_ns());
-        std::printf("MONITOR following state=%s saved=%s limits=%s status=%s sets=%zu\n", options.monitor_state.c_str(),
-                    options.monitor_saved.c_str(), options.monitor_limits.c_str(), options.monitor_status.c_str(),
-                    dsp.stage().has_monitor() ? dsp.stage().monitor().sets.size() : std::size_t{0});
+        std::printf("MONITOR following state=%s saved=%s limits=%s status=%s sets=%zu mark=\"%s\"\n",
+                    options.monitor_state.c_str(), options.monitor_saved.c_str(), options.monitor_limits.c_str(),
+                    options.monitor_status.c_str(), dsp.stage().has_monitor() ? dsp.stage().monitor().sets.size() : std::size_t{0},
+                    usb16x16::owner::monitor::kTalkbackMark);
         print_monitor("first", monitor_control);
         monitor_thread = start_thread(monitor_entry, &monitor_context, "monitor");
     }
@@ -2894,6 +2967,21 @@ int main(int argc, char** argv) {
         print_usb_return("first", return_control);
         return_thread = start_thread(usb_return_entry, &return_context, "usb return");
     }
+    // The Dante TX channel map: first poll here, so the map is in force before the loop;
+    // the thread owns every later poll. Only with the USB half.
+    static usb16x16::owner::dante_tx::TxMap tx_ring;
+    static usb16x16::owner::dante_tx::DanteTxControl tx_control(
+        tx_ring, {options.dante_tx_file, options.dante_tx_status}, options.dante_tx_channels);
+    DanteTxContext tx_context{&tx_control};
+    pthread_t tx_thread{};
+    const bool tx_enabled = !options.no_dante_tx && !options.no_usb;
+    if (tx_enabled) {
+        tx_control.poll();
+        std::printf("DANTETX following file=%s status=%s playback=%u\n", options.dante_tx_file.c_str(),
+                    options.dante_tx_status.c_str(), options.dante_tx_channels);
+        print_dante_tx("first", tx_control);
+        tx_thread = start_thread(dante_tx_entry, &tx_context, "dante tx");
+    }
     if (dsp.enabled() && dsp.has_print_strips()) {
         for (const auto& spec : dsp.print_strips().specs()) {
             for (std::size_t c = 0; c < spec.width; ++c) {
@@ -2910,13 +2998,17 @@ int main(int argc, char** argv) {
     // 3. The Inferno device, at normal priority: its control threads inherit the opener's policy.
     // Static: its scratch and the Dante source ring are too large for the loop's stack.
     static NetHalf net;
+    if (tx_enabled) {
+        net.tx_ring = &tx_ring;
+        tx_ring.take(net.tx_map);
+    }
     net.capture = open_net(options, SND_PCM_STREAM_CAPTURE);
     net.playback = open_net(options, SND_PCM_STREAM_PLAYBACK);
     net.lead = options.tx_lead;
     net.guard = options.guard;
-    // The Dante source ring: only for a preset with a source on the Dante side. Its margin
+    // The Dante source ring: for a preset with a Dante source or headphones (Talkback). Its margin
     // over the lead covers a capture period of delivery and two host blocks of read-ahead.
-    if (dsp.enabled() && dsp.has_net_sources()) {
+    if (dsp.enabled() && (dsp.has_net_sources() || dsp.has_headphones())) {
         net.ring_enabled = net.ring.set_channels(net.capture.channels);
         net.ring_margin = net.capture.period + 2 * options.usb_period + kResyncMargin;
         telemetry.net_ring_enabled.store(net.ring_enabled, std::memory_order_relaxed);
@@ -3065,6 +3157,7 @@ int main(int argc, char** argv) {
     if (meters_enabled) pthread_join(meter_thread, nullptr);
     if (monitor_enabled) pthread_join(monitor_thread, nullptr);
     if (return_enabled) pthread_join(return_thread, nullptr);
+    if (tx_enabled) pthread_join(tx_thread, nullptr);
     pthread_join(telemetry_thread, nullptr);
 
     const double elapsed = static_cast<double>(now_ns() - started) / 1e9;
