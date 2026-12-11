@@ -19189,3 +19189,10 @@ in `docs/NEXT_SESSION_PROMPT.md` (2026-11-24 section). Not in
 - `tx32-48-direct-r{1..4}-roundtrip-32f-20261211T{151443,151818,152153,152528}Z` (`USB16X16_OTHER_LOAD=0.1`): all four 368 x800, spread 0, score 1.000; run 4 `daw_timeline` 520 (`io_offset` 152 steady), discontinuities 0 / 0, endpoint lines +0 / +0 / +0.
 - The battery script was killed before the soak started; the preset form of owner.conf was put back and the endpoint restarted (15:29 UTC, "Immersive with UDH", start check `ok` rate 6012). The operator saw the Pulse's subscriptions to TX 1-16 intact in Dante Controller after the flip, with TX 17-32 listed.
 - To finish: `USB16X16_LOOP_CHANNELS=8 dante/measure-candidate.sh soak 600 32 tx32-48-direct` in direct, then a noise probe and two loaded 800-impulse runs on the preset.
+
+**MEASURED 2026-12-11 16:05-16:26 UTC (session, the rest of the 48 kHz battery at `TX_CHANNELS "32"`, owner `201667ed`, 32 frames): PASS. With the 15:14-15:29 runs above, the battery at TX 32 is complete: 368 / `daw_timeline` 520 on every run, direct and preset. Acceptance of owner 201667ed, access 1.16.0 and TX 32 waits only on the operator's word.**
+
+- Preset "Immersive with UDH": `tx32-48-udh-noise-ch2-32f-20261211T160557Z` zero runs 0; `tx32-48-udh-r{1,2}-roundtrip-32f-20261211T{160637,161012}Z` both 368 x800, spread 0, score 1.000, `daw_timeline` 520, discontinuities 0 / 0. The wrapper's `xrun lines +1 / +4 / +3` are the once-a-minute `NETRING` lines again: all 45 matching lines of that start read `net_ring_underruns=0 net_ring_overruns=0 net_ring_late=0`.
+- Direct: `tx32-48-direct-soak-600s-32f-20261211T161502Z` (`USB16X16_LOOP_CHANNELS=8`, all 16 loaded): PASS, longest zero run 1, peak 0.1000, discontinuities 0 / 0, endpoint lines +0 / +0 / +0. (`tx32-48-direct-soak-600s-32f-20261211T152904Z-api` is the soak killed at its start, no result.)
+- Left running: the preset form of owner.conf restored, "Immersive with UDH", start check `ok` rate 6012 at 16:26 UTC.
+- Not measured: 96 kHz with this owner; `install-dante-tx32.sh` refuses at 96, and a rate move to 96 with TX 32 is untried.
