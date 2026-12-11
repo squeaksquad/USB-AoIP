@@ -130,36 +130,40 @@ function row(S, source, n) {
   const hasStrip = source.strip !== null && source.strip !== undefined;
   const isOpen = hasStrip && S.openStrip === source.id;
   const stripControls = hasStrip
-    ? `<div class="src-strip-ctl">
-        <button type="button" class="toggle strip-byp-mini" data-act="strip-bypass" data-v="${id}" ${pressed(source.strip.bypass)} aria-label="Bypass strip on ${name}">${source.strip.bypass ? 'Bypassed' : 'Strip on'}</button>
-        <button type="button" class="toggle strip-edit-btn" data-act="strip-open" data-v="${id}" ${pressed(isOpen)} aria-label="Edit input strip on ${name}">${esc(stripSummaryText(source.strip))}</button>
+    ? `<div class="src-strip-ctl has-strip">
+        <div class="src-strip-btns">
+          <button type="button" class="toggle strip-byp-mini" data-act="strip-bypass" data-v="${id}" ${pressed(source.strip.bypass)} aria-label="Bypass strip on ${name}">${source.strip.bypass ? 'Bypassed' : 'Strip on'}</button>
+          <button type="button" class="toggle strip-edit-btn" data-act="strip-open" data-v="${id}" ${pressed(isOpen)} aria-label="Edit input strip on ${name}">${esc(stripSummaryText(source.strip))}</button>
+        </div>
         <span class="strip-gr" id="srcgr-${id}" title="Gain reduction (Gate / Comp)">
           <span class="muted">G</span><span class="gr-bar gate" id="srcgrg-${id}" aria-hidden="true"><i></i></span>
           <span class="muted">C</span><span class="gr-bar comp" id="srcgrc-${id}" aria-hidden="true"><i></i></span>
           <span class="muted strip-gr-text" id="srcgrt-${id}">0.0 dB</span>
         </span>
       </div>`
-    : `<div class="src-strip-ctl"><button type="button" data-act="strip-add" data-v="${id}" title="Add a linked Gate / 4-band EQ / Compressor input strip">Add strip</button></div>`;
+    : `<div class="src-strip-ctl"><span class="src-lbl src-strip-lbl">Input strip</span><button type="button" class="src-strip-add" data-act="strip-add" data-v="${id}" title="Add a linked Gate / 4-band EQ / Compressor input strip">Add strip</button></div>`;
 
+  // One flat card: the stylesheet orders and breaks its children into two
+  // rows on a desktop, three on a landscape phone and four on a portrait one.
   return `<div class="src-row${isOpen ? ' is-open' : ''}" data-source="${id}">
-    <div class="src-main">
+    <div class="src-card">
       <span class="num">${String(n + 1).padStart(2, '0')}</span>
       <input type="text" class="name" data-f="src.label" data-i="${id}" data-k="src.label:${id}" value="${name}" maxlength="${SOURCE_LIMITS.label}" aria-label="Name of source ${n + 1}">
-      <div class="src-route">
-        <label class="src-field"><span>From</span><select data-f="src.from" data-i="${id}" aria-label="Where ${name} comes from">${options(DOMAINS, source.from)}</select></label>
-        <label class="src-field"><span>Layout</span><select data-f="src.layout" data-i="${id}" aria-label="Layout of ${name}">${options(layouts, custom ? CUSTOM_LAYOUT : source.layout)}</select></label>
-        <label class="src-field"><span>Channels</span><select data-f="src.first" data-i="${id}" aria-label="${source.from === 'usb' ? 'Computer' : 'Dante'} channels of ${name}">${options(firsts, source.first)}</select></label>
-      </div>
-      <div class="stepper src-level"><span>Level</span>
-        <button type="button" data-act="src-level-step" data-v="${id},-1" aria-label="Lower the level of ${name} by 0.5 dB">−</button>
-        ${numField({f: 'src.levelDb', i: source.id, value: dbText(source.levelDb), label: `Level of ${source.label}, in dB, from −60 to +12`, unit: 'dB'})}
-        <button type="button" data-act="src-level-step" data-v="${id},1" aria-label="Raise the level of ${name} by 0.5 dB">+</button></div>
+      <span class="src-meter"><span class="mini-meter" id="srcm-${id}" aria-hidden="true"><i></i><b></b></span><span class="muted src-peak" id="srcp-${id}">${S.connected ? 'No signal' : ''}</span></span>
       <button type="button" class="src-remove" data-act="src-remove" data-v="${id}" ${disabledAttr(c.sources.length <= 1)} aria-label="Remove ${name}" title="${c.sources.length <= 1 ? 'A preset keeps at least one source' : 'Remove this source'}">Remove</button>
-    </div>
-    <div class="src-sub">
-      <div class="src-offer-group"><span class="muted">Offered to</span>${offers}</div>
+      <div class="src-route">
+        <label class="src-field"><span class="src-lbl">From</span><select data-f="src.from" data-i="${id}" aria-label="Where ${name} comes from">${options(DOMAINS, source.from)}</select></label>
+        <label class="src-field"><span class="src-lbl">Layout</span><select data-f="src.layout" data-i="${id}" aria-label="Layout of ${name}">${options(layouts, custom ? CUSTOM_LAYOUT : source.layout)}</select></label>
+        <label class="src-field"><span class="src-lbl">Channels</span><select data-f="src.first" data-i="${id}" aria-label="${source.from === 'usb' ? 'Computer' : 'Dante'} channels of ${name}">${options(firsts, source.first)}</select></label>
+      </div>
+      <div class="src-field src-level"><span class="src-lbl">Level</span>
+        <div class="src-level-ctl">
+          <button type="button" data-act="src-level-step" data-v="${id},-1" aria-label="Lower the level of ${name} by 0.5 dB">−</button>
+          ${numField({f: 'src.levelDb', i: source.id, value: dbText(source.levelDb), label: `Level of ${source.label}, in dB, from −60 to +12`, unit: 'dB'})}
+          <button type="button" data-act="src-level-step" data-v="${id},1" aria-label="Raise the level of ${name} by 0.5 dB">+</button>
+        </div></div>
+      <div class="src-field src-offer-group"><span class="src-lbl">Offered to</span>${offers}</div>
       ${stripControls}
-      <span class="src-meter"><span class="mini-meter" id="srcm-${id}" aria-hidden="true"><i></i><b></b></span><span class="muted" id="srcp-${id}">${S.connected ? 'No signal' : ''}</span></span>
     </div>
     ${isOpen ? stripDrawer(S, source) : ''}
   </div>`;
