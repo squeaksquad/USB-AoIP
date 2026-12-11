@@ -149,15 +149,14 @@ stack, never run on a Pi.
     after a reboot. `uninstall --purge` removes both. Also: whether the
     applier's unit (`ProtectKernelModules=yes`) can run `modinfo` at all: a
     support bundle's `hashes.usb_f_uac2_error` says what it got.
-23. The owner the installer builds (2026-12-11): `install.sh build` compiles
+23. The owner the installer builds (2026-12-11, **VERIFIED on `audio-dev`**): `install.sh build` compiles
     `dante/owner/point-of-record/` (now the accepted 22f73f2f's sources,
     main.cpp cecf0fdd, with `bridge_core.cpp` and `input_strip.cpp`) with
     one `-I`, where `build-owner-strips.sh` used two (`-I dante/owner -I
-    dsp-core/include`) and gave 22f73f2f. In a Debian trixie aarch64
-    container on the Mac (GCC 14.2) both lines give 22f73f2f byte for byte;
-    on the development unit, with its compiler, confirm the same; if not, the
-    installer's owner is a new binary of the same source and is measured as
-    one. (The same item for bb3cd6ca, 2026-11-24, was never closed on the Pi.)
+    dsp-core/include`) and gave 22f73f2f. Verified both in a Debian trixie
+    aarch64 container (GCC 14.2) and directly on `audio-dev`'s own compiler
+    (2026-12-11): both produce `22f73f2fdc99cc5f0efe3fe6d8e03a19c0e0bb1c65c58376b79460eea74add67`
+    byte for byte, identical to the live installed owner.
 
 ## Acceptance
 
