@@ -106,10 +106,13 @@ mockup has nothing left unbuilt that this section knows of.
    isochronous; `dwc2` has it in code, unproven here, and whether the core runs descriptor
    DMA (which refuses it on OUT) is not checked: `hw_params` in debugfs, as root. Never list
    a 2x rate on a wide gadget with the automatic interval: the kernel writes `bInterval = 0`.
-   Next: the hand-run 48 kHz experiment in that entry (candidate module with a 16-channel
-   control build, a setup script under a new gadget name with rates `48000,44100` and the
-   interval fixed at 1, the USB-only `alsaloop` at 32 channels, the noise probe at 32
-   frames). After it: an owner USB half wider than 16 (`kChannels`), the full battery, and
+   Built the same day, never run (handoff, IMPLEMENTED 2026-12-11, `history/experiments/usb32/`):
+   candidate usb_f_uac2 26735a99 (control build reproduces the installed pair, u_audio
+   unchanged) and `setup-usb-aoip-32 start|rollback|status`, staged on the Pi in
+   `~/usb-16x16-work/gadget-channels32/`. Next: run it (`sudo`, with `usb16x16-dante`
+   stopped), read the device on the Mac as `USB-AoIP 32` (32 in / 32 out, names 1-32,
+   672-byte packets), loop it with a 32-channel `alsaloop`, noise probe at 32 frames,
+   `rollback`. After it: an owner USB half wider than 16 (`kChannels`), the full battery, and
    the 2x decision (high-bandwidth patch or a narrower device there).
 
 ## Pickup — 2026-11-24: phase 3 and the idle-phase owner are ACCEPTED, folded into the tree and merged to `main` (history; the Pi's state in it is superseded by the 2026-12-11 section, its rules still hold).

@@ -1,0 +1,261 @@
+#!/bin/bash
+set -euo pipefail
+
+# Experiment 2026-12-11 (PROJECT_HANDOFF.md, FOUND 2026-12-11, "USB 32 x 32"): the
+# service's gadget setup-usb-aoip (65d26567) at 32 channels each way, under its own
+# configfs name and device name, on the candidate usb_f_uac2 that build-channels32.sh
+# makes (the installed module refuses a mask over 27 channels and names 16). Never
+# installed: run by hand from ~/usb-16x16-work/gadget-channels32/. Nothing persists:
+# the candidate is loaded with insmod and nothing is written under /lib/modules, so
+# `rollback` or a reboot brings the installed module and the service's gadget back.
+#
+# Usage:
+#   sudo ./setup-usb-aoip-32 start [REQ_NUMBER]
+#       Stops usb-16x16.service, swaps usb_f_uac2 for the candidate (u_audio is the
+#       installed one and stays loaded), makes the gadget and waits for the host.
+#       A failure after the swap rolls back by itself. REQ_NUMBER defaults to 4.
+#   sudo ./setup-usb-aoip-32 rollback
+#       Removes the gadget, loads the installed usb_f_uac2 and restarts
+#       usb-16x16.service. It does not start usb16x16-dante.
+#   ./setup-usb-aoip-32 status      read-only, no root
+#
+# What differs from setup-usb-aoip, and why:
+#   * p_chmask / c_chmask 4294967295: 32 channels. The names patch sets
+#     bmChannelConfig to 0, so the mask is only a count.
+#   * Rates 48000,44100 only. The kernel sizes the endpoints for the highest rate
+#     listed: 7 frames x 96 bytes = 672 bytes every 125 us here. With 88200 or 96000
+#     listed 32 channels need 1152 / 1248 bytes, over the 1024-byte packet.
+#   * p_hs_bint / c_hs_bint 1, not 0: when no interval fits, the kernel's automatic
+#     choice writes bInterval 0 into the descriptor. Fixed at 1 it cannot.
+#   * Gadget usb-aoip-32, product `USB-AoIP 32`, serial AUDDEV032, so the Mac holds
+#     it as another device than USB-AoIP and keeps that one's settings.
+#   * The owner cannot open this gadget (its USB half is 16 wide), so start refuses
+#     while a Dante or AES67 service is up, and they stay down through the run.
+
+G=/sys/kernel/config/usb_gadget/usb-aoip-32
+F="$G/functions/uac2.usb0"
+C="$G/configs/c.1"
+LINK="$C/uac2.usb0"
+UDC=1000480000.usb
+RATES=48000,44100
+CHMASK=4294967295
+MARKER=/run/usb-aoip-32
+STAGING=/home/bdimaio/usb-16x16-work/gadget-channels32/build/channels32
+CANDIDATE_DIR=/var/lib/usb16x16-channels32
+EXPECTED_KERNEL=6.18.34+rpt-rpi-2712
+UPDATES=/lib/modules/$EXPECTED_KERNEL/updates/usb-16x16
+CANDIDATE_F_UAC2=26735a99742dd63a7e437aafb40e8b663ff8b09203250bb7a845e5c1287d1183
+CANDIDATE_SRCVERSION=3BD3878F08488A35A1D15BB
+INSTALLED_F_UAC2=505c6ad0bad44f92f5487988d2f192efd9bd7018b7fc60e45e86c90080e20fe2
+INSTALLED_SRCVERSION=3373101B95DBCD81E04F33F
+U_AUDIO_SRCVERSION=681145C2E4636CAF77983DE
+SERVICE_SETUP=/usr/local/sbin/setup-usb-aoip
+SERVICE_SETUP_SHA256=65d26567a29fa22c4d61c79c155004c9faaff99012ae492368d39a998995d585
+# Services that open the gadget PCM or restart the stack; start refuses while any is up.
+HOLDERS="usb16x16-dante.service usb16x16-dante-candidate.service usb16x16-aes67.service usb16x16-apply.service usb16x16-dante-rate.service"
+
+ACTION=${1:-status}
+REQ_NUMBER=${2:-4}
+swapped=0
+
+die() { echo "$1" >&2; exit "${2:-1}"; }
+sha256() { [ -e "$1" ] && sha256sum "$1" | awk '{print $1}' || echo -; }
+f_uac2_loaded() { cat /sys/module/usb_f_uac2/srcversion 2>/dev/null || echo -; }
+u_audio_loaded() { cat /sys/module/u_audio/srcversion 2>/dev/null || echo -; }
+udc_state() { cat "/sys/class/udc/$UDC/state" 2>/dev/null || echo absent; }
+udc_speed() { cat "/sys/class/udc/$UDC/current_speed" 2>/dev/null || echo absent; }
+need_root() { [ "$(id -u)" -eq 0 ] || die "run with sudo" 2; }
+
+# Bound, then the host's enumeration: "configured" at high speed within 20 s.
+wait_configured() {
+	local i
+	for i in $(seq 1 20); do
+		if [[ "$(udc_state)" == configured && "$(udc_speed)" == high-speed ]]; then
+			return 0
+		fi
+		sleep 1
+	done
+	return 1
+}
+
+# The same teardown as setup-usb-aoip, on this gadget's path.
+remove_gadget() {
+	if [[ ! -d "$G" ]]; then
+		return
+	fi
+	if [[ -f "$G/UDC" ]]; then
+		printf '\n' > "$G/UDC" || true
+	fi
+	if [[ -L "$LINK" ]]; then
+		unlink "$LINK"
+	fi
+	if [[ -d "$F" ]]; then
+		rmdir "$F"
+	fi
+	rmdir "$C/strings/0x409" 2>/dev/null || true
+	rmdir "$C" 2>/dev/null || true
+	rmdir "$G/strings/0x409" 2>/dev/null || true
+	rmdir "$G" 2>/dev/null || true
+}
+
+make_gadget() {
+	mkdir -p "$G/strings/0x409"
+	mkdir -p "$C/strings/0x409"
+
+	# Prototype VID/PID only; obtain a production USB VID/PID before shipping.
+	printf '%s\n' 0x1d6b > "$G/idVendor"
+	printf '%s\n' 0x0104 > "$G/idProduct"
+	printf '%s\n' 0x0200 > "$G/bcdUSB"
+	printf '%s\n' 0x0100 > "$G/bcdDevice"
+
+	printf '%s\n' AUDDEV032 > "$G/strings/0x409/serialnumber"
+	printf '%s\n' 'Bryan DiMaio' > "$G/strings/0x409/manufacturer"
+	printf '%s\n' 'USB-AoIP 32' > "$G/strings/0x409/product"
+	printf '%s\n' 'UAC2 Audio' > "$C/strings/0x409/configuration"
+
+	mkdir "$F"
+
+	printf '%s\n' "$CHMASK" > "$F/p_chmask"
+	printf '%s\n' "$RATES" > "$F/p_srate"
+	printf '%s\n' 3 > "$F/p_ssize"
+	printf '%s\n' 1 > "$F/p_hs_bint"
+
+	printf '%s\n' "$CHMASK" > "$F/c_chmask"
+	printf '%s\n' "$RATES" > "$F/c_srate"
+	printf '%s\n' 3 > "$F/c_ssize"
+	printf '%s\n' 1 > "$F/c_hs_bint"
+	printf '%s\n' async > "$F/c_sync"
+
+	printf '%s\n' "$REQ_NUMBER" > "$F/req_number"
+	printf '%s\n' 5 > "$F/fb_max"
+	printf '%s\n' 'USB-AoIP 32' > "$F/function_name"
+	printf '%s\n' 'USB-AoIP 32' > "$F/if_ctrl_name"
+
+	# The kernel keeps what it parsed; everything the sizes depend on must read back.
+	[[ "$(cat "$F/p_srate")" == "$RATES" && "$(cat "$F/c_srate")" == "$RATES" ]] ||
+		die "rate lists read back as p=$(cat "$F/p_srate") c=$(cat "$F/c_srate"), not $RATES"
+	[[ "$(cat "$F/p_chmask")" == "$CHMASK" && "$(cat "$F/c_chmask")" == "$CHMASK" ]] ||
+		die "masks read back as p=$(cat "$F/p_chmask") c=$(cat "$F/c_chmask"), not $CHMASK"
+	[[ "$(cat "$F/p_hs_bint")" == 1 && "$(cat "$F/c_hs_bint")" == 1 ]] ||
+		die "intervals read back as p=$(cat "$F/p_hs_bint") c=$(cat "$F/c_hs_bint"), not 1"
+
+	# The candidate refuses nothing here; the installed module would fail this link
+	# ("unsupported playback channels mask").
+	ln -s "$F" "$LINK"
+	printf '%s\n' "$UDC" > "$G/UDC"
+}
+
+rollback() {
+	set +e
+	remove_gadget
+	[[ -d "$G" ]] && echo "rollback: $G is still there" >&2
+	if [[ "$(f_uac2_loaded)" != "$INSTALLED_SRCVERSION" ]]; then
+		if [[ -d /sys/module/usb_f_uac2 ]]; then
+			systemctl stop usb-16x16.service
+			/usr/sbin/rmmod usb_f_uac2 || echo "rollback: rmmod usb_f_uac2 failed" >&2
+		fi
+		/usr/sbin/modprobe usb_f_uac2
+	fi
+	rm -f "$MARKER"
+	systemctl restart usb-16x16.service
+	local ok=0
+	[[ "$(f_uac2_loaded)" == "$INSTALLED_SRCVERSION" ]] || { echo "rollback: usb_f_uac2 loaded is $(f_uac2_loaded), not the installed $INSTALLED_SRCVERSION; a reboot restores it" >&2; ok=1; }
+	wait_configured || { echo "rollback: usb-16x16.service restarted but UDC is $(udc_state)/$(udc_speed) after 20 s" >&2; ok=1; }
+	echo "service gadget back: usb_f_uac2 $(f_uac2_loaded), UDC $(udc_state)/$(udc_speed), usb-16x16.service $(systemctl is-active usb-16x16.service)"
+	echo "usb16x16-dante is $(systemctl is-active usb16x16-dante); start it with: sudo systemctl start usb16x16-dante"
+	set -e
+	return "$ok"
+}
+
+on_exit() {
+	local status=$?
+	if [[ "$status" -ne 0 && "$swapped" -eq 1 ]]; then
+		echo "start failed after the module swap; rolling back" >&2
+		rollback || true
+	fi
+	exit "$status"
+}
+
+start() {
+	local unit
+	case "$REQ_NUMBER" in
+		''|*[!0-9]*) die "REQ_NUMBER must be an unsigned integer" 2 ;;
+	esac
+	[[ "$(uname -r)" == "$EXPECTED_KERNEL" ]] || die "kernel is $(uname -r), not $EXPECTED_KERNEL" 3
+	for unit in $HOLDERS; do
+		if systemctl is-active --quiet "$unit"; then
+			die "refusing: $unit is active; stop it first (the owner cannot open a 32-channel gadget)"
+		fi
+	done
+	if pgrep -x aes67-daemon >/dev/null || pgrep -x alsaloop >/dev/null; then
+		die "refusing while aes67-daemon or alsaloop runs"
+	fi
+	[[ -e "/sys/class/udc/$UDC" ]] || die "UDC $UDC is not available"
+	[[ ! -d "$G" ]] || die "refusing: $G exists; run rollback first"
+
+	# What rollback returns to must be the known installed set before anything moves.
+	[[ "$(sha256 "$UPDATES/usb_f_uac2.ko")" == "$INSTALLED_F_UAC2" ]] ||
+		die "refusing: $UPDATES/usb_f_uac2.ko is not the installed 505c6ad0" 5
+	[[ "$(sha256 "$SERVICE_SETUP")" == "$SERVICE_SETUP_SHA256" ]] ||
+		die "refusing: $SERVICE_SETUP is not 65d26567" 5
+	[[ "$(u_audio_loaded)/$(f_uac2_loaded)" == "$U_AUDIO_SRCVERSION/$INSTALLED_SRCVERSION" ]] ||
+		die "refusing: loaded modules are $(u_audio_loaded)/$(f_uac2_loaded), not the installed pair" 5
+
+	# Only a root-owned copy with the pinned hash is loaded.
+	rm -rf "$CANDIDATE_DIR"; install -d -o root -g root -m 755 "$CANDIDATE_DIR"
+	install -o root -g root -m 644 "$STAGING/usb_f_uac2.ko" "$CANDIDATE_DIR/"
+	[[ "$(sha256 "$CANDIDATE_DIR/usb_f_uac2.ko")" == "$CANDIDATE_F_UAC2" ]] ||
+		die "refusing: candidate usb_f_uac2.ko is not 26735a99 (build it with build-channels32.sh)" 4
+
+	trap on_exit EXIT
+	trap 'exit 130' HUP INT TERM
+	swapped=1   # from here on, a failure rolls back
+	systemctl stop usb-16x16.service
+	/usr/sbin/rmmod usb_f_uac2
+	/usr/sbin/insmod "$CANDIDATE_DIR/usb_f_uac2.ko"
+	[[ "$(f_uac2_loaded)" == "$CANDIDATE_SRCVERSION" ]] || die "the candidate did not load: $(f_uac2_loaded)" 10
+
+	make_gadget
+	printf 'rates=%s req_number=%s at=%s\n' "$RATES" "$REQ_NUMBER" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$MARKER"
+	wait_configured || die "gadget bound but UDC is $(udc_state)/$(udc_speed) after 20 s" 11
+	swapped=0
+	echo "USB-AoIP 32 bound: 32 in / 32 out, rates=$(cat "$F/p_srate"), bInterval 1 (672-byte packets expected), req_number=$(cat "$F/req_number"); UDC configured/high-speed"
+	echo "ALSA: $(grep -h -A1 UAC2 /proc/asound/cards | head -1 || true)"
+	echo "back to the service's gadget: sudo $0 rollback"
+}
+
+status() {
+	echo "experiment: $(cat "$MARKER" 2>/dev/null || echo 'not active')"
+	if [[ -d "$F" ]]; then
+		echo "gadget usb-aoip-32: p_chmask=$(cat "$F/p_chmask") c_chmask=$(cat "$F/c_chmask") p_srate=$(cat "$F/p_srate") c_srate=$(cat "$F/c_srate") p_hs_bint=$(cat "$F/p_hs_bint") c_hs_bint=$(cat "$F/c_hs_bint") req_number=$(cat "$F/req_number")"
+	else
+		echo "gadget usb-aoip-32: absent (gadgets: $(ls /sys/kernel/config/usb_gadget 2>/dev/null | tr '\n' ' '))"
+	fi
+	echo "udc=$(udc_state)/$(udc_speed)"
+	case "$(f_uac2_loaded)" in
+		"$CANDIDATE_SRCVERSION") echo "usb_f_uac2 loaded: the 32-channel candidate ($CANDIDATE_SRCVERSION)" ;;
+		"$INSTALLED_SRCVERSION") echo "usb_f_uac2 loaded: the installed one ($INSTALLED_SRCVERSION)" ;;
+		*) echo "usb_f_uac2 loaded: $(f_uac2_loaded) (neither the installed nor the candidate)" ;;
+	esac
+	echo "u_audio loaded: $(u_audio_loaded) (installed $U_AUDIO_SRCVERSION)"
+	echo "candidate build: $(sha256 "$STAGING/usb_f_uac2.ko" | cut -c1-8) (pinned ${CANDIDATE_F_UAC2:0:8})   installed file: $(sha256 "$UPDATES/usb_f_uac2.ko" | cut -c1-8) (pinned ${INSTALLED_F_UAC2:0:8})"
+	echo "usb-16x16.service=$(systemctl is-active usb-16x16.service) $(for u in $HOLDERS; do printf '%s=%s ' "${u%.service}" "$(systemctl is-active "$u")"; done)"
+}
+
+case "$ACTION" in
+	start)
+		need_root
+		start
+		;;
+	rollback)
+		need_root
+		rollback
+		;;
+	status)
+		status
+		;;
+	*)
+		echo "Usage: $0 {start [REQ_NUMBER]|rollback|status}" >&2
+		exit 2
+		;;
+esac

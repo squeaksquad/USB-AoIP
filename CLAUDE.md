@@ -67,6 +67,7 @@ directory, split directories resolve like this:
 - Kernel entry: the `install-*.sh` are in `history/installers/kernel/`; the start-offset patch, build and test and the rate-request experiment patch in `history/experiments/kernel/`; `RATE_REPORT_PLAN.md` in `docs/design/kernel/`.
 - DSP core entry: `artifacts/`, `install-candidate.sh`, `install-live-set.sh`, `live-toggle-push.sh`, the `build-*-candidate.sh`, `AOIP_LOOP_DESIGN.md` and `LIVE_INSTALL_PLAN.md` are in `history/aes67/phase4-bridge/`; `DSP_MODE_DESIGN.md` and `LIVE_COEFFICIENTS_DESIGN.md` in `docs/design/dsp/`.
 - Web control entry: `install-web-control.sh` and `install-apply-early-follow.sh` are in `history/installers/web-control/`.
+- `history/experiments/usb32/` (2026-12-11, built on the Pi, never run): USB 32 x 32 at 44.1 / 48 kHz. `uac2-channels32-6.18.34.patch` (mask limit 27 to 32, names 17-32, on the four installed patches), `build-channels32.sh` (control must reproduce the installed pair) and the hand-run `setup-usb-aoip-32 start|rollback|status` (gadget `usb-aoip-32`, device `USB-AoIP 32`, swaps usb_f_uac2 by `insmod`, nothing persists); staged on the Pi as `~/usb-16x16-work/gadget-channels32/`. The handoff tail says whether it has run.
 - `history/experiments/dsp-service/` (the 2026-09-11 reference-validation tooling) is not in CI: its tests read the evidence bundles and pin old-layout paths.
 
 Bridge and service (what runs on the Pi):
