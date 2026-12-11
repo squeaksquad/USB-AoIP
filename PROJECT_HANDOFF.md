@@ -19122,3 +19122,21 @@ in `docs/NEXT_SESSION_PROMPT.md` (2026-11-24 section). Not in
   - **Touch interaction (`web-ui/app.mjs`):** fixed iOS Safari scroll jump on touch drag release of strip knobs, strip EQ handles, output EQ nodes, and Control Room knobs (skip SVG `.focus()` on touch, anchor-preserving scroll restore in `render()`).
 - *Verification:* 328/328 `node --test web-ui/*.test.mjs`, `install/test-render.sh`, `install/dev-unit/test-access.sh`, headless Chrome checks (1280px, 700px landscape, 390px phone), and byte-exact live serve checks on `http://192.168.1.201:8088` (evidence repo `outputs/` at `31c73e2`).
 - *Owed next (when user finishes Pro Tools mix printing and authorizes sample-rate switching):* 96 kHz full hardware acceptance battery on unified Phase B + D2 owner `22f73f2f`, then optional promotion of `dante/owner/point-of-record/`.
+
+**MEASURED 2026-12-11 03:32–04:16 UTC (96 kHz full hardware acceptance battery on live unified Phase B + D2 owner `22f73f2f`, `RX_CHANNELS=32`, HW PTP timestamps + port-state on `audio-dev`; evidence in `outputs/` commit `8556166`; restored cleanly to 48 kHz + `dante-immersive-with-udh`):**
+- *Rate arbiter 48 → 96 kHz:* `dante-sync` moved `MHLink`, `FF-PULSE-16-DX` (word clock LOCKED), `D2USB-6152f1`, and `USB-AoIP` (`dante-immersive-with-udh@96000.dsp`, `danteRx: 32`, `clock: locked`) cleanly with zero errors.
+- *Part A — Live production preset at 96 kHz (`dante-immersive-with-udh@96000.dsp`, 302 biquads, 32ch Dante RX):*
+  - 32f noise probe (`rx32-96k-udh`): **PASS** (`0.0%` zeros, `0` zero runs).
+  - 2×800 loaded impulses (`rx32-96k-udh-r1..r2`): both runs `667x800` (`median=6.948 ms`, **`spread=0`, `score=1.000`**, `daw_timeline=9.406 ms (903)`, `discontinuities 0/0`).
+  - Owner telemetry: `net_ring_underruns=0`, `capture_faults=0`, `playback_faults=0`, `tx/rx_resyncs=0`, `out_holes=0/0`, `back_holes=0/0`.
+- *Part B — 96 kHz Direct acceptance battery (`RX_CHANNELS=32`, live `usb16x16-dante.service`):*
+  - 32f noise probe (`rx32-96k-direct`): **PASS** (`0.0%` zeros, `0` zero runs, `xrun/lag/error +0`).
+  - 30 s 8ch `bitexact` (`rx32-96k-direct-bitexact-30s-32f`): **PASS** (`8/8` locked at `firstLockFrame=903–904`, `2,879,095–2,879,097` matches/ch, **`0` mismatches, `0` slips, `0` lost locks**).
+  - Live non-identity USB return routing at 96 kHz (zero restarts, `MainPID=3973482` unchanged): swapped (`map 1 0 3 2 …`) `Out2→In1` & `Out1→In2` both `0.25` peak at `667` samples; muted + duplicated (`map - 0 2 3 …`) `Out1→In1` `0.0` (`0` nonzero) & `Out1→In2` `0.25` peak at `667` samples; restored identity (`0..15`) cleanly.
+  - 4×800 loaded impulses (`rx32-96k-direct-r1..r4`): all 4 runs `667x800` (`median=6.948 ms`, **`spread=0`, `score=1.000`**, `daw_timeline=9.406 ms (903)`, `discontinuities 0/0`, `xrun/lag/error +0`).
+  - 600 s soak (`rx32-96k-direct-soak-600s-32f`, `USB16X16_LOOP_CHANNELS=8`, all 16 loaded): **PASS** (`longest zero run max=1`, `peak min=0.1000 max=0.1000`, `discontinuities 0/0`, `xrun/lag/error +0`; cumulative 29 min session `gap_us_max=1047 µs`, `tx/rx_resyncs=0`, `back_holes=0/0`).
+- *Part C — 96 kHz Live Bank A (`monitor` 16ch) + Bank B (`print` 8ch) input strips + 302 biquads + 32ch Dante RX:*
+  - Live un-bypass / re-bypass via `dsp-live.dsp` (`DSPLIVE applied=3 refused=0`, zero restarts): `GR source=usb comp_db=-5.1`, `GR source=dante-print comp_db=-3.0` → re-bypass `0.0`.
+  - Real-time Pi 5 load (65 s loaded continuous run): **`dsp_us_mean=31.5 µs` (`max=69.4 µs`, ~3.2% duty)**, `gap_us_max=1113 µs`, `net_ring_underruns=0`, `tx/rx_resyncs=0`, `discontinuities 0/0`.
+- *Restored to 48 kHz (`dante-immersive-with-udh`):* `dante-sync` returned `MHLink`, `FF-PULSE-16-DX` (word clock LOCKED), `D2USB-6152f1`, and `USB-AoIP` to 48 kHz (`danteRx: 32`, `clock: locked`, HW PTP); post-return 48 kHz 32f noise probe (`rx32-48k-restored`) **PASS** (`0.0%` zeros, `0` zero runs).
+- *Owed next (optional):* promotion of unified owner `22f73f2f` / wrapper `dc0db95a` into `dante/owner/point-of-record/` when ready.
