@@ -19198,3 +19198,14 @@ in `docs/NEXT_SESSION_PROMPT.md` (2026-11-24 section). Not in
 - Not measured: 96 kHz with this owner; `install-dante-tx32.sh` refuses at 96, and a rate move to 96 with TX 32 is untried.
 
 **ACCEPTED 2026-12-11 (operator's word, after the 48 kHz batteries above at TX 16 and TX 32 and their own check of talkback and the Dante outputs matrix): owner `201667ed` with runner `e7e9fcb6`, access bundle web 1.16.0 (`7b0e548d`) / applier 1.16.0 (`1c7f2017`), and `TX_CHANNELS "32"` (Inferno config `d0412fb9`) are the Dante point of record on `audio-dev` at 48 kHz: 368 / `daw_timeline` 520. 96 kHz with this owner is not yet measured. `dante/owner/point-of-record/` and the installer's pins are still 22f73f2f's: promotion is a separate step.**
+
+**MEASURED 2026-12-11 16:29-17:07 UTC (session, 96 kHz battery on owner `201667ed` at `RX_CHANNELS "32"` / `TX_CHANNELS "32"`, 32 frames, far loop eight wide): PASS, 667 / `daw_timeline` 903 on every run, the figures 22f73f2f gave. One thing to note: the first preset impulse run counted 2 / 2 CoreAudio discontinuities. Left at 96 kHz on the preset.**
+
+- Rate move: `dante-sync sync --rate 96000 --interface en7 --allow-band-up` (the Dante network is on `en7`; without `--allow-band-up` it aborts, nothing changed). FF-PULSE-16-DX, D2USB-6152f1 and USB-AoIP (Dante and CoreAudio) changed and verified, the Pulse's word clock locked. On the Pi: owner started at 96000 with `dante-immersive-with-udh@96000.dsp` (shape ef02918a), `prime_drop=96`, `DANTETX ... playback=32`, start check `ok` rate 12016.
+- Preset: `tx32-96k-udh-noise-ch2-32f-20261211T163121Z` zero runs 0; `tx32-96k-udh-r{1,2}-roundtrip-32f-20261211T{163202,163537}Z` both 667 x800, spread 0, score 1.000, `daw_timeline` 903 (9.406 ms, `io_offset` 236 steady). r1: discontinuities in 2 / out 2, with every one of the 800 impulses still at 667; r2: 0 / 0. Not located. The 22f73f2f preset runs at 96 the night before read 0 / 0. (`xrun lines +1 / +3 / +4` are the `NETRING` lines, as at 48.)
+- Direct (`METERS=1`, `RATE=96000`; start check `ok` rate 12014):
+  - `tx32-96k-direct-noise-ch2-32f-20261211T164032Z`: zero runs 0.
+  - `tx32-96k-direct-bitexact-30s-32f-*` (`--loop-channels 8`): pass, all eight locked at frame 903-904, 0 mismatches, 0 slips, 0 lost locks, discontinuities 0 / 0.
+  - `tx32-96k-direct-r{1..4}-roundtrip-32f-20261211T{164146,164521,164856,165231}Z`: all four 667 x800, spread 0, score 1.000, `daw_timeline` 903, discontinuities 0 / 0, endpoint lines +0 / +0 / +0.
+  - `tx32-96k-direct-soak-600s-32f-20261211T165606Z` (`USB16X16_LOOP_CHANNELS=8`): PASS, longest zero run 1, peak 0.1000, discontinuities 0 / 0; `capture_faults=0 playback_faults=0`.
+- Left: the preset form of owner.conf restored at 96 kHz (start check `ok` at 17:07 UTC). Everything on the Dante network is at 96k; `dante-sync sync --rate 48000 --interface en7` returns it.
