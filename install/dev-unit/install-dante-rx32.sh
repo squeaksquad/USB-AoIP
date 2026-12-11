@@ -46,7 +46,7 @@ mark='usb16x16 usb-return v1'
 
 # The wrapper this installs: beside this script in a bundle (service/), or the repository's.
 wrapper_src=$here/service/usb16x16-dante-start-transport
-[ -f "$wrapper_src" ] || wrapper_src=$here/../../dante/service/usb16x16-dante-start-transport
+[ -f "$wrapper_src" ] || wrapper_src=$here/wrapper-dc0db95a/usb16x16-dante-start-transport
 WRAPPER_NEW=dc0db95ab6a6a29453f2b20c1cfd785e2835ca1dac97d1085fdf1ceead648469
 # What it replaces: install-owner-idlephase.sh's WRAPPER_NEW (accepted 2026-11-24).
 WRAPPER_OLD=203c6fa54df5989286a52e52ab3e7ee291d4ef24cdfa48c389172bb895baf99f

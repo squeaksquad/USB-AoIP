@@ -90,7 +90,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse, parse_qs
 
-VERSION = "1.16.0"
+VERSION = "1.17.0"
 
 RUN_DIR = Path(os.environ.get("USB16X16_RUN_DIR", "/run/usb16x16"))
 DAEMON_API = os.environ.get("USB16X16_DAEMON_API", "http://127.0.0.1:8080")
@@ -1818,6 +1818,7 @@ def owner_knows_dante_tx(path: Path | None = None) -> bool:
 # polls it and writes DANTE_RUN_DIR/usb-return.status. Both read here.
 USB_RETURN_FILE = APPLY_STATE / "usb-return"
 USB_RETURN_OUTPUTS = 16
+USB_RETURN_WIDE = 32          # --usb-channels 32: the owner's status says `usb 32`
 USB_RETURN_MAX_RX = 32
 USB_RETURN_STATES = ("default", "applied", "clamped", "invalid")
 
@@ -1840,12 +1841,13 @@ def identity_return() -> list:
     return list(range(USB_RETURN_OUTPUTS))
 
 
-def parse_usb_return_map(text: str | None) -> list | None:
-    """The `map` line of a usb-return file or status: 16 entries, a receive
-    channel (0-based) or None for `-`. None when there is no such line."""
+def parse_usb_return_map(text: str | None, key: str = "map", sizes: tuple = (USB_RETURN_OUTPUTS,)) -> list | None:
+    """The `map` line of a usb-return file or status: 16 entries (or any of
+    `sizes`; a v=2 file's is 32), a receive channel (0-based) or None for `-`.
+    None when there is no such line. `key` reads the status's `high` line."""
     for line in (text or "").splitlines():
         words = line.split()
-        if words[:1] == ["map"] and len(words) == USB_RETURN_OUTPUTS + 1:
+        if words[:1] == [key] and len(words) - 1 in sizes:
             out: list = []
             for word in words[1:]:
                 if word == "-":
@@ -1860,7 +1862,8 @@ def parse_usb_return_map(text: str | None) -> list | None:
 
 def parse_usb_return_status(text: str | None) -> dict | None:
     """The owner's usb-return.status: {state, map, capture, clamped, reason},
-    or None when absent or not the owner's (first line USB_RETURN_LOADER_MARK)."""
+    and with 32 USB channels (`usb 32`) also usb: 32 and high (USB 17-32);
+    None when absent or not the owner's (first line USB_RETURN_LOADER_MARK)."""
     if not text or not text.startswith(USB_RETURN_LOADER_MARK.decode("ascii") + "\n"):
         return None
     fields: dict = {}
@@ -1873,10 +1876,24 @@ def parse_usb_return_status(text: str | None) -> dict | None:
     capture = fields.get("capture", "")
     clamped = fields.get("clamped", "")
     reason = fields.get("reason", "-")
-    return {"state": state, "map": parse_usb_return_map(text),
-            "capture": int(capture) if capture.isdigit() else None,
-            "clamped": int(clamped) if clamped.isdigit() else 0,
-            "reason": "" if reason == "-" else reason[:200]}
+    out = {"state": state, "map": parse_usb_return_map(text),
+           "capture": int(capture) if capture.isdigit() else None,
+           "clamped": int(clamped) if clamped.isdigit() else 0,
+           "reason": "" if reason == "-" else reason[:200]}
+    if fields.get("usb") == "32":
+        out["usb"] = USB_RETURN_WIDE
+        out["high"] = parse_usb_return_map(text, "high")
+    return out
+
+
+def split_wide(mapping: list | None, identity_high: list) -> tuple[list | None, list]:
+    """A file's map as (entries 1-16, entries 17-32): a 32-entry (v=2) map split,
+    a 16-entry (v=1) one with 17-32 all None, no file (None) the identity."""
+    if mapping is None:
+        return None, identity_high
+    if len(mapping) == 32:
+        return mapping[:16], mapping[16:]
+    return mapping, [None] * 16
 
 
 def usb_return_control(dante: bool, apply_available: bool, dante_rx: int) -> dict:
@@ -1889,22 +1906,34 @@ def usb_return_control(dante: bool, apply_available: bool, dante_rx: int) -> dic
     status = parse_usb_return_status(read_text(DANTE_RUN_DIR / "usb-return.status", 4096))
     engine = status is not None or owner_knows_usb_return()
     text = read_text(USB_RETURN_FILE, 4096)
-    mapping = parse_usb_return_map(text) if text is not None else identity_return()
+    mapping = parse_usb_return_map(text, sizes=(USB_RETURN_OUTPUTS, USB_RETURN_WIDE)) if text is not None else None
+    mapping, high = split_wide(mapping, list(range(USB_RETURN_OUTPUTS, USB_RETURN_WIDE)))
+    if text is None:
+        mapping = identity_return()
     reason = ""
     if not engine:
         reason = "The installed audio engine has no USB return selector: the computer hears Dante 1-16."
     elif not apply_available:
         reason = "Apply is not available on this Pi."
-    return {"available": bool(engine and apply_available), "reason": reason,
-            "map": mapping if mapping is not None else identity_return(), "danteRx": dante_rx,
-            "status": status, "endpoint": "/api/apply/usb-return"}
+    out = {"available": bool(engine and apply_available), "reason": reason,
+           "map": mapping if mapping is not None else identity_return(), "danteRx": dante_rx,
+           "status": status, "endpoint": "/api/apply/usb-return"}
+    if status is not None and status.get("usb") == USB_RETURN_WIDE:
+        # 32 USB channels: `map` stays USB 1-16, as a 16-channel page reads it.
+        out["usb"] = USB_RETURN_WIDE
+        out["high"] = high
+    return out
 
 
-def usb_return_from_body(value, dante_rx: int):
-    """A page's map: 16 entries, each null or a receive channel 0 .. dante_rx-1
-    (duplicates allowed). Returns the list, or a string saying what is wrong."""
-    if not isinstance(value, list) or len(value) != USB_RETURN_OUTPUTS:
-        return f"map must be a list of {USB_RETURN_OUTPUTS} entries"
+def usb_return_from_body(value, dante_rx: int, usb: int = USB_RETURN_OUTPUTS):
+    """A page's map: 16 entries (or 32 when the device has `usb` 32 channels),
+    each null or a receive channel 0 .. dante_rx-1 (duplicates allowed).
+    Returns the list, or a string saying what is wrong."""
+    if isinstance(value, list) and len(value) == USB_RETURN_WIDE and usb != USB_RETURN_WIDE:
+        return f"map has {USB_RETURN_WIDE} entries and this device has {USB_RETURN_OUTPUTS} USB channels"
+    if not isinstance(value, list) or len(value) not in (USB_RETURN_OUTPUTS, usb):
+        return (f"map must be a list of {USB_RETURN_OUTPUTS} entries" if usb != USB_RETURN_WIDE
+                else f"map must be a list of {USB_RETURN_OUTPUTS} or {USB_RETURN_WIDE} entries")
     out = []
     for n, entry in enumerate(value):
         if entry is None:
@@ -1922,6 +1951,7 @@ def usb_return_from_body(value, dante_rx: int):
 # it and writes DANTE_RUN_DIR/dante-tx.status. Both read here.
 DANTE_TX_FILE = APPLY_STATE / "dante-tx"
 DANTE_TX_INPUTS = 16
+DANTE_TX_SOURCES_WIDE = 32    # --usb-channels 32: the 16 outputs and USB 17-32 direct
 DANTE_TX_MAX_TX = 32
 DANTE_TX_STATES = ("default", "applied", "clamped", "invalid")
 
@@ -1930,12 +1960,13 @@ def identity_dante_tx() -> list:
     return list(range(DANTE_TX_INPUTS))
 
 
-def parse_dante_tx_map(text: str | None) -> list | None:
-    """The `map` line of a dante-tx file or status: 16 entries, unique transmit
-    channels (0-based) or None for `-`. None when absent or invalid."""
+def parse_dante_tx_map(text: str | None, key: str = "map", sizes: tuple = (DANTE_TX_INPUTS,)) -> list | None:
+    """The `map` line of a dante-tx file or status: 16 entries (or any of
+    `sizes`; a v=2 file's is 32), unique transmit channels (0-based) or None
+    for `-`. None when absent or invalid. `key` reads the status's `direct` line."""
     for line in (text or "").splitlines():
         words = line.split()
-        if words[:1] == ["map"] and len(words) == DANTE_TX_INPUTS + 1:
+        if words[:1] == [key] and len(words) - 1 in sizes:
             out: list = []
             seen: set[int] = set()
             for word in words[1:]:
@@ -1955,7 +1986,8 @@ def parse_dante_tx_map(text: str | None) -> list | None:
 
 def parse_dante_tx_status(text: str | None) -> dict | None:
     """The owner's dante-tx.status: {state, map, playback, clamped, reason},
-    or None when absent or not the owner's (first line DANTE_TX_LOADER_MARK)."""
+    and with 32 USB channels (`usb 32`) also usb: 32 and direct (sources 17-32);
+    None when absent or not the owner's (first line DANTE_TX_LOADER_MARK)."""
     if not text or not text.startswith(DANTE_TX_LOADER_MARK.decode("ascii") + "\n"):
         return None
     fields: dict = {}
@@ -1968,10 +2000,14 @@ def parse_dante_tx_status(text: str | None) -> dict | None:
     playback = fields.get("playback", "")
     clamped = fields.get("clamped", "")
     reason = fields.get("reason", "-")
-    return {"state": state, "map": parse_dante_tx_map(text),
-            "playback": int(playback) if playback.isdigit() else None,
-            "clamped": int(clamped) if clamped.isdigit() else 0,
-            "reason": "" if reason == "-" else reason[:200]}
+    out = {"state": state, "map": parse_dante_tx_map(text),
+           "playback": int(playback) if playback.isdigit() else None,
+           "clamped": int(clamped) if clamped.isdigit() else 0,
+           "reason": "" if reason == "-" else reason[:200]}
+    if fields.get("usb") == "32":
+        out["usb"] = DANTE_TX_SOURCES_WIDE
+        out["direct"] = parse_dante_tx_map(text, "direct")
+    return out
 
 
 def dante_tx_control(dante: bool, apply_available: bool, dante_tx: int) -> dict:
@@ -1984,22 +2020,35 @@ def dante_tx_control(dante: bool, apply_available: bool, dante_tx: int) -> dict:
     status = parse_dante_tx_status(read_text(DANTE_RUN_DIR / "dante-tx.status", 4096))
     engine = status is not None or owner_knows_dante_tx()
     text = read_text(DANTE_TX_FILE, 4096)
-    mapping = parse_dante_tx_map(text) if text is not None else identity_dante_tx()
+    mapping = parse_dante_tx_map(text, sizes=(DANTE_TX_INPUTS, DANTE_TX_SOURCES_WIDE)) if text is not None else None
+    mapping, direct = split_wide(mapping, list(range(DANTE_TX_INPUTS, DANTE_TX_SOURCES_WIDE)))
+    if text is None:
+        mapping = identity_dante_tx()
     reason = ""
     if not engine:
         reason = "The installed audio engine has no Dante TX map: outputs go to Dante 1-16."
     elif not apply_available:
         reason = "Apply is not available on this Pi."
-    return {"available": bool(engine and apply_available), "reason": reason,
-            "map": mapping if mapping is not None else identity_dante_tx(), "danteTx": dante_tx,
-            "status": status, "endpoint": "/api/apply/dante-tx"}
+    out = {"available": bool(engine and apply_available), "reason": reason,
+           "map": mapping if mapping is not None else identity_dante_tx(), "danteTx": dante_tx,
+           "status": status, "endpoint": "/api/apply/dante-tx"}
+    if status is not None and status.get("usb") == DANTE_TX_SOURCES_WIDE:
+        # 32 USB channels: `map` stays sources 1-16, as a 16-channel page reads it.
+        out["usb"] = DANTE_TX_SOURCES_WIDE
+        out["direct"] = direct
+    return out
 
 
-def dante_tx_from_body(value, dante_tx: int):
-    """A page's map: 16 entries, each null or a unique transmit channel
-    0 .. dante_tx-1. Returns the list, or a string saying what is wrong."""
-    if not isinstance(value, list) or len(value) != DANTE_TX_INPUTS:
-        return f"map must be a list of {DANTE_TX_INPUTS} entries"
+def dante_tx_from_body(value, dante_tx: int, usb: int = DANTE_TX_INPUTS):
+    """A page's map: 16 entries (or 32 when the device has `usb` 32 channels:
+    17-32 are USB 17-32 direct), each null or a transmit channel 0 .. dante_tx-1
+    used at most once across all of them. Returns the list, or a string saying
+    what is wrong."""
+    if isinstance(value, list) and len(value) == DANTE_TX_SOURCES_WIDE and usb != DANTE_TX_SOURCES_WIDE:
+        return f"map has {DANTE_TX_SOURCES_WIDE} entries and this device has {DANTE_TX_INPUTS} USB channels"
+    if not isinstance(value, list) or len(value) not in (DANTE_TX_INPUTS, usb):
+        return (f"map must be a list of {DANTE_TX_INPUTS} entries" if usb != DANTE_TX_SOURCES_WIDE
+                else f"map must be a list of {DANTE_TX_INPUTS} or {DANTE_TX_SOURCES_WIDE} entries")
     out = []
     seen: set[int] = set()
     for n, entry in enumerate(value):
@@ -4808,7 +4857,8 @@ class Handler(BaseHTTPRequestHandler):
             if stack() != "dante":
                 self.send_error_json(HTTPStatus.CONFLICT, "This stack has no Dante receive side")
                 return
-            mapping = usb_return_from_body(body["usbReturn"], int(((snapshot.get("device") or {}).get("danteRx")) or 16))
+            mapping = usb_return_from_body(body["usbReturn"], int(((snapshot.get("device") or {}).get("danteRx")) or 16),
+                                           int(((snapshot.get("control") or {}).get("usbReturn") or {}).get("usb") or 16))
             if isinstance(mapping, str):
                 self.send_error_json(HTTPStatus.BAD_REQUEST, f"usbReturn: {mapping}")
                 return
@@ -4817,7 +4867,8 @@ class Handler(BaseHTTPRequestHandler):
             if stack() != "dante":
                 self.send_error_json(HTTPStatus.CONFLICT, "This stack has no Dante transmit side")
                 return
-            mapping = dante_tx_from_body(body["danteTx"], int(((snapshot.get("device") or {}).get("danteTx")) or 16))
+            mapping = dante_tx_from_body(body["danteTx"], int(((snapshot.get("device") or {}).get("danteTx")) or 16),
+                                         int(((snapshot.get("control") or {}).get("danteTx") or {}).get("usb") or 16))
             if isinstance(mapping, str):
                 self.send_error_json(HTTPStatus.BAD_REQUEST, f"danteTx: {mapping}")
                 return
@@ -5319,7 +5370,8 @@ class Handler(BaseHTTPRequestHandler):
                                             "The endpoint follows them within a moment.", extra)
 
     def api_apply_usb_return(self) -> None:
-        """The host's return selector (Milestone D2): {"map": [16 x null or 0..danteRx-1]}.
+        """The host's return selector (Milestone D2): {"map": [16 x null or 0..danteRx-1]},
+        or 32 entries when control.usbReturn.usb is 32.
         Operator only (not on the open-monitor allowlist). No restart: the
         applier writes root's file and the owner follows it."""
         body = self.small_body()
@@ -5336,7 +5388,7 @@ class Handler(BaseHTTPRequestHandler):
         if not control.get("available"):
             self.send_error_json(HTTPStatus.CONFLICT, control.get("reason") or "The USB return cannot be changed on this Pi")
             return
-        mapping = usb_return_from_body(body.get("map"), int(control.get("danteRx") or 16))
+        mapping = usb_return_from_body(body.get("map"), int(control.get("danteRx") or 16), int(control.get("usb") or 16))
         if isinstance(mapping, str):
             self.send_error_json(HTTPStatus.BAD_REQUEST, mapping)
             return
@@ -5344,7 +5396,8 @@ class Handler(BaseHTTPRequestHandler):
                                         "The endpoint follows it within a moment.", {"map": mapping})
 
     def api_apply_dante_tx(self) -> None:
-        """Dante TX channel map: {"map": [16 x null or unique 0..danteTx-1]}.
+        """Dante TX channel map: {"map": [16 x null or unique 0..danteTx-1]}, or 32
+        entries (17-32: USB 17-32 direct) when control.danteTx.usb is 32.
         Operator only (not on the open-monitor allowlist). No restart: the
         applier writes root's file and the owner follows it."""
         body = self.small_body()
@@ -5361,7 +5414,7 @@ class Handler(BaseHTTPRequestHandler):
         if not control.get("available"):
             self.send_error_json(HTTPStatus.CONFLICT, control.get("reason") or "The Dante TX map cannot be changed on this Pi")
             return
-        mapping = dante_tx_from_body(body.get("map"), int(control.get("danteTx") or 16))
+        mapping = dante_tx_from_body(body.get("map"), int(control.get("danteTx") or 16), int(control.get("usb") or 16))
         if isinstance(mapping, str):
             self.send_error_json(HTTPStatus.BAD_REQUEST, mapping)
             return

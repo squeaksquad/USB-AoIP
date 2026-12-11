@@ -159,6 +159,15 @@ is on, by the web service and again by the applier; unlocking is a
 `monitor-limits` request like any other. The web service offers both on the
 Dante stack only, the one whose engine reads the file.
 
+**The USB return and the Dante TX map are root's files, not commands.**
+`usb-return` and `dante-tx` write one map each (16 entries, or 32 on a
+device whose owner says `usb 32`) into root's state directory, 0644; the
+owner polls them, so nothing restarts. The applier checks every entry (a
+channel the Inferno config has, a transmit channel at most once) and that
+the installed owner reads the file it writes (applier 1.17.0: a 32-entry
+map needs the owner's `v=2` header). Both are operator requests, not on
+the open-monitor allowlist.
+
 ## The monitor path
 
 The monitor block (volume, dim, mute, solo, the speaker set, fold-downs)

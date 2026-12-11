@@ -33,6 +33,7 @@ import { esc, parseNumber, parseSend, msText, dbText } from './ui.mjs';
 import { statusView } from './view-status.mjs';
 import { outputsView, eqView, BAND_COLORS } from './view-outputs.mjs';
 import { routingView, crosspoint } from './view-routing.mjs';
+import { deviceReturnHigh, deviceTxDirect, composeReturn, composeTx, setReturnHigh, setTxDirect } from './usb-wide.mjs';
 import { setsView } from './view-sets.mjs';
 import { bassView } from './view-bass.mjs';
 import { chooserView } from './view-chooser.mjs';
@@ -246,22 +247,36 @@ function markDraft() { editedSinceLoad = true; liveAnsweredForeign = null; sched
 // quick edit-and-revert before /api/health catches up is never dropped.
 let usbReturnTimer = null;
 let lastUsbReturnSent = null;
+// USB 32 x 32 (usb-wide.mjs): USB 17-32 are the device's, not the preset's. An
+// edit to them is held here until health shows it; null on a 16-channel device.
+let returnHighEdit = null;
+let txDirectEdit = null;
+const returnHighNow = () => (deviceReturnHigh(health) ? returnHighEdit ?? deviceReturnHigh(health) : null);
+const txDirectNow = () => (deviceTxDirect(health) ? txDirectEdit ?? deviceTxDirect(health) : null);
+function settleWideEdits() {
+  if (returnHighEdit && JSON.stringify(returnHighEdit) === JSON.stringify(deviceReturnHigh(health))) returnHighEdit = null;
+  if (txDirectEdit && JSON.stringify(txDirectEdit) === JSON.stringify(deviceTxDirect(health))) txDirectEdit = null;
+}
 function scheduleUsbReturn() {
   if (usbReturnTimer !== null) { clearTimeout(usbReturnTimer); usbReturnTimer = null; }
   if (!health || !operatorRole(role) || !usbReturnEngine(health)) return;
   usbReturnTimer = setTimeout(async () => {
     usbReturnTimer = null;
     if (!health || !operatorRole(role) || !usbReturnEngine(health)) return;
-    if (gate(liveState(health, null)).state !== 'live' || danteRxProblem(config, health)) return;
+    const high = returnHighNow();
+    const live = gate(liveState(health, null)).state === 'live' && !danteRxProblem(config, health);
+    // USB 17-32 go to the device whatever the editor holds: with the map it runs.
+    if (!live && !(high && returnHighEdit)) return;
     // Entries beyond what the device receives are silent there; send them as off.
     const rx = deviceIo(health)?.danteRx ?? 16;
-    const map = usbReturnOf(config.io).map(v => v === null || v >= rx ? null : v);
+    const map = composeReturn(live ? usbReturnOf(config.io) : deviceUsbReturn(health) || usbReturnOf(null), high, rx);
     const key = JSON.stringify(map);
-    const baselineKey = lastUsbReturnSent ?? JSON.stringify(deviceUsbReturn(health));
+    const deviceMap = deviceUsbReturn(health), deviceHigh = deviceReturnHigh(health);
+    const baselineKey = lastUsbReturnSent ?? JSON.stringify(deviceMap && deviceHigh ? [...deviceMap, ...deviceHigh] : deviceMap);
     if (key === baselineKey) return;
     lastUsbReturnSent = key;
     try { await requestUsbReturn(map); }
-    catch (e) { lastUsbReturnSent = null; toast(`The USB return was not changed: ${e.message}`); }
+    catch (e) { lastUsbReturnSent = null; returnHighEdit = null; toast(`The USB return was not changed: ${e.message}`); render(); }
   }, LIVE_DEBOUNCE_MS);
 }
 
@@ -273,17 +288,25 @@ function scheduleDanteTx() {
   danteTxTimer = setTimeout(async () => {
     danteTxTimer = null;
     if (!health || !operatorRole(role) || !danteTxEngine(health)) return;
-    if (gate(liveState(health, null)).state !== 'live' || danteTxProblem(config, health)) return;
+    const direct = txDirectNow();
+    const live = gate(liveState(health, null)).state === 'live' && !danteTxProblem(config, health);
+    if (!live && !(direct && txDirectEdit)) return;
     const tx = deviceIo(health)?.danteTx ?? 16;
-    const map = danteOutOf(config.io).map(v => v === null || v >= tx ? null : v);
+    const map = composeTx(live ? danteOutOf(config.io) : deviceDanteTx(health) || identityDanteOut(), direct, tx);
     const key = JSON.stringify(map);
-    const baselineKey = lastDanteTxSent ?? JSON.stringify(deviceDanteTx(health));
+    const deviceMap = deviceDanteTx(health), deviceDirect = deviceTxDirect(health);
+    const baselineKey = lastDanteTxSent ?? JSON.stringify(deviceMap && deviceDirect ? [...deviceMap, ...deviceDirect] : deviceMap);
     if (key === baselineKey) return;
     lastDanteTxSent = key;
     try { await requestDanteTx(map); }
-    catch (e) { lastDanteTxSent = null; toast(`The Dante outputs map was not changed: ${e.message}`); }
+    catch (e) { lastDanteTxSent = null; txDirectEdit = null; toast(`The Dante outputs map was not changed: ${e.message}`); render(); }
   }, LIVE_DEBOUNCE_MS);
 }
+
+// A preset's maps as it is applied: on a 32-channel device with USB 17-32 as
+// they are, so the switch does not silence them; the preset's 16 otherwise.
+const presetReturnMap = io => (returnHighNow() ? composeReturn(usbReturnOf(io), returnHighNow()) : usbReturnOf(io));
+const presetTxMap = io => (txDirectNow() ? composeTx(danteOutOf(io), txDirectNow()) : danteOutOf(io));
 
 function liveDanteTxMap() {
   if (gate(liveState(health, null))?.state === 'live' && !danteTxProblem(config, health)) return danteOutOf(config.io);
@@ -453,7 +476,7 @@ async function applyDraft({saveAs = false} = {}) {
   try {
     // The Dante engine keeps one file per sample rate; the AES67 bridge runs 48 kHz only.
     const others = health?.stack === 'dante' ? await compileOtherRates(config, undefined, {monitor: monitorFlag(), sources: compiled.sourcesSection}) : null;
-    const result = await requestPreset(config.name, compiled.artifact, liveProfile(), undefined, others, usbReturnEngine(health) ? usbReturnOf(config.io) : null, danteTxEngine(health) ? danteOutOf(config.io) : null);
+    const result = await requestPreset(config.name, compiled.artifact, liveProfile(), undefined, others, usbReturnEngine(health) ? presetReturnMap(config.io) : null, danteTxEngine(health) ? presetTxMap(config.io) : null);
     toast(`${result.replacing ? 'Replacing' : 'Installing'} ${name}. ${result.note || ''}`);
     await saveDraft();
     began();
@@ -545,7 +568,7 @@ async function runPreset(kind, name) {
   try {
     if (compiled) {
       const others = health?.stack === 'dante' ? await compileOtherRates(document, undefined, {monitor: monitorFlag(), sources: compiled.sourcesSection}) : null;
-      await requestPreset(name, compiled.artifact, liveProfile(), undefined, others, usbReturnEngine(health) ? usbReturnOf(document.io) : null, danteTxEngine(health) ? danteOutOf(document.io) : null);
+      await requestPreset(name, compiled.artifact, liveProfile(), undefined, others, usbReturnEngine(health) ? presetReturnMap(document.io) : null, danteTxEngine(health) ? presetTxMap(document.io) : null);
     } else await requestProfile(target, liveProfile());
     // With nothing unsaved in the editor, show what is about to run.
     if (row?.stored && !changes() && !fresh) { try { adopt(validateConfig(parsePreset(JSON.stringify(presetStore.cache[name]))), {from: name}); } catch { /* the list still runs it */ } }
@@ -820,7 +843,8 @@ function viewState() {
     addSet, addSetLayouts: addSet ? addSetLayouts() : [], mainSubs, setsSwitchable: !health || monitorFlag(),
     sourcesEngine: health ? sourcesFlag() : null,
     stripsEngine: health ? stripsFlag() : null,
-    usbReturnEngine: health ? usbReturnEngine(health) : null, danteTxEngine: health ? danteTxEngine(health) : null, deviceIo: deviceIo(health), danteRxProblem: danteRxProblem(config, health), danteTxProblem: danteTxProblem(config, health),
+    usbReturnEngine: health ? usbReturnEngine(health) : null, danteTxEngine: health ? danteTxEngine(health) : null, deviceIo: deviceIo(health),
+    returnHigh: returnHighNow(), txDirect: txDirectNow(), danteRxProblem: danteRxProblem(config, health), danteTxProblem: danteTxProblem(config, health),
     openStrip, stripBand,
     sourceChanges: sourceChanges(baseline, config, {engine: (!health || sourcesFlag()) && effectiveLive()?.state !== 'needs-apply', stripsEngine: !health || stripsFlag()}),
     chooserNotes: chooser?.mode === 'layout' ? chooserNotes(chooser.layoutId) : [],
@@ -2280,6 +2304,18 @@ function act(name, v, i) {
     case 'usb-return-cell': { const [row, col] = v.split(',').map(Number); const current = usbReturnOf(c.io)[row]; edit(d => setUsbReturn(d, row, current === col ? null : col)); return; }
     case 'dante-out-reset': edit(d => resetDanteOut(d)); return;
     case 'dante-out-cell': { const [row, col] = v.split(',').map(Number); const current = danteOutOf(c.io)[row]; edit(d => setDanteOut(d, row, current === col ? null : col)); return; }
+    case 'usb-return-high-cell': {
+      const [row, col] = v.split(',').map(Number), high = returnHighNow();
+      if (!high) return;
+      returnHighEdit = setReturnHigh(high, row, high[row] === col ? null : col); render(); scheduleUsbReturn(); return;
+    }
+    case 'dante-direct-cell': {
+      const [row, col] = v.split(',').map(Number), direct = txDirectNow();
+      if (!direct) return;
+      try { txDirectEdit = setTxDirect(direct, danteOutOf(c.io), row, direct[row] === col ? null : col); }
+      catch (e) { toast(e.message); return; }
+      render(); scheduleDanteTx(); return;
+    }
     case 'src-offer': { const [id, busId] = v.split(','); edit(d => { const s = d.sources.find(x => x.id === id); return setSourceOffered(d, id, busId, !(s.offered === null || s.offered.includes(busId))); }); return; }
     case 'src-offer-all': edit(d => { d.sources.find(s => s.id === v).offered = null; }); return;
     case 'src-level-step': { const [id, direction] = v.split(','); const s = c.sources.find(x => x.id === id); if (s) setField('src.levelDb', id, String(Math.max(SOURCE_LIMITS.levelDb[0], Math.min(SOURCE_LIMITS.levelDb[1], Math.round((s.levelDb + Number(direction) * 0.5) * 10) / 10)))); return; }
@@ -2479,6 +2515,7 @@ async function pollHealth() {
     access = null;
     const next = read.health, wasConnected = Boolean(health), before = JSON.stringify(health?.profile);
     health = next;
+    settleWideEdits();
     const wasRole = role;
     role = pageRole(next, role);
     // The monitor role reads no presets and follows no Apply (role.mjs).

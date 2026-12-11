@@ -65,7 +65,7 @@ Pi `status` will find the hash it expects.
 | `/usr/local/libexec/usb16x16-dante/usb16x16-dante-owner` | 201667ed (ACCEPTED 2026-12-11, Dante TX routing + Talkback, monitor v3), built from `main.cpp` bea0188c with `bridge_core.cpp` and `input_strip.cpp` (`dante/owner/point-of-record/`), put on by a one-off script; `install/dev-unit/install-owner-txtalk.sh` is its hash-pinned installer and reads the Pi as installed (status only, kept copies `*.pre-tx-talkback`); 22f73f2f (Phase A + B + D2) earlier that day, bb3cd6ca from 2026-11-24, bc486911 from 2026-11-18, c84e6a36 before | Built on the machine; hash recorded. See question 2 below |
 | `/usr/local/libexec/usb16x16-dante/statime` | e1952224 | Built from `SOURCES.lock`; hash recorded |
 | `/usr/local/lib/usb16x16-dante/alsa-plugins/libasound_module_pcm_inferno.so` | c6b012ae (patches 0001-0005) | Built from `SOURCES.lock` with the five patches; hash recorded |
-| `/usr/local/libexec/usb16x16-dante/usb16x16-dante-start` | dc0db95a (Milestone D2, the Inferno widths; 203c6fa5 before 2026-12-11, df6a1b0b before 2026-11-20) | Same bytes |
+| `/usr/local/libexec/usb16x16-dante/usb16x16-dante-start` | dc0db95a (Milestone D2, the Inferno widths; 203c6fa5 before 2026-12-11, df6a1b0b before 2026-11-20) | 0a1046cb: dc0db95a plus the `USB_CHANNELS` key (2026-12-11); without the key the same command line. dc0db95a is kept as `install/dev-unit/wrapper-dc0db95a/` |
 | `/usr/local/libexec/usb16x16-dante/usb16x16-dante-startcheck` | fccfdd62 | Three lines changed (config keys), defaults identical |
 | `/etc/usb16x16/dante/transport.conf` | 6818176f (add1bc21 before 2026-11-20) | Same bytes; kept if already present |
 | `/etc/usb16x16/dante/owner.conf` | applier-written | Shipped default only if absent |

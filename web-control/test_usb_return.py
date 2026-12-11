@@ -56,9 +56,10 @@ class FormatTests(unittest.TestCase):
             apply.check_usb_return_map([32] + IDENTITY[1:], 32)
 
     def test_the_file_is_what_the_owner_parses(self):
-        """The owner's parser (usb_return.hpp) takes `USB_RETURN v=1` then one `map` of 16."""
+        """The owner's parser (usb_return.hpp) takes `USB_RETURN v=1` (or v=2) then one `map` of 16 (or 32)."""
         header = (REPO / "dante/owner/usb_return.hpp").read_text()
-        self.assertIn('line != "USB_RETURN v=1"', header)
+        self.assertIn('inline constexpr char kHeaderV1[] = "USB_RETURN v=1";', header)
+        self.assertIn("line == kHeaderV1", header)
         self.assertIn('inline constexpr char kMark[] = "usb16x16 usb-return v1";', header)
         self.assertEqual(apply.USB_RETURN_LOADER_MARK, MARK)
 

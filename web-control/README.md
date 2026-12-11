@@ -319,6 +319,30 @@ applier reads and checks that section and refuses it for an owner that
 would not load it. Tests in `test_monitor.py`, `test_monitor_section.py`
 and `test_web.py`.
 
+### USB 32 x 32: the two maps at 32 (2026-12-11, web 1.17.0, applier 1.17.0; not installed)
+
+The host's return selector (`POST /api/apply/usb-return`, kind `usb-return`,
+root's `usb-return`) and the Dante TX map (`POST /api/apply/dante-tx`, kind
+`dante-tx`, root's `dante-tx`) take 16 entries as before. When the owner runs
+`--usb-channels 32` (start wrapper key `USB_CHANNELS=32`) its status files
+(`usb-return.status`, `dante-tx.status`) add `usb 32` and `high` / `direct`
+lines, and then both take 32 entries too: USB 1-32 for the return; for the
+TX map the 16 processed outputs and USB 17-32 sent direct (past the
+processor, not delay-aligned), each transmit channel at most once across all
+32. The applier reads the width from that status, writes a 32-entry map as
+`USB_RETURN v=2` / `DANTE_TX v=2` (the formats in `dante/owner/usb_return.hpp`
+and `dante_tx.hpp`) and only for an owner binary holding that header; a
+16-entry map is still written as v=1 byte for byte (USB 17-32 then silent,
+the direct sources unassigned), so an older page keeps working. A 32-entry map
+for a 16-channel device is refused by both halves. A preset or profile
+request's `usbReturn` / `danteTx` follow the same rules.
+
+Health adds fields only at 32, under `control.usbReturn`: `usb: 32` and
+`high` (16 entries, USB 17-32), and under `control.danteTx`: `usb: 32` and
+`direct` (16 entries, USB 17-32); `map` stays entries 1-16 in both. Each
+`status` adds `usb` and `high` / `direct` the same way. At 16 health is as
+before. Tests in `test_usb32.py`.
+
 ### The clock leader's name (2026-12-10, web 1.13.0)
 
 With a Statime that publishes its port state, `clock` said `following leader

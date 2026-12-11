@@ -20,7 +20,7 @@ config=$repo/dante/config/asound-inferno-owner-usb-aoip-rate882.conf
 
 # --- pins
 before=$fail
-[ "$(pin WRAPPER_NEW "$installer")" = "$(sha "$repo/dante/service/usb16x16-dante-start-transport")" ] || bad "WRAPPER_NEW is not dante/service/usb16x16-dante-start-transport"
+[ "$(pin WRAPPER_NEW "$installer")" = "$(sha "$repo/install/dev-unit/wrapper-dc0db95a/usb16x16-dante-start-transport")" ] || bad "WRAPPER_NEW is not install/dev-unit/wrapper-dc0db95a/usb16x16-dante-start-transport"
 [ "$(pin WRAPPER_OLD "$installer")" = "$(sha "$old_wrapper")" ] || bad "WRAPPER_OLD is not wrapper-203c6fa5"
 [ "$(pin WRAPPER_OLD "$installer")" = "$(pin WRAPPER_NEW "$repo/install/dev-unit/install-owner-idlephase.sh")" ] || bad "WRAPPER_OLD is not the wrapper install-owner-idlephase.sh installs"
 grep -q 'usb16x16 usb-return v1' "$repo/dante/owner/usb_return.hpp" || bad "the owner's marker is not in usb_return.hpp"
@@ -62,7 +62,7 @@ inferno=$root/etc/usb16x16/dante/asound-inferno-owner.conf
 grep -q '^[[:space:]]*RX_CHANNELS "32"$' "$inferno" || bad "install: RX_CHANNELS is not 32"
 grep -q '^[[:space:]]*TX_CHANNELS "16"$' "$inferno" || bad "install: TX_CHANNELS changed"
 [ "$(diff "$config" "$inferno" | grep -c '^[<>]')" = 2 ] || bad "install: the config changed by more than one line"
-cmp -s "$root/usr/local/libexec/usb16x16-dante/usb16x16-dante-start" "$repo/dante/service/usb16x16-dante-start-transport" || bad "install: the start wrapper is not the new one"
+cmp -s "$root/usr/local/libexec/usb16x16-dante/usb16x16-dante-start" "$repo/install/dev-unit/wrapper-dc0db95a/usb16x16-dante-start-transport" || bad "install: the start wrapper is not the new one"
 cmp -s "$inferno.pre-rx32" "$config" || bad "install: the old config was not kept"
 cmp -s "$root/usr/local/libexec/usb16x16-dante/usb16x16-dante-start.pre-rx32" "$old_wrapper" || bad "install: the old wrapper was not kept"
 cmp -s "$root/$state.pre-rx32/subscriptions.toml" "$root/$state/subscriptions.toml" || bad "install: the saved subscriptions were not kept"

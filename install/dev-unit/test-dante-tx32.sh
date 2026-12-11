@@ -15,12 +15,12 @@ sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -c1-6
 pin() { sed -n "s/^$1=\([0-9a-f]*\)\$/\1/p" "$2"; }
 
 installer=$repo/install/dev-unit/install-dante-tx32.sh
-wrapper=$repo/dante/service/usb16x16-dante-start-transport
+wrapper=$repo/install/dev-unit/wrapper-dc0db95a/usb16x16-dante-start-transport
 config=$repo/dante/config/asound-inferno-owner-usb-aoip-rate882.conf
 
 # --- pins
 before=$fail
-[ "$(pin WRAPPER_NEW "$installer")" = "$(sha "$wrapper")" ] || bad "WRAPPER_NEW is not dante/service/usb16x16-dante-start-transport"
+[ "$(pin WRAPPER_NEW "$installer")" = "$(sha "$wrapper")" ] || bad "WRAPPER_NEW is not install/dev-unit/wrapper-dc0db95a/usb16x16-dante-start-transport"
 grep -q 'usb16x16 dante-tx v1' "$repo/dante/owner/dante_tx.hpp" || bad "the owner's marker is not in dante_tx.hpp"
 grep -q "usb16x16 dante-tx v1" "$installer" || bad "the installer does not look for the owner's marker"
 [ $fail = $before ] && ok "pins: wrapper is dc0db95a and owner marker is usb16x16 dante-tx v1"

@@ -192,5 +192,22 @@ if [ "${1:-}" = transport ]; then
   printf '# no widths\n' > "$work/inferno.conf"
   run ""; [ "$out" = "$base" ] || { echo "FAIL: a config without widths: $out"; failures=$((failures + 1)); }
   export USB16X16_DANTE_INFERNO_CONF=/nonexistent/asound-inferno-owner.conf
+  # USB_CHANNELS (2026-12-11): 32 adds --usb-channels 32 after the widths; 16 adds nothing.
+  tr_run $'USB_CHANNELS=16\n' "";                    [ "$out" = "$base" ] || { echo "FAIL: USB_CHANNELS=16: $out"; failures=$((failures + 1)); }
+  tr_run $'USB_CHANNELS=32\n' "";                    [ "$out" = "${base}--usb-channels 32 " ] || { echo "FAIL: USB_CHANNELS=32: $out"; failures=$((failures + 1)); }
+  tr_run $'USB_CHANNELS=32\nIDLE_PHASE=60\n' $'METERS=1\n'
+  [ "$out" = "${base}--idle-phase 60 --meter-file /run/x/meters.txt --usb-channels 32 " ] || { echo "FAIL: USB_CHANNELS=32 with meters: $out"; failures=$((failures + 1)); }
+  export USB16X16_DANTE_INFERNO_CONF=$work/inferno.conf
+  printf '\tRX_CHANNELS "32"\n\tTX_CHANNELS "32"\n' > "$work/inferno.conf"
+  tr_run $'USB_CHANNELS=32\n' "";                    expect "32 after the Dante widths" 0 "--dante-rx-channels 32 --dante-tx-channels 32 --usb-channels 32 "
+  export USB16X16_DANTE_INFERNO_CONF=/nonexistent/asound-inferno-owner.conf
+  cp "$here/transport-idlephase.conf" "$work/transport.conf"; printf 'USB_CHANNELS=32\n' >> "$work/transport.conf"
+  run $'RATE=96000\nMETERS=1\n'; [ "$out" = "${at96_drop96/--capture-drain /--capture-drain --idle-phase 60 }--usb-channels 32 " ] ||
+    { echo "FAIL: transport-idlephase.conf plus USB_CHANNELS=32 at 96: $out"; failures=$((failures + 1)); }
+  tr_run $'USB_CHANNELS=24\n' "";                    expect "USB_CHANNELS 24 refused" 2 "USB_CHANNELS must be 16 or 32"
+  tr_run $'USB_CHANNELS=\n' "";                      expect "an empty USB_CHANNELS refused" 2 "USB_CHANNELS must be 16 or 32"
+  tr_run $'USB_CHANNELS=32; reboot\n' "";            expect "USB_CHANNELS: nothing is executed" 2 "USB_CHANNELS must be"
+  tr_run $'USB_CHANNELS_96000=32\n' "";              expect "USB_CHANNELS is not per rate" 2 "unknown key USB_CHANNELS_96000"
+  tr_run $'USB_CHANNELS=32\n' $'USB_CHANNELS=32\n'; expect "USB_CHANNELS does not belong in owner.conf" 2 "unknown key"
 fi
 if [ "$failures" -eq 0 ]; then echo "test-dante-start: all passed"; else echo "test-dante-start: $failures FAILED"; exit 1; fi

@@ -49,9 +49,10 @@ class FormatTests(unittest.TestCase):
                           "duplicate transmit targets are invalid")
 
     def test_the_file_is_what_the_owner_parses(self):
-        """The owner's parser (dante_tx.hpp) takes `DANTE_TX v=1` then one `map` of 16."""
+        """The owner's parser (dante_tx.hpp) takes `DANTE_TX v=1` (or v=2) then one `map` of 16 (or 32)."""
         header = (REPO / "dante/owner/dante_tx.hpp").read_text()
-        self.assertIn('line != "DANTE_TX v=1"', header)
+        self.assertIn('inline constexpr char kHeaderV1[] = "DANTE_TX v=1";', header)
+        self.assertIn("line == kHeaderV1", header)
         self.assertIn('inline constexpr char kMark[] = "usb16x16 dante-tx v1";', header)
         self.assertEqual(apply.DANTE_TX_LOADER_MARK, MARK)
 

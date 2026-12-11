@@ -47,6 +47,11 @@
 #                      time does not move the next session's prime nearer the lead (2026-11-20,
 #                      PROJECT_HANDOFF.md, FOUND and MEASURED). Needs an owner built with
 #                      dante/owner/idle-phase.patch.
+#   USB_CHANNELS=16|32 32: --usb-channels 32, for a 32 x 32 gadget (USB 17-32 pass through
+#                      to the Dante transmit map, the return selector is 32 wide;
+#                      2026-12-11, DECIDED). 16 or absent: the command line is the one
+#                      before. The gadget's width does not change with the rate, so the key
+#                      has no KEY_<rate> form. Needs an owner built with --usb-channels.
 #
 # Depths in frames for a rate other than 48 kHz (2026-10-31, RATE96_PLAN.md phase 5):
 # every depth is frames, so at 96 kHz each lasts half as long, and 96 runs with all
@@ -55,7 +60,7 @@
 #   RX_SLACK=N  BUFFER=N  TX_LEAD=N  GUARD=N  USB_PERIOD=N  USB_BUFFER=N
 #                      --rx-slack, --buffer, --tx-lead, --guard, --usb-period, --usb-buffer
 #
-# Every key but RATE_REQUESTS may also be written KEY_<rate> (RX_QUEUE_96000=192):
+# Every key but RATE_REQUESTS and USB_CHANNELS may also be written KEY_<rate> (RX_QUEUE_96000=192):
 # it applies only when owner.conf's RATE= is that rate (absent: 48000) and wins over
 # the plain KEY there. An empty KEY_<rate>= leaves the option off at that rate
 # (PRIME_DROP_96000= : no --prime-drop at 96 kHz). The applier moves RATE=; this
@@ -129,6 +134,7 @@ check_transport() {   # key, value, rate the key is for (empty: every rate); ref
 # declare, not printf -v: bash 3.2 (the Mac's, where the test runs) leaves a printf -v of '' unset.
 for k in $transport_keys; do declare "t_$k=" "r_$k=" "has_r_$k=0"; done
 rate_requests=0
+usb_channels=16
 if [ -e "$transport" ]; then
   [ -r "$transport" ] || refuse "$transport cannot be read"
   while IFS= read -r line || [ -n "$line" ]; do
@@ -138,6 +144,9 @@ if [ -e "$transport" ]; then
     value=${BASH_REMATCH[2]}
     if [ "$key" = RATE_REQUESTS ]; then
       [[ $value =~ ^[01]$ ]] || refuse "RATE_REQUESTS must be 0 or 1"; rate_requests=$value; continue
+    fi
+    if [ "$key" = USB_CHANNELS ]; then
+      [[ $value =~ ^(16|32)$ ]] || refuse "USB_CHANNELS must be 16 or 32"; usb_channels=$value; continue
     fi
     for_rate=
     if [[ $key =~ ^(.*)_(44100|48000|88200|96000|176400|192000)$ ]]; then key=${BASH_REMATCH[1]}; for_rate=${BASH_REMATCH[2]}; fi
@@ -190,6 +199,7 @@ arguments=(--seconds 0 --ppm-file "$state_dir/usb16x16-dante-owner.ppm" --log-ev
 [ "$meters" = 1 ] && arguments+=(--meter-file "$run_dir/meters.txt")
 [ "$rx_channels" != 16 ] && arguments+=(--dante-rx-channels "$rx_channels")
 [ "$tx_channels" != 16 ] && arguments+=(--dante-tx-channels "$tx_channels")
+[ "$usb_channels" = 32 ] && arguments+=(--usb-channels 32)
 if [ -n "$preset" ]; then
   [[ $preset == "$dsp_dir"/*.dsp && $preset != *..* && ${preset#"$dsp_dir"/} != */* ]] ||
     refuse "DSP_PRESET must be a .dsp file directly under $dsp_dir"

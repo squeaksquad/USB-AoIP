@@ -81,8 +81,11 @@ pinned() { [ "$(sha "$dev$1" | cut -c1-8)" = "$2" ] || bad "development unit: $1
 # install-owner-idlephase.sh and ACCEPTED 2026-11-24 with the owner bb3cd6ca, was 203c6fa5
 # (kept as install/dev-unit/wrapper-203c6fa5/). Milestone D2 (2026-12-10) adds the Inferno
 # widths, read from the Inferno config; at RX_CHANNELS/TX_CHANNELS 16 its command line is
-# 203c6fa5's, argument for argument (dante/service/test-dante-start.sh transport).
-pinned /usr/local/libexec/usb16x16-dante/usb16x16-dante-start dc0db95a
+# 203c6fa5's, argument for argument (dante/service/test-dante-start.sh transport); that
+# wrapper, dc0db95a, is what the development unit runs (kept as
+# install/dev-unit/wrapper-dc0db95a/). 2026-12-11 adds USB_CHANNELS (--usb-channels 32 for
+# a 32 x 32 gadget); without the key the command line is dc0db95a's.
+pinned /usr/local/libexec/usb16x16-dante/usb16x16-dante-start 0a1046cb
 pinned /etc/usb16x16/dante/transport.conf                     6818176f
 pinned /etc/usb16x16/dante/asound-inferno-owner.conf          85a5256f
 pinned /etc/usb16x16/dante/statime.toml                       11b055df

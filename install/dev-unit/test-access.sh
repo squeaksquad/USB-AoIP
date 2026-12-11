@@ -145,7 +145,7 @@ grep -q 'usb16x16-apply  *earlier bundle (32b13a72)' "$tmp/status.s" || bad "act
 run install > "$tmp/actions.out" 2>&1 || bad "actions: install over web 1.7.2 and applier 1.9.0 failed: $(tail -2 "$tmp/actions.out")"
 [ "$(sha "$root/usr/local/bin/usb16x16-web")" = "$(new_of bin/usb16x16-web)" ] || bad "actions: the web service is not the new one"
 [ "$(sha "$root/usr/local/bin/usb16x16-apply")" = "$(new_of bin/usb16x16-apply)" ] || bad "actions: the applier is not the new one"
-grep -q '^VERSION = "1.16.0"' "$root/usr/local/bin/usb16x16-apply" || bad "actions: the installed applier is not 1.16.0"
+grep -q '^VERSION = "1.17.0"' "$root/usr/local/bin/usb16x16-apply" || bad "actions: the installed applier is not 1.17.0"
 cmp -s "$root$work/web-ui/actions.mjs" "$repo/web-ui/actions.mjs" || bad "actions: actions.mjs is not in the page"
 ( cd "$tmp/bundle/web-ui" && find . -type f ) | while read -r f; do cmp -s "$tmp/bundle/web-ui/$f" "$root$work/web-ui/$f" || exit 1; done || bad "actions: not every page file is the bundle's"
 [ "$(sha "$root/usr/local/bin/usb16x16-web.pre-access" | cut -c1-8)" = 6b98e7cf ] || bad "actions: the kept web service is not the old chain's 6b98e7cf"
@@ -183,7 +183,7 @@ run install > "$tmp/monitor.out" 2>&1 || bad "monitor: install over web 1.8.0 an
 [ "$(sha "$root/usr/local/bin/usb16x16-web")" = "$(new_of bin/usb16x16-web)" ] || bad "monitor: the web service is not the new one"
 [ "$(sha "$root/usr/local/bin/usb16x16-apply")" = "$(new_of bin/usb16x16-apply)" ] || bad "monitor: the applier is not the new one"
 [ "$(sha "$root/etc/systemd/system/usb16x16-web.service")" = "$(new_of units/usb16x16-web.service)" ] || bad "monitor: the web unit is not the new one"
-grep -q '^VERSION = "1.16.0"' "$root/usr/local/bin/usb16x16-apply" || bad "monitor: the installed applier is not 1.16.0"
+grep -q '^VERSION = "1.17.0"' "$root/usr/local/bin/usb16x16-apply" || bad "monitor: the installed applier is not 1.17.0"
 grep -q '^RuntimeDirectory=usb-aoip-monitor$' "$root/etc/systemd/system/usb16x16-web.service" || bad "monitor: the web unit makes no monitor directory"
 ( cd "$tmp/bundle/web-ui" && find . -type f ) | while read -r f; do cmp -s "$tmp/bundle/web-ui/$f" "$root$work/web-ui/$f" || exit 1; done || bad "monitor: not every page file is the bundle's"
 [ "$(sha "$root/usr/local/bin/usb16x16-web.pre-access" | cut -c1-8)" = 6b98e7cf ] || bad "monitor: the kept web service is not the old chain's 6b98e7cf"
@@ -226,8 +226,8 @@ run install > "$tmp/open.out" 2>&1 || bad "open: install over web 1.9.0 failed: 
 grep -q 'already installed' "$tmp/open.out" && bad "open: a newer web service and page were called already installed"
 [ "$(sha "$root/usr/local/bin/usb16x16-web")" = "$(new_of bin/usb16x16-web)" ] || bad "open: the web service is not the new one"
 [ "$(sha "$root/usr/local/bin/usb16x16-apply")" = "$(new_of bin/usb16x16-apply)" ] || bad "open: the applier is not the new one"
-grep -q '^VERSION = "1.16.0"' "$root/usr/local/bin/usb16x16-web" || bad "open: the installed web service is not 1.16.0"
-grep -q '^VERSION = "1.16.0"' "$root/usr/local/bin/usb16x16-apply" || bad "open: the installed applier is not 1.16.0"
+grep -q '^VERSION = "1.17.0"' "$root/usr/local/bin/usb16x16-web" || bad "open: the installed web service is not 1.17.0"
+grep -q '^VERSION = "1.17.0"' "$root/usr/local/bin/usb16x16-apply" || bad "open: the installed applier is not 1.17.0"
 grep -q -- '--open-monitor' "$root/usr/local/bin/usb16x16-web" || bad "open: the installed web service has no --open-monitor"
 [ "$(sha "$root/etc/systemd/system/usb16x16-web.service")" = "$(new_of units/usb16x16-web.service)" ] || bad "open: the web unit is not the new one"
 cmp -s "$root$work/web-ui/role.mjs" "$repo/web-ui/role.mjs" || bad "open: role.mjs is not in the page"
@@ -274,8 +274,8 @@ for pair in "bin/usb16x16-web|/usr/local/bin/usb16x16-web" "bin/usb16x16-apply|/
             "units/usb16x16-apply.service|/etc/systemd/system/usb16x16-apply.service"; do
   [ "$(sha "$root${pair#*|}")" = "$(new_of "${pair%|*}")" ] || bad "units: ${pair#*|} is not the new file"
 done
-grep -q '^VERSION = "1.16.0"' "$root/usr/local/bin/usb16x16-web" || bad "units: the installed web service is not 1.16.0"
-grep -q '^VERSION = "1.16.0"' "$root/usr/local/bin/usb16x16-apply" || bad "units: the installed applier is not 1.16.0"
+grep -q '^VERSION = "1.17.0"' "$root/usr/local/bin/usb16x16-web" || bad "units: the installed web service is not 1.17.0"
+grep -q '^VERSION = "1.17.0"' "$root/usr/local/bin/usb16x16-apply" || bad "units: the installed applier is not 1.17.0"
 grep -q '^PathExistsGlob=/var/spool/usb-aoip/inbox/\*\.request$' "$root/etc/systemd/system/usb16x16-apply.path" || bad "units: the path unit does not watch for requests by glob"
 grep -q '^PathChanged=' "$root/etc/systemd/system/usb16x16-apply.path" && bad "units: the path unit still has PathChanged"
 ( cd "$tmp/bundle/web-ui" && find . -type f ) | while read -r f; do cmp -s "$tmp/bundle/web-ui/$f" "$root$work/web-ui/$f" || exit 1; done || bad "units: not every page file is the bundle's"
@@ -290,12 +290,12 @@ run install > "$tmp/units2.out" 2>&1; grep -q 'already installed' "$tmp/units2.o
 run rollback >/dev/null 2>&1 || bad "units: rollback failed"
 ( cd "$root" && find . -type f | LC_ALL=C sort | grep -Ev '^\./(etc/usb-aoip|var/)' | while read -r f; do printf '%s  %s\n' "$(sha "$f")" "$f"; done ) > "$tmp/after.t"
 diff "$tmp/before.t" "$tmp/after.t" >/dev/null || bad "units: rollback did not return to the old chain's files"
-[ $fail = $before ] && ok "a unit on web 1.11.0, applier 1.12.0 and their three units takes the bundle's web 1.16.0, applier 1.16.0, all three units and the page; kept copies stay the old chain's; rollback goes all the way back"
+[ $fail = $before ] && ok "a unit on web 1.11.0, applier 1.12.0 and their three units takes the bundle's web 1.17.0, applier 1.17.0, all three units and the page; kept copies stay the old chain's; rollback goes all the way back"
 
 # --- the development unit as the optimization bundle left it (installed 2026-12-10): web 1.12.0
 #     (ab05d6ca), applier 1.13.0 (4e5cf861) and the three units, which are the bundle's own, and
 #     its page, all from b814da0. The bundle's web service (the clock leader's name, since
-#     1.13.0), applier (1.16.0, the Control Room's sources) and page are newer: they are
+#     1.13.0), applier (1.17.0, the Control Room's sources) and page are newer: they are
 #     replaced in place, the units are left as they are.
 before=$fail
 fresh_root n
@@ -320,10 +320,10 @@ grep -q 'usb16x16-apply  *earlier bundle (4e5cf861)' "$tmp/status.n" || bad "nam
 run install > "$tmp/name.out" 2>&1 || bad "name: install over web 1.12.0 failed: $(tail -2 "$tmp/name.out")"
 grep -q 'already installed' "$tmp/name.out" && bad "name: a newer web service and page were called already installed"
 [ "$(sha "$root/usr/local/bin/usb16x16-web")" = "$(new_of bin/usb16x16-web)" ] || bad "name: the web service is not the new one"
-grep -q '^VERSION = "1.16.0"' "$root/usr/local/bin/usb16x16-web" || bad "name: the installed web service is not 1.16.0"
+grep -q '^VERSION = "1.17.0"' "$root/usr/local/bin/usb16x16-web" || bad "name: the installed web service is not 1.17.0"
 grep -q 'def resolve_dante_leader_name' "$root/usr/local/bin/usb16x16-web" || bad "name: the installed web service does not look up the leader's name"
 [ "$(sha "$root/usr/local/bin/usb16x16-apply")" = "$(new_of bin/usb16x16-apply)" ] || bad "name: the applier is not the new one"
-grep -q '^VERSION = "1.16.0"' "$root/usr/local/bin/usb16x16-apply" || bad "name: the installed applier is not 1.16.0"
+grep -q '^VERSION = "1.17.0"' "$root/usr/local/bin/usb16x16-apply" || bad "name: the installed applier is not 1.17.0"
 [ "$(cat "$root/etc/systemd/system/usb16x16-web.service" "$root/etc/systemd/system/usb16x16-apply.path" "$root/etc/systemd/system/usb16x16-apply.service" | { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; } | cut -c1-64)" = "$units_before" ] || bad "name: a unit changed"
 ( cd "$tmp/bundle/web-ui" && find . -type f ) | while read -r f; do cmp -s "$tmp/bundle/web-ui/$f" "$root$work/web-ui/$f" || exit 1; done || bad "name: not every page file is the bundle's"
 grep -q leaderName "$root$work/web-ui/backend.mjs" || bad "name: the installed page does not name the leader"
@@ -338,12 +338,12 @@ run install > "$tmp/name2.out" 2>&1; grep -q 'already installed' "$tmp/name2.out
 run rollback >/dev/null 2>&1 || bad "name: rollback failed"
 ( cd "$root" && find . -type f | LC_ALL=C sort | grep -Ev '^\./(etc/usb-aoip|var/)' | while read -r f; do printf '%s  %s\n' "$(sha "$f")" "$f"; done ) > "$tmp/after.n"
 diff "$tmp/before.n" "$tmp/after.n" >/dev/null || bad "name: rollback did not return to the old chain's files"
-[ $fail = $before ] && ok "a unit on web 1.12.0 (ab05d6ca), applier 1.13.0 (4e5cf861) and the bundle's units takes web 1.16.0, applier 1.16.0 and the page; the units stay; kept copies stay the old chain's; rollback goes all the way back"
+[ $fail = $before ] && ok "a unit on web 1.12.0 (ab05d6ca), applier 1.13.0 (4e5cf861) and the bundle's units takes web 1.17.0, applier 1.17.0 and the page; the units stay; kept copies stay the old chain's; rollback goes all the way back"
 
 # --- the development unit as the clock leader's name left it (installed 2026-12-10): web 1.13.0
 #     (c39b2d1c), applier 1.13.0 (4e5cf861), the three units, which are the bundle's own, and its
 #     page, all from a3d4740: what the unit runs before the Control Room's sources. The bundle's
-#     web service and applier (1.16.0: version 2/3 of the monitor, its limits and the artifact's
+#     web service and applier (1.17.0: version 2/3 of the monitor, its limits and the artifact's
 #     section) and page (the Sources tab, the Control Room's grid) are newer: they are replaced
 #     in place, the units are left as they are.
 before=$fail
@@ -370,8 +370,8 @@ run install > "$tmp/sources.out" 2>&1 || bad "sources: install over web 1.13.0 a
 grep -q 'already installed' "$tmp/sources.out" && bad "sources: a newer web service, applier and page were called already installed"
 [ "$(sha "$root/usr/local/bin/usb16x16-web")" = "$(new_of bin/usb16x16-web)" ] || bad "sources: the web service is not the new one"
 [ "$(sha "$root/usr/local/bin/usb16x16-apply")" = "$(new_of bin/usb16x16-apply)" ] || bad "sources: the applier is not the new one"
-grep -q '^VERSION = "1.16.0"' "$root/usr/local/bin/usb16x16-web" || bad "sources: the installed web service is not 1.16.0"
-grep -q '^VERSION = "1.16.0"' "$root/usr/local/bin/usb16x16-apply" || bad "sources: the installed applier is not 1.16.0"
+grep -q '^VERSION = "1.17.0"' "$root/usr/local/bin/usb16x16-web" || bad "sources: the installed web service is not 1.17.0"
+grep -q '^VERSION = "1.17.0"' "$root/usr/local/bin/usb16x16-apply" || bad "sources: the installed applier is not 1.17.0"
 grep -q 'srcTrimDb' "$root/usr/local/bin/usb16x16-web" || bad "sources: the installed web service does not take a source trim"
 grep -q 'srcMaxDb' "$root/usr/local/bin/usb16x16-apply" || bad "sources: the installed applier does not take the source limit"
 for f in sources.mjs view-sources.mjs; do cmp -s "$root$work/web-ui/$f" "$repo/web-ui/$f" || bad "sources: $f is not in the page"; done
@@ -388,10 +388,10 @@ run install > "$tmp/sources2.out" 2>&1; grep -q 'already installed' "$tmp/source
 run rollback >/dev/null 2>&1 || bad "sources: rollback failed"
 ( cd "$root" && find . -type f | LC_ALL=C sort | grep -Ev '^\./(etc/usb-aoip|var/)' | while read -r f; do printf '%s  %s\n' "$(sha "$f")" "$f"; done ) > "$tmp/after.v"
 diff "$tmp/before.v" "$tmp/after.v" >/dev/null || bad "sources: rollback did not return to the old chain's files"
-[ $fail = $before ] && ok "a unit on web 1.13.0 (c39b2d1c), applier 1.13.0 (4e5cf861) and the bundle's units takes web 1.16.0, applier 1.16.0 and the page with the Sources tab; the units stay; kept copies stay the old chain's; rollback goes all the way back"
+[ $fail = $before ] && ok "a unit on web 1.13.0 (c39b2d1c), applier 1.13.0 (4e5cf861) and the bundle's units takes web 1.17.0, applier 1.17.0 and the page with the Sources tab; the units stay; kept copies stay the old chain's; rollback goes all the way back"
 
 # --- a unit on Phase A (web 1.14.0 a4d6372a, applier 1.14.0 63d01044, commit 4bc8e35) upgrades
-#     in place to web 1.16.0, applier 1.16.0 and the page with input DSP strips + budget.mjs.
+#     in place to web 1.17.0, applier 1.17.0 and the page with input DSP strips + budget.mjs.
 before=$fail
 fresh_root w
 run install >/dev/null 2>&1 || bad "strips: the first install failed"
@@ -409,14 +409,14 @@ run status > "$tmp/status.w" 2>&1
 grep -q 'usb16x16-web  *earlier bundle (a4d6372a)' "$tmp/status.w" || bad "strips: status does not call web 1.14.0 an earlier bundle"
 grep -q 'usb16x16-apply  *earlier bundle (63d01044)' "$tmp/status.w" || bad "strips: status does not call applier 1.14.0 an earlier bundle"
 run install > "$tmp/strips.out" 2>&1 || bad "strips: install over web 1.14.0 and applier 1.14.0 failed: $(tail -2 "$tmp/strips.out")"
-grep -q '^VERSION = "1.16.0"' "$root/usr/local/bin/usb16x16-web" || bad "strips: installed web is not 1.16.0"
-grep -q '^VERSION = "1.16.0"' "$root/usr/local/bin/usb16x16-apply" || bad "strips: installed applier is not 1.16.0"
+grep -q '^VERSION = "1.17.0"' "$root/usr/local/bin/usb16x16-web" || bad "strips: installed web is not 1.17.0"
+grep -q '^VERSION = "1.17.0"' "$root/usr/local/bin/usb16x16-apply" || bad "strips: installed applier is not 1.17.0"
 cmp -s "$root$work/web-ui/strip.mjs" "$repo/web-ui/strip.mjs" || bad "strips: strip.mjs is not in the page"
 cmp -s "$root$work/web-ui/compiler/budget.mjs" "$repo/dsp-compiler/budget.mjs" || bad "strips: compiler/budget.mjs is not in the page"
 run rollback >/dev/null 2>&1 || bad "strips: rollback failed"
 ( cd "$root" && find . -type f | LC_ALL=C sort | grep -Ev '^\./(etc/usb-aoip|var/)' | while read -r f; do printf '%s  %s\n' "$(sha "$f")" "$f"; done ) > "$tmp/after.w"
 diff "$tmp/before.w" "$tmp/after.w" >/dev/null || bad "strips: rollback did not return to the old chain's files"
-[ $fail = $before ] && ok "a unit on web 1.14.0 (a4d6372a), applier 1.14.0 (63d01044) takes web 1.16.0, applier 1.16.0, strip.mjs and compiler/budget.mjs; rollback goes all the way back"
+[ $fail = $before ] && ok "a unit on web 1.14.0 (a4d6372a), applier 1.14.0 (63d01044) takes web 1.17.0, applier 1.17.0, strip.mjs and compiler/budget.mjs; rollback goes all the way back"
 
 # --- refusals
 before=$fail

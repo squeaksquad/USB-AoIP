@@ -167,6 +167,16 @@ and written just before the switch, except for the direct profile, which
 leaves the file alone. An artifact whose monitor section reads more Dante
 inputs than RX_CHANNELS is refused.
 
+USB 32 x 32 (2026-12-11, 1.17.0): the device is 32 wide when the owner's
+status (usb-return.status for "usb-return", dante-tx.status for "dante-tx",
+in the endpoint's run directory) has the line `usb 32`. Its "map" may then
+be 32 entries (USB 1-32; for "dante-tx" the 16 processed outputs and USB
+17-32 direct, each transmit channel at most once across all 32), written as
+USB_RETURN v=2 / DANTE_TX v=2, and only for an owner binary holding that
+header. A 16-entry map is still taken there and written as v=1 (USB 17-32
+silent, the direct sources unassigned). On a 16-wide device everything is
+as before and a 32-entry map is refused.
+
 Exit status is 0 when a receipt was written (even for a refused or failed
 request: the outcome is the receipt) or when nothing was pending, 2 for a
 broken environment (including a state directory that fails its checks, or the
@@ -188,7 +198,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "1.16.0"
+VERSION = "1.17.0"
 
 INBOX_DIR = Path(os.environ.get("USB16X16_APPLY_INBOX", "/var/spool/usb-aoip/inbox"))
 STATE_DIR = Path(os.environ.get("USB16X16_APPLY_STATE", "/var/lib/usb16x16-apply"))
@@ -263,11 +273,13 @@ NO_RESTART_KINDS = ("live", "commit", "bundle", "password", *MONITOR_KINDS, *USB
 USB_RETURN_NAME = "usb-return"
 USB_RETURN_STATUS_NAME = "usb-return.status"   # the owner's, in the endpoint's run directory
 USB_RETURN_OUTPUTS = 16
+USB_RETURN_WIDE = 32                           # --usb-channels 32: USB 1-32
 USB_RETURN_MAX_RX = 32
 USB_RETURN_STATUS_MAX = 4096
 DANTE_TX_NAME = "dante-tx"
 DANTE_TX_STATUS_NAME = "dante-tx.status"       # the owner's, in the endpoint's run directory
 DANTE_TX_INPUTS = 16
+DANTE_TX_SOURCES_WIDE = 32                     # --usb-channels 32: the 16 outputs and USB 17-32 direct
 DANTE_TX_MAX_TX = 32
 DANTE_TX_STATUS_MAX = 4096
 MONITOR_LIMITS_NAME = "monitor-limits"
@@ -1700,6 +1712,20 @@ def binary_knows_dante_tx(path: Path) -> bool:
     return binary_holds(path, DANTE_TX_LOADER_MARK)
 
 
+# The 32-entry files' headers (dante/owner/usb_return.hpp and dante_tx.hpp,
+# kHeaderV2): literals in an owner that reads them, and in no earlier one.
+USB_RETURN_V2_MARK = b"USB_RETURN v=2"
+DANTE_TX_V2_MARK = b"DANTE_TX v=2"
+
+
+def status_usb_width(text: str | None, mark: bytes) -> int:
+    """32 when an owner's usb-return.status or dante-tx.status (first line
+    `mark`) has the line `usb 32`; 16 otherwise, also with no status."""
+    if not text or not text.startswith(mark.decode("ascii") + "\n"):
+        return 16
+    return 32 if "usb 32" in text.splitlines() else 16
+
+
 def inferno_widths(text: str | None) -> tuple[int, int]:
     """(RX_CHANNELS, TX_CHANNELS) of an Inferno config, as the start wrapper reads
     them: the last line of each, quoted or not; 16 when absent or unreadable."""
@@ -1714,11 +1740,15 @@ def inferno_widths(text: str | None) -> tuple[int, int]:
     return rx, tx
 
 
-def check_usb_return_map(value, rx_channels: int) -> list:
-    """The page's map: 16 entries, each None (silence) or a receive channel
-    0 .. rx_channels-1. Duplicates are allowed. Returns it as a new list."""
-    if not isinstance(value, list) or len(value) != USB_RETURN_OUTPUTS:
-        raise Refused(f"map must be a list of {USB_RETURN_OUTPUTS} entries")
+def check_usb_return_map(value, rx_channels: int, usb_width: int = USB_RETURN_OUTPUTS) -> list:
+    """The page's map: 16 entries (or 32 when the device is 32 wide), each None
+    (silence) or a receive channel 0 .. rx_channels-1. Duplicates are allowed.
+    Returns it as a new list."""
+    if isinstance(value, list) and len(value) == USB_RETURN_WIDE and usb_width != USB_RETURN_WIDE:
+        raise Refused(f"map has {USB_RETURN_WIDE} entries and this device has {USB_RETURN_OUTPUTS} USB channels")
+    if not isinstance(value, list) or len(value) not in (USB_RETURN_OUTPUTS, usb_width):
+        raise Refused(f"map must be a list of {USB_RETURN_OUTPUTS} entries" if usb_width == USB_RETURN_OUTPUTS
+                      else f"map must be a list of {USB_RETURN_OUTPUTS} or {USB_RETURN_WIDE} entries")
     out = []
     for n, entry in enumerate(value):
         if entry is None:
@@ -1731,15 +1761,17 @@ def check_usb_return_map(value, rx_channels: int) -> list:
 
 
 def render_usb_return(mapping: list) -> str:
-    """The file the owner reads (dante/owner/usb_return.hpp)."""
-    return "USB_RETURN v=1\nmap " + " ".join("-" if entry is None else str(entry) for entry in mapping) + "\n"
+    """The file the owner reads (dante/owner/usb_return.hpp): v=1 for 16
+    entries, v=2 for 32."""
+    header = "USB_RETURN v=2" if len(mapping) == USB_RETURN_WIDE else "USB_RETURN v=1"
+    return header + "\nmap " + " ".join("-" if entry is None else str(entry) for entry in mapping) + "\n"
 
 
 def parse_usb_return(text: str) -> list | None:
-    """The map in a usb-return file or status line `map ...`, or None."""
+    """The map in a usb-return file (16 or 32 entries) or status line `map ...`, or None."""
     for line in text.splitlines():
         words = line.split()
-        if words[:1] == ["map"] and len(words) == USB_RETURN_OUTPUTS + 1:
+        if words[:1] == ["map"] and len(words) in (USB_RETURN_OUTPUTS + 1, USB_RETURN_WIDE + 1):
             out = []
             for word in words[1:]:
                 if word == "-":
@@ -1752,11 +1784,16 @@ def parse_usb_return(text: str) -> list | None:
     return None
 
 
-def check_dante_tx_map(value, tx_channels: int) -> list:
-    """The page's map: 16 entries, each None (silence) or a unique transmit
-    channel 0 .. tx_channels-1. Duplicates are refused. Returns it as a new list."""
-    if not isinstance(value, list) or len(value) != DANTE_TX_INPUTS:
-        raise Refused(f"map must be a list of {DANTE_TX_INPUTS} entries")
+def check_dante_tx_map(value, tx_channels: int, usb_width: int = DANTE_TX_INPUTS) -> list:
+    """The page's map: 16 entries (or 32 when the device is 32 wide: sources
+    17-32 are USB 17-32 direct), each None (silence) or a transmit channel
+    0 .. tx_channels-1 used at most once across all of them. Duplicates are
+    refused. Returns it as a new list."""
+    if isinstance(value, list) and len(value) == DANTE_TX_SOURCES_WIDE and usb_width != DANTE_TX_SOURCES_WIDE:
+        raise Refused(f"map has {DANTE_TX_SOURCES_WIDE} entries and this device has {DANTE_TX_INPUTS} USB channels")
+    if not isinstance(value, list) or len(value) not in (DANTE_TX_INPUTS, usb_width):
+        raise Refused(f"map must be a list of {DANTE_TX_INPUTS} entries" if usb_width == DANTE_TX_INPUTS
+                      else f"map must be a list of {DANTE_TX_INPUTS} or {DANTE_TX_SOURCES_WIDE} entries")
     out = []
     seen: set[int] = set()
     for n, entry in enumerate(value):
@@ -1773,15 +1810,17 @@ def check_dante_tx_map(value, tx_channels: int) -> list:
 
 
 def render_dante_tx(mapping: list) -> str:
-    """The file the owner reads (dante/owner/dante_tx.hpp)."""
-    return "DANTE_TX v=1\nmap " + " ".join("-" if entry is None else str(entry) for entry in mapping) + "\n"
+    """The file the owner reads (dante/owner/dante_tx.hpp): v=1 for 16
+    entries, v=2 for 32."""
+    header = "DANTE_TX v=2" if len(mapping) == DANTE_TX_SOURCES_WIDE else "DANTE_TX v=1"
+    return header + "\nmap " + " ".join("-" if entry is None else str(entry) for entry in mapping) + "\n"
 
 
 def parse_dante_tx(text: str) -> list | None:
-    """The map in a dante-tx file or status line `map ...`, or None."""
+    """The map in a dante-tx file (16 or 32 entries) or status line `map ...`, or None."""
     for line in text.splitlines():
         words = line.split()
-        if words[:1] == ["map"] and len(words) == DANTE_TX_INPUTS + 1:
+        if words[:1] == ["map"] and len(words) in (DANTE_TX_INPUTS + 1, DANTE_TX_SOURCES_WIDE + 1):
             out = []
             seen: set[int] = set()
             for word in words[1:]:
@@ -3004,6 +3043,16 @@ class Applier:
     def rx_channels(self) -> int:
         return 16
 
+    def usb_width(self, status_name: str, mark: bytes) -> int:
+        """16 or 32: the USB width the owner's status in this applier's run
+        directory reports (status_usb_width); 16 when there is none or it is
+        not a plain file within its cap."""
+        try:
+            data, _ = read_plain(self.run_dir / status_name, USB_RETURN_STATUS_MAX)
+            return status_usb_width(data.decode("ascii"), mark)
+        except (Missing, Refused, ValueError, OSError):
+            return 16
+
     def dante_tx(self, request: dict) -> dict:
         """Dante TX map: the Dante stack's (DanteApplier)."""
         raise Refused("this stack has no Dante transmit side; the Dante TX map is the Dante owner's")
@@ -3048,12 +3097,14 @@ class Applier:
         if kind in USB_RETURN_KINDS:
             if self.STACK != "dante":
                 raise Refused("this stack has no Dante receive side; the USB return is the Dante owner's")
-            mapping = check_usb_return_map(request.get("map"), self.rx_channels())
+            mapping = check_usb_return_map(request.get("map"), self.rx_channels(),
+                                           self.usb_width(USB_RETURN_STATUS_NAME, USB_RETURN_LOADER_MARK))
             return f"would write {self.state_dir / USB_RETURN_NAME}: map {render_usb_return(mapping).split(chr(10))[1][4:]}"
         if kind in DANTE_TX_KINDS:
             if self.STACK != "dante":
                 raise Refused("this stack has no Dante transmit side; the Dante TX map is the Dante owner's")
-            mapping = check_dante_tx_map(request.get("map"), self.tx_channels())
+            mapping = check_dante_tx_map(request.get("map"), self.tx_channels(),
+                                         self.usb_width(DANTE_TX_STATUS_NAME, DANTE_TX_LOADER_MARK))
             return f"would write {self.state_dir / DANTE_TX_NAME}: map {render_dante_tx(mapping).split(chr(10))[1][4:]}"
         return f"would {kind}"
 
@@ -3313,7 +3364,11 @@ class DanteApplier(Applier):
     def checked_usb_return(self, value) -> list:
         if not binary_knows_usb_return(DANTE_OWNER):
             raise Refused(f"the installed owner ({DANTE_OWNER}) has no USB return selector; update the owner")
-        return check_usb_return_map(value, self.rx_channels())
+        mapping = check_usb_return_map(value, self.rx_channels(),
+                                       self.usb_width(USB_RETURN_STATUS_NAME, USB_RETURN_LOADER_MARK))
+        if len(mapping) == USB_RETURN_WIDE and not binary_holds(DANTE_OWNER, USB_RETURN_V2_MARK):
+            raise Refused(f"the installed owner ({DANTE_OWNER}) reads 16-channel USB return files only; update the owner")
+        return mapping
 
     def write_usb_return(self, mapping: list) -> None:
         path = self.state_dir / USB_RETURN_NAME
@@ -3322,7 +3377,7 @@ class DanteApplier(Applier):
         self.state["usbReturn"] = mapping
 
     def usb_return(self, request: dict) -> dict:
-        """usb-return: the 16-entry map written whole; nothing restarted."""
+        """usb-return: the 16- or 32-entry map written whole; nothing restarted."""
         mapping = self.checked_usb_return(request.get("map"))
         self.state["profile"] = self.live_profile()
         self.step("validating", "usb-return: " + " ".join("-" if e is None else str(e + 1) for e in mapping)
@@ -3342,7 +3397,11 @@ class DanteApplier(Applier):
     def checked_dante_tx(self, value) -> list:
         if not binary_knows_dante_tx(DANTE_OWNER):
             raise Refused(f"the installed owner ({DANTE_OWNER}) has no Dante TX map; update the owner")
-        return check_dante_tx_map(value, self.tx_channels())
+        mapping = check_dante_tx_map(value, self.tx_channels(),
+                                     self.usb_width(DANTE_TX_STATUS_NAME, DANTE_TX_LOADER_MARK))
+        if len(mapping) == DANTE_TX_SOURCES_WIDE and not binary_holds(DANTE_OWNER, DANTE_TX_V2_MARK):
+            raise Refused(f"the installed owner ({DANTE_OWNER}) reads 16-source Dante TX files only; update the owner")
+        return mapping
 
     def write_dante_tx(self, mapping: list) -> None:
         path = self.state_dir / DANTE_TX_NAME
@@ -3351,7 +3410,7 @@ class DanteApplier(Applier):
         self.state["danteTx"] = mapping
 
     def dante_tx(self, request: dict) -> dict:
-        """dante-tx: the 16-entry map written whole; nothing restarted."""
+        """dante-tx: the 16- or 32-entry map written whole; nothing restarted."""
         mapping = self.checked_dante_tx(request.get("map"))
         self.state["profile"] = self.live_profile()
         self.step("validating", "dante-tx: " + " ".join("-" if e is None else str(e + 1) for e in mapping)

@@ -14,7 +14,7 @@ sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -c1-6
 pin() { sed -n "s/^$1=\([0-9a-f]*\)\$/\1/p" "$2"; }
 
 installer=$repo/install/dev-unit/install-owner-txtalk.sh
-start_wrapper=$repo/dante/service/usb16x16-dante-start-transport
+start_wrapper=$repo/install/dev-unit/wrapper-dc0db95a/usb16x16-dante-start-transport
 inferno_src=$repo/dante/config/asound-inferno-owner-usb-aoip-rate882.conf
 
 # --- pins
@@ -23,7 +23,7 @@ before=$fail
 [ "$(pin RUNNER_NEW "$installer")" = e7e9fcb6801764f0fd78654056240f0f4a4c6df1c504c82acfbb9694c439f16b ] || bad "RUNNER_NEW is not e7e9fcb6"
 [ "$(pin OWNER_OLD "$installer")" = "$(pin OWNER_NEW "$repo/install/dev-unit/install-owner-strips.sh")" ] || bad "OWNER_OLD is not install-owner-strips.sh's OWNER_NEW"
 [ "$(pin RUNNER_OLD "$installer")" = "$(pin RUNNER_NEW "$repo/install/dev-unit/install-owner-strips.sh")" ] || bad "RUNNER_OLD is not install-owner-strips.sh's RUNNER_NEW"
-[ "$(pin START_WRAPPER "$installer")" = "$(sha "$start_wrapper")" ] || bad "START_WRAPPER is not dante/service/usb16x16-dante-start-transport"
+[ "$(pin START_WRAPPER "$installer")" = "$(sha "$start_wrapper")" ] || bad "START_WRAPPER is not install/dev-unit/wrapper-dc0db95a/usb16x16-dante-start-transport"
 [ "$(pin START_WRAPPER "$installer")" = "$(pin WRAPPER_NEW "$repo/install/dev-unit/install-dante-rx32.sh")" ] || bad "START_WRAPPER is not install-dante-rx32.sh's WRAPPER_NEW"
 grep -q '^suffix=\.pre-tx-talkback$' "$installer" || bad "the kept copies are not *.pre-tx-talkback"
 [ $fail = $before ] && ok "pins: owner 201667ed, runner e7e9fcb6, replacing strips' 22f73f2f / e3e5900f under wrapper dc0db95a; kept as *.pre-tx-talkback"

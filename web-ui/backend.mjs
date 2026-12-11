@@ -885,9 +885,10 @@ export function deviceUsbReturn(health) {
   return Array.isArray(map) && map.length === USB_RETURN_CHANNELS ? map : null;
 }
 
-/** Send one USB return map: POST /api/apply/usb-return {map}. No restart. */
+/** Send one USB return map: POST /api/apply/usb-return {map}, 16 entries or,
+ *  on a 32-channel device (usb-wide.mjs), 32. No restart. */
 export async function requestUsbReturn(map, fetchImpl = globalThis.fetch) {
-  if (!Array.isArray(map) || map.length !== USB_RETURN_CHANNELS) throw new Error(`The USB return needs ${USB_RETURN_CHANNELS} entries`);
+  if (!Array.isArray(map) || (map.length !== USB_RETURN_CHANNELS && map.length !== 32)) throw new Error(`The USB return needs ${USB_RETURN_CHANNELS} entries (32 on a 32-channel device)`);
   const response = await sendRequest('/api/apply/usb-return', {body: {map}}, fetchImpl);
   const result = await response.json().catch(() => null);
   if (!response.ok || !isObject(result) || result.ok !== true) {
@@ -917,9 +918,10 @@ export function deviceDanteTx(health) {
   return Array.isArray(map) && map.length === DANTE_TX_CHANNELS ? map : null;
 }
 
-/** Send one Dante TX map: POST /api/apply/dante-tx {map}. No restart. */
+/** Send one Dante TX map: POST /api/apply/dante-tx {map}, 16 entries or, on a
+ *  32-channel device (usb-wide.mjs), 32 (17-32: USB 17-32 direct). No restart. */
 export async function requestDanteTx(map, fetchImpl = globalThis.fetch) {
-  if (!Array.isArray(map) || map.length !== DANTE_TX_CHANNELS) throw new Error(`The Dante outputs map needs ${DANTE_TX_CHANNELS} entries`);
+  if (!Array.isArray(map) || (map.length !== DANTE_TX_CHANNELS && map.length !== 32)) throw new Error(`The Dante outputs map needs ${DANTE_TX_CHANNELS} entries (32 on a 32-channel device)`);
   const response = await sendRequest('/api/apply/dante-tx', {body: {map}}, fetchImpl);
   const result = await response.json().catch(() => null);
   if (!response.ok || !isObject(result) || result.ok !== true) {

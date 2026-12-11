@@ -36,7 +36,16 @@ Three tabs.
   - *Routing*: computer channels across, outputs down. A speaker's feed, a
     bass send to a subwoofer, a headphone feed or mix. Click an output's
     name to move it to another channel or change its job; click a computer
-    channel to name it.
+    channel to name it. Under it, *Dante outputs* (which Dante transmit
+    channel each output is sent on) and *To the computer* (which Dante
+    receive channel each USB input records). On a 32-channel device
+    (health's `control.usbReturn.usb` / `control.danteTx.usb` 32) both draw
+    USB 17-32 too: sixteen more return rows, and USB 17-32 as direct
+    sources in the TX matrix, with a note that they bypass the processor and
+    are not delay-aligned. USB 17-32 are the device's patch, not the
+    preset's (the model stays sixteen wide): `usb-wide.mjs` holds them
+    beside the draft and sends one 32-entry map, so applying a preset never
+    silences them. At 16 the views are what they were.
   - *Speakers & headphones*: the speaker set and the headphones, add or
     remove headphones, what they are fed from.
   - *Bass management*: redirection on or off, a crossover for all speakers,
