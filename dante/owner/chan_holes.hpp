@@ -42,13 +42,14 @@ struct ChanHoles {
     static constexpr std::uint32_t kMinFrames = 16;
     static constexpr std::uint32_t kMaxFrames = 4800;
     unsigned channels{0};             // 0: off
+    std::size_t stride{Channels};     // channels a frame in the blocks observed (32 for a 32-wide return)
     std::uint64_t frames{0};
     std::array<std::uint32_t, Channels> run{};
     std::array<bool, Channels> heard{};   // a run counts only after signal on that channel
 
     void observe(const std::int32_t* block, long count, ChanHoleTrace& trace) noexcept {
         for (long f = 0; f < count; ++f, ++frames) {
-            const std::int32_t* samples = block + static_cast<std::size_t>(f) * Channels;
+            const std::int32_t* samples = block + static_cast<std::size_t>(f) * stride;
             for (unsigned c = 0; c < channels; ++c) {
                 if (samples[c] == 0) {
                     if (run[c] <= kMaxFrames) ++run[c];

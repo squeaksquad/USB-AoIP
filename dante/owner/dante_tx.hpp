@@ -22,6 +22,30 @@
 // what is in force; its first line is kMark, which is also how the applier and
 // the web service tell an owner that knows the Dante TX map from one that
 // does not.
+//
+// 32 USB channels (--usb-channels 32, a 32 x 32 gadget). Sources 1-16 are the
+// processed outputs as above; sources 17-32 are USB channels 17-32 sent as they
+// came, past the DSP stage and the monitor ("direct"; not delay-compensated
+// against the processed 16, and silence while the host is idle or priming).
+// The file may then be
+//
+//   DANTE_TX v=2
+//   map 0 1 2 ... 31
+//
+// thirty-two entries, source 1 first, the same rules (each transmit channel at
+// most once across all 32, `-` for silence, entries at or above the playback
+// width dropped). A v=1 file still reads as before and leaves sources 17-32
+// unassigned; a missing file is the identity over 32 (source n to TX n,
+// clamped to the playback width). Map::direct holds sources 17-32. The status
+// file keeps its six lines, `map` still sources 1-16, and adds two after them,
+// so a reader that knows only 16 reads it as before:
+//
+//   usb 32
+//   direct <sources 17-32, sixteen entries>
+//
+// At --usb-channels 16 a v=2 file is read too, and its assigned entries for
+// sources 17-32, which do not exist, are dropped and counted as clamped. At 16
+// the status file, the map and the loop are byte for byte what they were.
 #pragma once
 
 #include <sys/stat.h>
@@ -40,21 +64,39 @@
 namespace usb16x16::owner::dante_tx {
 
 constexpr std::size_t kInputs = 16;
+constexpr std::size_t kMaxSources = 32;   // --usb-channels 32: the 16 outputs and USB 17-32
 constexpr int kMaxTx = 32;
 constexpr std::size_t kMaxFileBytes = 4096;
 // The capability marker. It is the status file's first line, so it is in the binary.
 inline constexpr char kMark[] = "usb16x16 dante-tx v1";
+// The file's two headers. The second is how the applier can tell an owner that
+// reads 32-entry files (it is in the binary) from one that does not.
+inline constexpr char kHeaderV1[] = "DANTE_TX v=1";
+inline constexpr char kHeaderV2[] = "DANTE_TX v=2";
+
+inline std::array<std::int8_t, kInputs> unassigned() noexcept {
+    std::array<std::int8_t, kInputs> none{};
+    none.fill(-1);
+    return none;
+}
 
 struct Map {
     // Per logical output: the Dante transmit channel (0-based) or -1 for silence.
     std::array<std::int8_t, kInputs> dest{};
-    // Every entry n is n: the loop may pass a 16-wide playback through in place.
+    // Sources 17-32 (USB 17-32, direct), the same way; all -1 unless --usb-channels 32.
+    std::array<std::int8_t, kInputs> direct = unassigned();
+    // Every output n goes to n and no direct source is sent: the loop may pass
+    // a 16-wide playback through in place.
     bool identity{true};
 };
 
-inline Map identity_map() noexcept {
+// Source n to transmit channel n, over `sources` (16 or 32), before clamping.
+inline Map identity_map(std::size_t sources = kInputs) noexcept {
     Map m;
     for (std::size_t i = 0; i < kInputs; ++i) m.dest[i] = static_cast<std::int8_t>(i);
+    if (sources == kMaxSources) {
+        for (std::size_t i = 0; i < kInputs; ++i) m.direct[i] = static_cast<std::int8_t>(kInputs + i);
+    }
     m.identity = true;
     return m;
 }
@@ -66,9 +108,21 @@ inline bool is_identity(const std::array<std::int8_t, kInputs>& dest) noexcept {
     return true;
 }
 
+inline bool is_identity(const std::array<std::int8_t, kInputs>& dest, const std::array<std::int8_t, kInputs>& direct) noexcept {
+    if (!is_identity(dest)) return false;
+    for (const auto entry : direct) {
+        if (entry >= 0) return false;
+    }
+    return true;
+}
+
 struct Parsed {
     bool ok{false};
     std::array<std::int8_t, kInputs> dest{};
+    // Sources 17-32 from a v=2 file; all -1 from a v=1 file.
+    std::array<std::int8_t, kInputs> direct = unassigned();
+    // 16 (v=1) or 32 (v=2).
+    std::size_t entries{0};
     std::string error;
 };
 
@@ -91,7 +145,14 @@ inline Parsed parse(std::string_view text) {
             continue;
         }
         if (!header) {
-            if (line != "DANTE_TX v=1") { out.error = "first line is not DANTE_TX v=1"; return out; }
+            if (line == kHeaderV1) {
+                out.entries = kInputs;
+            } else if (line == kHeaderV2) {
+                out.entries = kMaxSources;
+            } else {
+                out.error = "first line is not DANTE_TX v=1";
+                return out;
+            }
             header = true;
         } else if (line.substr(0, 4) == "map " || line.substr(0, 4) == "map\t") {
             if (have_map) { out.error = "more than one map line"; return out; }
@@ -106,9 +167,14 @@ inline Parsed parse(std::string_view text) {
                 while (len < rest.size() && rest[len] != ' ' && rest[len] != '\t') ++len;
                 const std::string_view token = rest.substr(0, len);
                 rest.remove_prefix(len);
-                if (count >= kInputs) { out.error = "map has more than 16 entries"; return out; }
+                if (count >= out.entries) {
+                    out.error = out.entries == kInputs ? "map has more than 16 entries" : "map has more than 32 entries";
+                    return out;
+                }
+                std::int8_t& entry = count < kInputs ? out.dest[count] : out.direct[count - kInputs];
                 if (token == "-") {
-                    out.dest[count++] = -1;
+                    entry = -1;
+                    ++count;
                     continue;
                 }
                 if (token.size() > 2) { out.error = "map entry out of range"; return out; }
@@ -120,9 +186,13 @@ inline Parsed parse(std::string_view text) {
                 if (value >= kMaxTx) { out.error = "map entry out of range"; return out; }
                 if (seen[static_cast<std::size_t>(value)]) { out.error = "duplicate map destination"; return out; }
                 seen[static_cast<std::size_t>(value)] = true;
-                out.dest[count++] = static_cast<std::int8_t>(value);
+                entry = static_cast<std::int8_t>(value);
+                ++count;
             }
-            if (count != kInputs) { out.error = "map needs 16 entries"; return out; }
+            if (count != out.entries) {
+                out.error = out.entries == kInputs ? "map needs 16 entries" : "map needs 32 entries";
+                return out;
+            }
         } else {
             out.error = "unknown line";
             return out;
@@ -211,8 +281,10 @@ inline const char* state_name(State s) noexcept {
 
 class DanteTxControl {
 public:
-    DanteTxControl(TxMap& out, Paths paths, std::size_t playback_channels)
-        : out_(out), paths_(std::move(paths)), channels_(playback_channels) {
+    // `usb_channels`: the gadget's width, 16 or 32 (--usb-channels); 32 adds the direct sources.
+    DanteTxControl(TxMap& out, Paths paths, std::size_t playback_channels, std::size_t usb_channels = kInputs)
+        : out_(out), paths_(std::move(paths)), channels_(playback_channels),
+          sources_(usb_channels == kMaxSources ? kMaxSources : kInputs) {
         current_ = identity_map();
         good_ = current_.dest;
     }
@@ -224,11 +296,14 @@ public:
         State state = State::none;
         std::string reason;
         std::array<std::int8_t, kInputs> wanted = good_;
+        std::array<std::int8_t, kInputs> wanted_direct = good_direct_;
         std::size_t clamped = 0;
         if (read == ENOENT) {
-            wanted = identity_map().dest;
-            clamped = clamp(wanted, channels_);
+            wanted = identity_map(sources_).dest;
+            wanted_direct = identity_map(sources_).direct;
+            clamped = clamp(wanted, channels_) + clamp_direct(wanted_direct);
             good_ = wanted;
+            good_direct_ = wanted_direct;
             state = State::def;
         } else if (read != 0) {
             state = State::invalid;
@@ -236,6 +311,7 @@ public:
         } else if (have_text_ && text == last_text_ && last_state_ != State::invalid) {
             state = last_state_;
             wanted = current_.dest;
+            wanted_direct = current_.direct;
             clamped = last_clamped_;
             reason = last_reason_;
         } else {
@@ -245,28 +321,34 @@ public:
                 reason = parsed.error;
             } else {
                 good_ = parsed.dest;
+                good_direct_ = parsed.direct;
                 wanted = parsed.dest;
-                clamped = clamp(wanted, channels_);
+                wanted_direct = parsed.direct;
+                clamped = clamp(wanted, channels_) + clamp_direct(wanted_direct);
                 state = clamped ? State::clamped : State::applied;
             }
         }
         if (read == 0) { last_text_ = text; have_text_ = true; } else { have_text_ = false; }
         if (state == State::invalid) {
             wanted = current_.dest;
+            wanted_direct = current_.direct;
         }
-        if (wanted != current_.dest || pending_) {
+        if (wanted != current_.dest || wanted_direct != current_.direct || pending_) {
             Map next;
             next.dest = wanted;
-            next.identity = is_identity(wanted);
+            next.direct = wanted_direct;
+            next.identity = is_identity(wanted, wanted_direct);
             current_ = next;
             pending_ = !out_.publish(current_);
             if (!pending_) ++published_;
         }
-        if (state != last_state_ || reason != last_reason_ || clamped != last_clamped_ || current_.dest != status_dest_) {
+        if (state != last_state_ || reason != last_reason_ || clamped != last_clamped_ || current_.dest != status_dest_ ||
+            current_.direct != status_direct_) {
             last_state_ = state;
             last_reason_ = reason;
             last_clamped_ = clamped;
             status_dest_ = current_.dest;
+            status_direct_ = current_.direct;
             write_status();
         }
     }
@@ -279,6 +361,7 @@ public:
     std::uint64_t published() const noexcept { return published_; }
     std::uint64_t status_writes() const noexcept { return status_writes_; }
     const Paths& paths() const noexcept { return paths_; }
+    std::size_t sources() const noexcept { return sources_; }
 
     std::string status_text() const {
         std::string text = kMark;
@@ -291,10 +374,27 @@ public:
         text += "\nreason ";
         text += last_reason_.empty() ? std::string("-") : last_reason_;
         text += '\n';
+        if (sources_ == kMaxSources) {
+            // After the six lines a 16-source reader knows, which it skips.
+            text += "usb 32\ndirect ";
+            text += map_text(current_.direct);
+            text += '\n';
+        }
         return text;
     }
 
 private:
+    // Sources 17-32: entries at or above the playback width are dropped; with
+    // 16 USB channels every assigned entry is (there is no direct source).
+    std::size_t clamp_direct(std::array<std::int8_t, kInputs>& direct) const noexcept {
+        if (sources_ == kMaxSources) return clamp(direct, channels_);
+        std::size_t changed = 0;
+        for (auto& entry : direct) {
+            if (entry >= 0) { entry = -1; ++changed; }
+        }
+        return changed;
+    }
+
     int read_file(std::string& text) const {
         FILE* f = std::fopen(paths_.file.c_str(), "rb");
         if (f == nullptr) return errno == ENOENT ? ENOENT : (errno ? errno : EIO);
@@ -316,9 +416,12 @@ private:
     TxMap& out_;
     Paths paths_;
     std::size_t channels_;
+    std::size_t sources_;
     Map current_;
     std::array<std::int8_t, kInputs> good_{};
+    std::array<std::int8_t, kInputs> good_direct_ = unassigned();
     std::array<std::int8_t, kInputs> status_dest_{};
+    std::array<std::int8_t, kInputs> status_direct_ = unassigned();
     std::string last_text_;
     bool have_text_{false};
     State last_state_{State::none};
@@ -357,6 +460,36 @@ inline void scatter_float(const float* in, std::size_t frames, std::size_t width
         float* dst = out + frame * width;
         for (std::size_t i = 0; i < kInputs; ++i) {
             const int ch = map.dest[i];
+            if (ch >= 0 && static_cast<std::size_t>(ch) < width) dst[ch] = row[i];
+        }
+    }
+}
+
+// Both scatters with the direct sources as well: `direct` is 16 channels a
+// frame (USB 17-32), or null for silence. Sources 1-16 come from `in` as above.
+inline void scatter(const std::int32_t* in, const std::int32_t* direct, std::size_t frames, std::size_t width,
+                    const Map& map, std::int32_t* out) noexcept {
+    scatter(in, frames, width, map, out);
+    if (direct == nullptr || frames == 0 || width == 0) return;
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+        const std::int32_t* row = direct + frame * kInputs;
+        std::int32_t* dst = out + frame * width;
+        for (std::size_t i = 0; i < kInputs; ++i) {
+            const int ch = map.direct[i];
+            if (ch >= 0 && static_cast<std::size_t>(ch) < width) dst[ch] = row[i];
+        }
+    }
+}
+
+inline void scatter_float(const float* in, const float* direct, std::size_t frames, std::size_t width, const Map& map,
+                          float* out) noexcept {
+    scatter_float(in, frames, width, map, out);
+    if (direct == nullptr || frames == 0 || width == 0) return;
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+        const float* row = direct + frame * kInputs;
+        float* dst = out + frame * width;
+        for (std::size_t i = 0; i < kInputs; ++i) {
+            const int ch = map.direct[i];
             if (ch >= 0 && static_cast<std::size_t>(ch) < width) dst[ch] = row[i];
         }
     }

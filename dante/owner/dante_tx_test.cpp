@@ -208,6 +208,116 @@ void test_scatter() {
     expect(out16[0] == 0 && out16[1] == 0 && out16[3] == 4, "beyond playback width is zeroed");
 }
 
+// --usb-channels 32: v=2 files (uniqueness across all 32), the missing-file identity over 32,
+// v=1 at 32, the status's two added lines, v=2 at 16, and the scatter with the direct sources.
+std::string seq32(int first, int count) {
+    std::string text;
+    for (int i = 0; i < count; ++i) text += (i ? " " : "") + std::to_string(first + i);
+    return text;
+}
+
+void test_v2_parse() {
+    Parsed p = parse("DANTE_TX v=2\nmap " + seq32(0, 32) + "\n");
+    expect(p.ok && p.entries == 32 && is_identity(p.dest) && p.direct[0] == 16 && p.direct[15] == 31, "v2 identity parses");
+    expect(!is_identity(p.dest, p.direct), "direct sources assigned: not the in-place identity");
+    p = parse(kIdentity);
+    expect(p.ok && p.entries == 16 && p.direct == unassigned() && is_identity(p.dest, p.direct), "v1 leaves 17-32 unassigned");
+    p = parse("DANTE_TX v=2\nmap " + seq32(0, 31) + " 0\n");
+    expect(!p.ok && p.error == "duplicate map destination", "v2 duplicate across halves refused");
+    p = parse("DANTE_TX v=2\nmap " + seq32(16, 16) + " " + seq32(0, 16) + "\n");
+    expect(p.ok && p.dest[0] == 16 && p.direct[0] == 0, "v2 halves swapped");
+    p = parse("DANTE_TX v=2\nmap " + seq32(0, 31) + "\n");
+    expect(!p.ok && p.error == "map needs 32 entries", "v2 short refused");
+    p = parse("DANTE_TX v=2\nmap " + seq32(0, 32) + " -\n");
+    expect(!p.ok && p.error == "map has more than 32 entries", "v2 long refused");
+    expect(!parse("DANTE_TX v=1\nmap " + seq32(0, 32) + "\n").ok, "v1 with 32 entries refused");
+}
+
+void test_v2_control() {
+    char dir_template[] = "/tmp/dante_tx_test32XXXXXX";
+    const char* dir = mkdtemp(dir_template);
+    expect(dir != nullptr, "temp dir 32");
+    if (dir == nullptr) return;
+    const std::string file = std::string(dir) + "/dante-tx", status = std::string(dir) + "/dante-tx.status";
+    Map seen = identity_map();
+
+    // 32 USB channels, 32-wide playback, no file: identity over 32.
+    TxMap ring;
+    DanteTxControl control(ring, {file, status}, 32, 32);
+    control.poll();
+    expect(control.state() == State::def && control.clamped() == 0, "32: no file is default");
+    expect(ring.take(seen) && !seen.identity && seen.dest[15] == 15 && seen.direct[0] == 16 && seen.direct[15] == 31,
+           "32: identity over 32, scattered");
+    std::string text = slurp(status);
+    expect(text == std::string(kMark) + "\nstate default\nmap " + seq32(0, 16) +
+                       "\nplayback 32\nclamped 0\nreason -\nusb 32\ndirect " + seq32(16, 16) + "\n",
+           "32: status is the six lines, then usb and direct");
+
+    // A v1 file at 32: the direct sources go nowhere.
+    spit(file, kIdentity);
+    control.poll();
+    expect(control.state() == State::applied && ring.take(seen) && seen.identity && seen.direct == unassigned(),
+           "32: v1 leaves the direct sources unassigned");
+
+    // A v2 file at 32.
+    spit(file, "DANTE_TX v=2\nmap " + seq32(16, 16) + " " + seq32(0, 16) + "\n");
+    control.poll();
+    expect(control.state() == State::applied && ring.take(seen) && seen.dest[0] == 16 && seen.direct[0] == 0,
+           "32: v2 applied");
+
+    // 32 USB channels over a 16-wide playback, no file: the direct half clamped, identity in place.
+    std::remove(file.c_str());
+    TxMap ring_narrow;
+    DanteTxControl narrow(ring_narrow, {file, ""}, 16, 32);
+    narrow.poll();
+    expect(narrow.state() == State::def && narrow.clamped() == 16 && narrow.current().identity &&
+               narrow.current().direct == unassigned(),
+           "32 over 16-wide playback: direct clamped, passable in place");
+
+    // 16 USB channels and a v2 file: the direct entries are dropped and counted; no added status lines.
+    TxMap ring16;
+    DanteTxControl sixteen(ring16, {file, status}, 32);
+    spit(file, "DANTE_TX v=2\nmap " + seq32(0, 16) + " 20 - - - - - - - - - - - - - - 31\n");
+    sixteen.poll();
+    expect(sixteen.state() == State::clamped && sixteen.clamped() == 2 && sixteen.current().identity &&
+               sixteen.current().direct == unassigned(),
+           "16: v2 direct entries dropped");
+    text = slurp(status);
+    expect(text.find("usb 32") == std::string::npos && text.find("direct") == std::string::npos, "16: no added lines");
+
+    std::remove(file.c_str());
+    std::remove(status.c_str());
+    rmdir(dir);
+}
+
+void test_v2_scatter() {
+    constexpr std::size_t width = 32, frames = 2;
+    std::vector<std::int32_t> in(kInputs * frames), direct(kInputs * frames), out(width * frames, 99);
+    std::vector<float> fin(kInputs * frames), fdirect(kInputs * frames), fout(width * frames, 99.0F);
+    for (std::size_t f = 0; f < frames; ++f) {
+        for (std::size_t c = 0; c < kInputs; ++c) {
+            in[f * kInputs + c] = static_cast<std::int32_t>(f * 1000 + c + 1);
+            direct[f * kInputs + c] = static_cast<std::int32_t>(f * 1000 + c + 101);
+            fin[f * kInputs + c] = static_cast<float>(in[f * kInputs + c]);
+            fdirect[f * kInputs + c] = static_cast<float>(direct[f * kInputs + c]);
+        }
+    }
+    Map m = identity_map(32);
+    m.dest[0] = -1; m.direct[0] = 0; m.direct[1] = -1; m.identity = false;
+    scatter(in.data(), direct.data(), frames, width, m, out.data());
+    expect(out[0] == 101 && out[1] == 2 && out[16] == 0 && out[17] == 0 && out[18] == 103 && out[31] == 116, "direct frame 0");
+    expect(out[width] == 1101 && out[width + 31] == 1116, "direct frame 1");
+    scatter_float(fin.data(), fdirect.data(), frames, width, m, fout.data());
+    expect(fout[0] == 101.0F && fout[16] == 0.0F && fout[31] == 116.0F, "float direct matches");
+    // Null direct: the direct sources' channels carry silence.
+    scatter(in.data(), nullptr, frames, width, m, out.data());
+    expect(out[0] == 0 && out[17] == 0 && out[1] == 2, "null direct is silence");
+    // A 16-wide playback: direct destinations beyond it are skipped.
+    std::vector<std::int32_t> out16(16 * frames, 77);
+    scatter(in.data(), direct.data(), frames, 16, m, out16.data());
+    expect(out16[0] == 101 && out16[1] == 2 && out16[15] == 16, "direct beyond the width skipped");
+}
+
 }  // namespace
 
 int main() {
@@ -216,6 +326,9 @@ int main() {
     test_ring();
     test_control();
     test_scatter();
+    test_v2_parse();
+    test_v2_control();
+    test_v2_scatter();
     if (failures == 0) std::printf("dante_tx_test: all passed\n");
     return failures == 0 ? 0 : 1;
 }

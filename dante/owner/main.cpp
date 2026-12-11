@@ -163,6 +163,23 @@
 // channel reaches the computer printed. --no-usb-return: no thread, no status,
 // receive channels 1-16.
 //
+// --usb-channels 32 (default 16): a 32 x 32 gadget, "pass-through". The
+// processor stays 16 wide. USB capture channels 1-16 are the programme exactly
+// as at 16 (stage, monitor, meters, sources, prime, prime drop, capture drain,
+// idle phase). USB 17-32 bypass the stage and the monitor entirely and are 16
+// "direct" sources for the Dante TX map (dante_tx.hpp, sources 17-32): they are
+// NOT delay-compensated against the processed 16 (the stage's delays and
+// filters are not applied to them), and they are silence whenever the
+// outgoing direction is not committing a host block (idle, the silence or ring
+// render a prime skips over, and a Dante-source render with the host idle);
+// the frames a prime drops are dropped from both. The return is 32 USB
+// channels (usb_return.hpp, Map::high for USB 17-32). The diagnostics stay on
+// the first 16 channels of each direction: --seq-check, --chan-holes,
+// --impulse-trace (channel 1), the out/back peaks and the out_holes /
+// back_holes counters. The usb-capture meter tap stays 16 wide (the
+// programme); dante-playback shows the direct sources where the map sends
+// them. At 16 nothing here changes: the same command line, log lines, files.
+//
 // Build on the Pi (the bridge core is the one source file DspStage lives in):
 //   g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -I ../../phase4-bridge/include
 //       -o usb16x16-dante-owner main.cpp ../../phase4-bridge/src/bridge_core.cpp -lasound -lpthread
@@ -216,6 +233,7 @@
 namespace {
 
 constexpr unsigned kChannels = 16;
+constexpr unsigned kMaxUsbChannels = 32;           // --usb-channels: 16 or 32
 constexpr std::int64_t kTickNs = 1000000;          // the loop's grid while no gadget drives it
 constexpr snd_pcm_uframes_t kResyncMargin = 16;    // the clock moves 4 to 5 frames during a forward (RESULTS.md)
 constexpr std::int64_t kPacketFrames = 32;         // the transmit thread reads this far ahead of the clock
@@ -276,6 +294,8 @@ struct Options {
     std::string usb{"hw:CARD=UAC2Gadget,DEV=0"};
     snd_pcm_uframes_t usb_period{48};
     snd_pcm_uframes_t usb_buffer{480};
+    // The gadget's width each way: 16, or 32 with USB 17-32 passed through (pass-through).
+    unsigned usb_channels{kChannels};
     snd_pcm_uframes_t rx_queue{144};
     snd_pcm_uframes_t rx_slack{96};
     double kp{0.5};
@@ -349,7 +369,7 @@ struct Options {
     }
     std::fputs("usb16x16-dante-owner [--no-usb] [--pcm inferno] [--rate 48000] [--period 64] [--buffer 1024] [--tx-lead 128]\n"
                "                     [--guard 256] [--priority 79] [--seconds 0] [--log-every 10]\n"
-               "                     [--usb hw:CARD=UAC2Gadget,DEV=0] [--usb-period 48] [--usb-buffer 480]\n"
+               "                     [--usb hw:CARD=UAC2Gadget,DEV=0] [--usb-period 48] [--usb-buffer 480] [--usb-channels 16]\n"
                "                     [--rx-queue 144] [--rx-slack 96] [--kp 0.5] [--ki 0.003] [--seed-ppm 0]\n"
                "                     [--ppm-file PATH] [--dsp-preset FILE]\n"
                "                     [--dsp-live-file PATH] [--dsp-live-status PATH]\n"
@@ -364,6 +384,9 @@ struct Options {
                "                     [--stack-prefault KILOBYTES]\n"
                "                     [--no-mlock] [--no-rt]\n"
                "  --no-usb    network half only: silence out, capture discarded, the gadget never opened\n"
+               "  --usb-channels  the gadget's width each way, 16 (default) or 32; at 32 USB 1-16 are the\n"
+               "              programme as at 16, USB 17-32 go to the Dante TX map as sources 17-32 past the\n"
+               "              DSP stage and the monitor (not delay-compensated), and the return is 32 wide\n"
                "  --rate      the sample rate of both halves and of the DSP preset (a Dante rate; default\n"
                "              48000); the gadget is not joined while the host runs at another\n"
                "  --tx-lead   Inferno playback depth held after each gadget block (and the silent lead)\n"
@@ -389,11 +412,13 @@ struct Options {
                "                     (default /run/usb16x16-dante/monitor.status)\n"
                "  --no-monitor       no monitor thread, no status file, monitor gains never published\n"
                "  --usb-return-file  which receive channel each USB capture channel carries\n"
-               "                     (default /var/lib/usb16x16-apply/usb-return; missing: channels 1-16)\n"
+               "                     (default /var/lib/usb16x16-apply/usb-return; missing: channels 1-16,\n"
+               "                     1-32 at --usb-channels 32; USB_RETURN v=1 or v=2)\n"
                "  --usb-return-status  where the selector in force is written\n"
                "                     (default /run/usb16x16-dante/usb-return.status)\n"
                "  --no-usb-return    no selector thread or status: the return is receive channels 1-16\n"
-               "  --dante-tx-file    which transmit channel carries each of the 16 outputs\n"
+               "  --dante-tx-file    which transmit channel carries each of the 16 outputs (and, at\n"
+               "                     --usb-channels 32, USB 17-32 as sources 17-32; DANTE_TX v=1 or v=2)\n"
                "                     (default /var/lib/usb16x16-apply/dante-tx; missing: channels 1-16)\n"
                "  --dante-tx-status  where the Dante TX map in force is written\n"
                "                     (default /run/usb16x16-dante/dante-tx.status)\n"
@@ -408,7 +433,9 @@ struct Options {
                "  --gap-trace   diagnostic: print a LOOPGAP line for every wake this late or later\n"
                "  --event-trace diagnostic: an EVENT line at each step counter change, a SERVO line a second\n"
                "  --seq-check   diagnostic: check channels 1..N against bitexact's sequence, gadget and Inferno side\n"
+               "                (N at most 16: the first 16 channels of each direction, at --usb-channels 32 too)\n"
                "  --chan-holes  diagnostic: a CHANHOLE line for each 16+ frame zero run on channels 1..N of the return\n"
+               "                (N at most 16, as --seq-check)\n"
                "  --open-phase  diagnostic: an OPENPHASE line per host session, frames taken minus frames sent\n"
                "  --impulse-trace  diagnostic: IMPULSE lines, channel 1 onsets both ways with positions and indices\n"
                "  --prime-drop  experiment: the outgoing prime drops this many of the first block's frames, always\n"
@@ -453,6 +480,7 @@ Options parse_options(int argc, char** argv) {
         else if (a == "--usb") o.usb = v;
         else if (a == "--usb-period") o.usb_period = parse_number(v, "--usb-period");
         else if (a == "--usb-buffer") o.usb_buffer = parse_number(v, "--usb-buffer");
+        else if (a == "--usb-channels") o.usb_channels = static_cast<unsigned>(parse_number(v, "--usb-channels"));
         else if (a == "--rx-queue") o.rx_queue = parse_number(v, "--rx-queue");
         else if (a == "--rx-slack") o.rx_slack = parse_number(v, "--rx-slack");
         else if (a == "--kp") o.kp = std::strtod(v, nullptr);
@@ -496,6 +524,7 @@ Options parse_options(int argc, char** argv) {
     }
     if (!usb16x16::owner::is_dante_rate(o.rate)) usage("--rate must be a Dante rate: 44100, 48000, 88200, 96000, 176400 or 192000");
     if (o.usb_period < 16 || o.usb_period > 96) usage("--usb-period must be 16 to 96");
+    if (o.usb_channels != kChannels && o.usb_channels != kMaxUsbChannels) usage("--usb-channels must be 16 or 32");
     if (o.rx_queue < 2 * o.usb_period || o.rx_queue + o.rx_slack + o.usb_period > o.usb_buffer || o.usb_buffer > 2048) {
         usage("--rx-queue, --rx-slack and --usb-buffer do not fit");
     }
@@ -1151,10 +1180,14 @@ struct UsbReturnContext {
 };
 
 void print_usb_return(const char* why, const usb16x16::owner::usb_return::UsbReturnControl& control) {
-    std::printf("USBRETURN %s state=%s map=%s clamped=%zu reason=%s\n", why,
+    // USB 17-32 only with a 32-wide gadget. One printf, so the line is never split by another thread's.
+    const std::string high = control.outputs() != usb16x16::owner::usb_return::kOutputs
+                                 ? " high=" + usb16x16::owner::usb_return::map_text(control.current().high)
+                                 : std::string();
+    std::printf("USBRETURN %s state=%s map=%s clamped=%zu reason=%s%s\n", why,
                 usb16x16::owner::usb_return::state_name(control.state()),
                 usb16x16::owner::usb_return::map_text(control.current().source).c_str(), control.clamped(),
-                control.reason().empty() ? "-" : control.reason().c_str());
+                control.reason().empty() ? "-" : control.reason().c_str(), high.c_str());
 }
 
 // Never real-time: polls the selector's file every 50 ms (usb_return.hpp).
@@ -1179,10 +1212,14 @@ struct DanteTxContext {
 };
 
 void print_dante_tx(const char* why, const usb16x16::owner::dante_tx::DanteTxControl& control) {
-    std::printf("DANTETX %s state=%s map=%s clamped=%zu reason=%s\n", why,
+    // The direct sources (USB 17-32) only with a 32-wide gadget. One printf, as print_usb_return.
+    const std::string direct = control.sources() != usb16x16::owner::dante_tx::kInputs
+                                   ? " direct=" + usb16x16::owner::dante_tx::map_text(control.current().direct)
+                                   : std::string();
+    std::printf("DANTETX %s state=%s map=%s clamped=%zu reason=%s%s\n", why,
                 usb16x16::owner::dante_tx::state_name(control.state()),
                 usb16x16::owner::dante_tx::map_text(control.current().dest).c_str(), control.clamped(),
-                control.reason().empty() ? "-" : control.reason().c_str());
+                control.reason().empty() ? "-" : control.reason().c_str(), direct.c_str());
 }
 
 // Never real-time: polls the Dante TX map file every 50 ms (dante_tx.hpp).
@@ -1334,6 +1371,8 @@ struct NetHalf {
     usb16x16::owner::dante_tx::Map tx_map{usb16x16::owner::dante_tx::identity_map()};
     std::array<std::int32_t, kScratchFrames * usb16x16::kMaxDanteTx> tx_meter_s32{};
     std::array<float, kScratchFrames * usb16x16::kMaxDanteTx> tx_meter_float{};
+    // --usb-channels 32: the direct sources (USB 17-32) as floats, for the dante-playback tap.
+    std::array<float, kScratchFrames * kChannels> tx_direct_float{};
 };
 
 void net_error(Telemetry& t, std::int64_t code) noexcept {
@@ -1344,8 +1383,11 @@ void net_error(Telemetry& t, std::int64_t code) noexcept {
 // Commit `frames` at the Inferno application pointer: interleaved S32 from
 // `source`, or silence when it is null. (The ring ahead of the pointer is
 // already zero by the clearing rule; silence is written anyway so the rule is
-// not what correctness of the lead rests on.)
-bool commit_playback(NetHalf& net, const std::int32_t* source, snd_pcm_uframes_t frames, Telemetry& t) noexcept {
+// not what correctness of the lead rests on.) `direct`, with --usb-channels 32,
+// is the same frames' USB 17-32 (16 a frame) for the TX map's sources 17-32;
+// null is silence on them.
+bool commit_playback(NetHalf& net, const std::int32_t* source, snd_pcm_uframes_t frames, Telemetry& t,
+                     const std::int32_t* direct = nullptr) noexcept {
     while (frames > 0) {
         const snd_pcm_channel_area_t* areas = nullptr;
         snd_pcm_uframes_t offset = 0;
@@ -1359,14 +1401,18 @@ bool commit_playback(NetHalf& net, const std::int32_t* source, snd_pcm_uframes_t
             t.offset_mismatches.fetch_add(1, std::memory_order_relaxed);
         }
         if (source != nullptr && net.playback.channels == kChannels && net.tx_map.identity) {
+            // (identity: no direct source is sent, so `direct` is not read.)
             std::memcpy(net.playback.base + offset * net.playback.stride, source, run * net.playback.stride);
             source += run * kChannels;
+            if (direct != nullptr) direct += run * kChannels;
         } else if (source != nullptr) {
-            // Mapped or widened playback: scatter the 16 outputs into the TX slots; unmapped slots carry silence.
+            // Mapped or widened playback: scatter the 16 outputs (and the direct sources) into the TX
+            // slots; unmapped slots carry silence.
             usb16x16::owner::dante_tx::scatter(
-                source, run, net.playback.channels, net.tx_map,
+                source, direct, run, net.playback.channels, net.tx_map,
                 reinterpret_cast<std::int32_t*>(net.playback.base + offset * net.playback.stride));
             source += run * kChannels;
+            if (direct != nullptr) direct += run * kChannels;
         } else {
             std::memset(net.playback.base + offset * net.playback.stride, 0, run * net.playback.stride);
         }
@@ -1503,6 +1549,8 @@ struct UsbPcm {
     snd_pcm_t* handle{nullptr};
     snd_pcm_uframes_t period{0};
     snd_pcm_uframes_t buffer{0};
+    // Interleaved channels (--usb-channels).
+    std::size_t channels{kChannels};
 };
 
 // Written by the steward before it hands the gadget to the loop, read by the
@@ -1527,12 +1575,13 @@ int open_usb(const Options& o, snd_pcm_stream_t stream, UsbPcm& pcm, std::string
     int dir = 0;
     pcm.period = o.usb_period;
     pcm.buffer = o.usb_buffer;
+    pcm.channels = o.usb_channels;
     snd_pcm_uframes_t boundary = 0;
     stage = "hw_params";
     if ((rc = snd_pcm_hw_params_any(pcm.handle, hw)) < 0 ||
         (rc = snd_pcm_hw_params_set_access(pcm.handle, hw, SND_PCM_ACCESS_MMAP_INTERLEAVED)) < 0 ||
         (rc = snd_pcm_hw_params_set_format(pcm.handle, hw, SND_PCM_FORMAT_S24_3LE)) < 0 ||
-        (rc = snd_pcm_hw_params_set_channels(pcm.handle, hw, kChannels)) < 0 ||
+        (rc = snd_pcm_hw_params_set_channels(pcm.handle, hw, static_cast<unsigned>(pcm.channels))) < 0 ||
         (rc = snd_pcm_hw_params_set_rate_near(pcm.handle, hw, &rate, &dir)) < 0 ||
         (rc = snd_pcm_hw_params_set_period_size_near(pcm.handle, hw, &pcm.period, &dir)) < 0 ||
         (rc = snd_pcm_hw_params_set_buffer_size_near(pcm.handle, hw, &pcm.buffer)) < 0 ||
@@ -1819,12 +1868,13 @@ void* steward_entry(void* argument) {
             continue;
         }
         (void)pitch.write(kNominalPitch, kNominalPitch);
+        // The width (channels=32) only when it is not the 16 every earlier line implied.
         std::printf("USBOPEN device=%s capture period=%lu buffer=%lu playback period=%lu buffer=%lu rate=%u host_rate=%s "
-                    "host_capture=%ld host_playback=%ld\n",
+                    "host_capture=%ld host_playback=%ld%s\n",
                     o.usb.c_str(), static_cast<unsigned long>(usb.capture.period),
                     static_cast<unsigned long>(usb.capture.buffer), static_cast<unsigned long>(usb.playback.period),
                     static_cast<unsigned long>(usb.playback.buffer), o.rate, usb16x16::owner::gadget_rate_name(host_rate),
-                    host_capture, host_playback);
+                    host_capture, host_playback, usb.capture.channels != kChannels ? " channels=32" : "");
         std::fflush(stdout);
         last_reported = 1;
         // A change seen under the last open was dealt with by the check above.
@@ -1858,7 +1908,12 @@ struct UsbHalf {
     usb16x16::owner::PitchPi tx_servo;
     usb16x16::owner::PitchPi rx_servo;
     Scratch tx_scratch{};
-    Scratch rx_scratch{};
+    // --usb-channels 32: USB 17-32 of the same frames as tx_scratch (16 a frame), the direct sources.
+    Scratch tx_direct{};
+    // The return as the gadget takes it: up to 32 a frame.
+    std::array<std::int32_t, kScratchFrames * kMaxUsbChannels> rx_scratch{};
+    // The gadget's width (--usb-channels).
+    std::size_t usb_channels{kChannels};
     std::uint32_t out_zero_run{0};
     std::uint32_t back_zero_run{0};
     // --seq-check: the outgoing direction as the gadget delivers it, the return as Inferno delivers it.
@@ -1928,10 +1983,11 @@ void trace_sent(UsbHalf& usb, const std::int32_t* frames, long n, std::int64_t k
 
 // Onsets in `n` frames Dante returned, frame i at capture position q0 + i; frames from `first`
 // on are written to the gadget queue at index w0 + (i - first), the others dropped.
+// `stride`: channels a frame (the gadget's width).
 void trace_returned(UsbHalf& usb, const std::int32_t* frames, long n, std::int64_t q0, long first, std::int64_t w0,
-                    Telemetry& t) noexcept {
+                    std::size_t stride, Telemetry& t) noexcept {
     for (long i = 0; i < n; ++i) {
-        const std::int32_t s = frames[static_cast<std::size_t>(i) * kChannels];
+        const std::int32_t s = frames[static_cast<std::size_t>(i) * stride];
         const bool above = s >= kImpulseThreshold || s <= -kImpulseThreshold;
         if (above && !usb.back_above && i >= first && usb.sent_k >= 0) {
             const std::int64_t q = q0 + i;
@@ -2004,9 +2060,11 @@ void playback_fault(UsbHalf& usb, UsbHandles& handles, std::int64_t code, Teleme
     if (rc < 0) detach_usb(usb, rc, t);
 }
 
-// Gadget capture (packed 24-bit) into interleaved S32, newest frames last.
-// Returns frames read, 0 for none, or a negative ALSA error.
-long read_gadget(UsbPcm& pcm, std::int32_t* destination) noexcept {
+// Gadget capture (packed 24-bit) into interleaved S32, newest frames last:
+// channels 1-16 into `destination`, and at 32 channels 17-32 into `direct`
+// (16 a frame, the same frames). Returns frames read, 0 for none, or a
+// negative ALSA error.
+long read_gadget(UsbPcm& pcm, std::int32_t* destination, std::int32_t* direct) noexcept {
     snd_pcm_sframes_t available = snd_pcm_avail_update(pcm.handle);
     if (available <= 0) return available == -EAGAIN ? 0 : static_cast<long>(available);
     if (static_cast<std::size_t>(available) > kScratchFrames) {
@@ -2025,9 +2083,10 @@ long read_gadget(UsbPcm& pcm, std::int32_t* destination) noexcept {
         if (begin < 0) return begin == -EAGAIN ? total : begin;
         if (run == 0) break;
         // Frame-outer, so each frame's sixteen outputs are written contiguously.
-        const std::uint8_t* source[kChannels];
-        std::size_t step[kChannels];
-        for (unsigned channel = 0; channel < kChannels; ++channel) {
+        const std::size_t width = pcm.channels;
+        const std::uint8_t* source[kMaxUsbChannels];
+        std::size_t step[kMaxUsbChannels];
+        for (unsigned channel = 0; channel < width; ++channel) {
             source[channel] = static_cast<const std::uint8_t*>(areas[channel].addr) +
                               (areas[channel].first + offset * areas[channel].step) / 8;
             step[channel] = areas[channel].step / 8;
@@ -2042,6 +2101,18 @@ long read_gadget(UsbPcm& pcm, std::int32_t* destination) noexcept {
                                                          (static_cast<std::uint32_t>(in[2]) << 24));
             }
         }
+        if (width > kChannels) {
+            // USB 17-32, the direct sources, the same way into their own 16-wide block.
+            std::int32_t* high = direct + static_cast<std::size_t>(total) * kChannels;
+            for (snd_pcm_uframes_t frame = 0; frame < run; ++frame, high += kChannels) {
+                for (unsigned channel = kChannels; channel < width; ++channel) {
+                    const std::uint8_t* const in = source[channel] + frame * step[channel];
+                    high[channel - kChannels] = static_cast<std::int32_t>((static_cast<std::uint32_t>(in[0]) << 8) |
+                                                                          (static_cast<std::uint32_t>(in[1]) << 16) |
+                                                                          (static_cast<std::uint32_t>(in[2]) << 24));
+                }
+            }
+        }
         const snd_pcm_sframes_t done = snd_pcm_mmap_commit(pcm.handle, offset, run);
         if (done < 0) return static_cast<long>(done);
         total += done;
@@ -2050,9 +2121,10 @@ long read_gadget(UsbPcm& pcm, std::int32_t* destination) noexcept {
     return total;
 }
 
-// Interleaved S32 (or silence when null) into the gadget playback queue as
-// packed 24-bit. Returns frames written or a negative ALSA error.
+// Interleaved S32 (or silence when null), pcm.channels a frame, into the gadget
+// playback queue as packed 24-bit. Returns frames written or a negative ALSA error.
 long write_gadget(UsbPcm& pcm, const std::int32_t* source, snd_pcm_uframes_t frames) noexcept {
+    const std::size_t width = pcm.channels;
     long total = 0;
     while (frames > 0) {
         const snd_pcm_channel_area_t* areas = nullptr;
@@ -2061,24 +2133,24 @@ long write_gadget(UsbPcm& pcm, const std::int32_t* source, snd_pcm_uframes_t fra
         const int begin = snd_pcm_mmap_begin(pcm.handle, &areas, &offset, &run);
         if (begin < 0) return begin;
         if (run == 0) return -ENOSPC;
-        std::uint8_t* out[kChannels];
-        std::size_t step[kChannels];
+        std::uint8_t* out[kMaxUsbChannels];
+        std::size_t step[kMaxUsbChannels];
         // Packed interleaved (the gadget's layout): every channel in one buffer, three bytes
-        // apart, frames 3 * kChannels bytes apart, so a run is one contiguous span.
+        // apart, frames 3 * width bytes apart, so a run is one contiguous span.
         bool packed = true;
-        for (unsigned channel = 0; channel < kChannels; ++channel) {
+        for (unsigned channel = 0; channel < width; ++channel) {
             out[channel] = static_cast<std::uint8_t*>(areas[channel].addr) +
                            (areas[channel].first + offset * areas[channel].step) / 8;
             step[channel] = areas[channel].step / 8;
-            packed = packed && areas[channel].addr == areas[0].addr && areas[channel].step == kChannels * 24 &&
+            packed = packed && areas[channel].addr == areas[0].addr && areas[channel].step == width * 24 &&
                      areas[channel].first == areas[0].first + channel * 24 && areas[0].first % 8 == 0;
         }
         if (source == nullptr && packed) {
             // Silence: zeros over the whole span at once.
-            std::memset(out[0], 0, static_cast<std::size_t>(run) * kChannels * 3);
+            std::memset(out[0], 0, static_cast<std::size_t>(run) * width * 3);
         } else if (source == nullptr) {
             for (snd_pcm_uframes_t frame = 0; frame < run; ++frame) {
-                for (unsigned channel = 0; channel < kChannels; ++channel) {
+                for (unsigned channel = 0; channel < width; ++channel) {
                     std::uint8_t* const o = out[channel] + frame * step[channel];
                     o[0] = 0;
                     o[1] = 0;
@@ -2086,10 +2158,10 @@ long write_gadget(UsbPcm& pcm, const std::int32_t* source, snd_pcm_uframes_t fra
                 }
             }
         } else {
-            // Frame-outer, so each frame's sixteen inputs are read contiguously.
-            const std::int32_t* in = source + static_cast<std::size_t>(total) * kChannels;
-            for (snd_pcm_uframes_t frame = 0; frame < run; ++frame, in += kChannels) {
-                for (unsigned channel = 0; channel < kChannels; ++channel) {
+            // Frame-outer, so each frame's inputs are read contiguously.
+            const std::int32_t* in = source + static_cast<std::size_t>(total) * width;
+            for (snd_pcm_uframes_t frame = 0; frame < run; ++frame, in += width) {
+                for (unsigned channel = 0; channel < width; ++channel) {
                     const auto sample = static_cast<std::uint32_t>(in[channel]);
                     std::uint8_t* const o = out[channel] + frame * step[channel];
                     o[0] = static_cast<std::uint8_t>(sample >> 8);
@@ -2106,14 +2178,14 @@ long write_gadget(UsbPcm& pcm, const std::int32_t* source, snd_pcm_uframes_t fra
     return total;
 }
 
-// Peak of channels 1 and 2 over a block of interleaved S32, into two atomics.
-void observe_peaks(const std::int32_t* block, long frames, std::atomic<std::int32_t>& first,
+// Peak of channels 1 and 2 over a block of interleaved S32 (`stride` a frame), into two atomics.
+void observe_peaks(const std::int32_t* block, long frames, std::size_t stride, std::atomic<std::int32_t>& first,
                    std::atomic<std::int32_t>& second) noexcept {
     std::int32_t peak_1 = 0;
     std::int32_t peak_2 = 0;
     for (long frame = 0; frame < frames; ++frame) {
-        const std::int32_t a = block[static_cast<std::size_t>(frame) * kChannels] >> 8;
-        const std::int32_t b = block[static_cast<std::size_t>(frame) * kChannels + 1] >> 8;
+        const std::int32_t a = block[static_cast<std::size_t>(frame) * stride] >> 8;
+        const std::int32_t b = block[static_cast<std::size_t>(frame) * stride + 1] >> 8;
         peak_1 = std::max(peak_1, a < 0 ? -a : a);
         peak_2 = std::max(peak_2, b < 0 ? -b : b);
     }
@@ -2127,7 +2199,10 @@ void add_meter_cost(Telemetry& t, std::int64_t spent) noexcept {
     t.meter_calls.fetch_add(1, std::memory_order_relaxed);
 }
 
-void observe_tx_direct_s32(UsbHalf& usb, NetHalf& net, const std::int32_t* block, std::size_t frames) noexcept {
+// `direct` (both): USB 17-32 of the same frames with --usb-channels 32, or null.
+// The usb-capture tap stays the 16 programme channels.
+void observe_tx_direct_s32(UsbHalf& usb, NetHalf& net, const std::int32_t* block, std::size_t frames,
+                           const std::int32_t* direct = nullptr) noexcept {
     if (usb.meters == nullptr || frames == 0 || frames > kScratchFrames) return;
     const std::size_t width = usb.meters->dante_playback.channels();
     if (net.tx_map.identity && width == kChannels) {
@@ -2135,30 +2210,39 @@ void observe_tx_direct_s32(UsbHalf& usb, NetHalf& net, const std::int32_t* block
         return;
     }
     usb.meters->observe(block, frames, usb.meters->usb_capture);
-    usb16x16::owner::dante_tx::scatter(block, frames, width, net.tx_map, net.tx_meter_s32.data());
+    usb16x16::owner::dante_tx::scatter(block, direct, frames, width, net.tx_map, net.tx_meter_s32.data());
     usb.meters->observe(net.tx_meter_s32.data(), frames, usb.meters->dante_playback);
 }
 
-void observe_dante_playback_float(UsbHalf& usb, NetHalf& net, const float* block, std::size_t frames) noexcept {
+void observe_dante_playback_float(UsbHalf& usb, NetHalf& net, const float* block, std::size_t frames,
+                                  const std::int32_t* direct = nullptr) noexcept {
     if (usb.meters == nullptr || frames == 0 || frames > kScratchFrames) return;
     const std::size_t width = usb.meters->dante_playback.channels();
     if (net.tx_map.identity && width == kChannels) {
         usb.meters->dante_playback.observe(block, frames);
         return;
     }
-    usb16x16::owner::dante_tx::scatter_float(block, frames, width, net.tx_map, net.tx_meter_float.data());
+    const float* direct_float = nullptr;
+    if (direct != nullptr) {
+        // The direct sources never pass the stage: the same conversion it uses, for the tap only.
+        for (std::size_t i = 0; i < frames * kChannels; ++i) net.tx_direct_float[i] = usb16x16::s32_to_float(direct[i]);
+        direct_float = net.tx_direct_float.data();
+    }
+    usb16x16::owner::dante_tx::scatter_float(block, direct_float, frames, width, net.tx_map, net.tx_meter_float.data());
     usb.meters->dante_playback.observe(net.tx_meter_float.data(), frames);
 }
 
 // The outgoing block through the DSP stage, in place, and past the two
 // outgoing meters, each with what it cost. Without a preset the block is not
-// changed and both meters see the same samples.
-void run_dsp(UsbHalf& usb, NetHalf& net, std::int32_t* block, std::int64_t frames, Telemetry& t) noexcept {
+// changed and both meters see the same samples. `direct` (--usb-channels 32)
+// is not processed; it is only shown to the dante-playback tap.
+void run_dsp(UsbHalf& usb, NetHalf& net, std::int32_t* block, std::int64_t frames, Telemetry& t,
+             const std::int32_t* direct = nullptr) noexcept {
     const auto count = static_cast<std::size_t>(frames);
     if (usb.dsp == nullptr || !usb.dsp->ready(count)) {
         if (usb.meters != nullptr) {
             const std::int64_t before = now_ns();
-            observe_tx_direct_s32(usb, net, block, count);
+            observe_tx_direct_s32(usb, net, block, count, direct);
             add_meter_cost(t, now_ns() - before);
         }
         return;
@@ -2201,7 +2285,7 @@ void run_dsp(UsbHalf& usb, NetHalf& net, std::int32_t* block, std::int64_t frame
     // is part of dsp_us_max.
     usb.dsp->monitor_gains(count);
     const std::int64_t t3 = now_ns();
-    observe_dante_playback_float(usb, net, usb.dsp->floats(), count);
+    observe_dante_playback_float(usb, net, usb.dsp->floats(), count, direct);
     const std::int64_t t4 = now_ns();
     usb.dsp->from_float(block, count);
     // dsp_us = to_float + filter + monitor_gains + from_float; the taps are meter cost.
@@ -2224,9 +2308,9 @@ bool net_mixing(const UsbHalf& usb, const NetHalf& net) noexcept {
 // (`usb`, or null with the host idle) and the ring's frames for the same
 // playback positions (`ring`, net.ring.channels() wide) through the stage and
 // the monitor gains into 16 channels at `out` (which may be `usb`), past the
-// taps as run_dsp passes them. Only when usb.dsp->ready(frames).
+// taps as run_dsp passes them. Only when usb.dsp->ready(frames). `direct` as run_dsp's.
 void run_dsp_wide(UsbHalf& usb, NetHalf& net, const std::int32_t* usb_block, const std::int32_t* ring,
-                  std::int32_t* out, std::size_t frames, Telemetry& t) noexcept {
+                  std::int32_t* out, std::size_t frames, Telemetry& t, const std::int32_t* direct = nullptr) noexcept {
     usb16x16::owner::OutDsp& dsp = *usb.dsp;
     const std::int64_t t0 = now_ns();
     std::int64_t taps = 0;
@@ -2251,7 +2335,7 @@ void run_dsp_wide(UsbHalf& usb, NetHalf& net, const std::int32_t* usb_block, con
     dsp.monitor_gains_wide(frames);
     if (usb.meters != nullptr) {
         const std::int64_t before = now_ns();
-        observe_dante_playback_float(usb, net, dsp.wide_floats(), frames);
+        observe_dante_playback_float(usb, net, dsp.wide_floats(), frames, direct);
         taps += now_ns() - before;
     }
     dsp.from_float_wide(out, frames);
@@ -2284,10 +2368,11 @@ constexpr std::uint32_t kHoleMaxFrames = 4800;
 
 // Count runs of all-zero frames that end in signal (see Telemetry::out_holes). `run` carries
 // the open run from block to block; a run longer than kHoleMaxFrames is silence, not a hole.
-void observe_holes(const std::int32_t* block, long frames, std::uint32_t& run, std::atomic<std::uint64_t>& count,
-                   std::atomic<std::uint32_t>& longest) noexcept {
+// Channels 1-16 of frames `stride` wide.
+void observe_holes(const std::int32_t* block, long frames, std::size_t stride, std::uint32_t& run,
+                   std::atomic<std::uint64_t>& count, std::atomic<std::uint32_t>& longest) noexcept {
     for (long frame = 0; frame < frames; ++frame) {
-        const std::int32_t* samples = block + static_cast<std::size_t>(frame) * kChannels;
+        const std::int32_t* samples = block + static_cast<std::size_t>(frame) * stride;
         std::int32_t any = 0;
         for (unsigned channel = 0; channel < kChannels; ++channel) any |= samples[channel];
         if (any == 0) {
@@ -2346,7 +2431,9 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
         }
         return true;
     }
-    const long frames = read_gadget(handles.capture, usb.tx_scratch.data());
+    const long frames = read_gadget(handles.capture, usb.tx_scratch.data(), usb.tx_direct.data());
+    // USB 17-32 of the same frames, or null at 16.
+    const std::int32_t* const direct = usb.usb_channels > kChannels ? usb.tx_direct.data() : nullptr;
     if (frames < 0) {
         capture_fault(usb, handles, frames, t);
         return true;
@@ -2375,8 +2462,8 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
     }
     usb.tx_idle_wakes = 0;
     usb.out_count += frames;
-    observe_peaks(usb.tx_scratch.data(), frames, t.out_peak_1, t.out_peak_2);
-    observe_holes(usb.tx_scratch.data(), frames, usb.out_zero_run, t.out_holes, t.out_hole_max);
+    observe_peaks(usb.tx_scratch.data(), frames, kChannels, t.out_peak_1, t.out_peak_2);
+    observe_holes(usb.tx_scratch.data(), frames, kChannels, usb.out_zero_run, t.out_holes, t.out_hole_max);
     if (usb.seq_out.channels != 0) usb.seq_out.observe(usb.tx_scratch.data(), frames, t.seq);
     const auto lead = static_cast<std::int64_t>(net.lead);
     const std::int64_t ceiling = static_cast<std::int64_t>(net.playback.buffer) - static_cast<std::int64_t>(net.guard) -
@@ -2437,6 +2524,9 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
             skip_playback(net, static_cast<snd_pcm_uframes_t>(skip));
         }
         std::int32_t* const primed = usb.tx_scratch.data() + static_cast<std::size_t>(frames - take) * kChannels;
+        // The direct sources drop the same frames; the skip before them is silence on them.
+        const std::int32_t* const primed_direct =
+            direct != nullptr ? direct + static_cast<std::size_t>(frames - take) * kChannels : nullptr;
         if (keep_running) {
             usb.dsp->stage().fade_in_domain(usb16x16::SourceDomain::usb, usb.monitor_prime_frames);
         } else if (usb.dsp != nullptr) {
@@ -2454,13 +2544,13 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
         }
         if (mixing) {
             net.ring.read(net.appl, net.ring_block.data(), static_cast<std::size_t>(take));
-            run_dsp_wide(usb, net, primed, net.ring_block.data(), primed, static_cast<std::size_t>(take), t);
+            run_dsp_wide(usb, net, primed, net.ring_block.data(), primed, static_cast<std::size_t>(take), t, primed_direct);
             t.net_mix_frames.fetch_add(static_cast<std::uint64_t>(take), std::memory_order_relaxed);
         } else {
-            run_dsp(usb, net, primed, take, t);
+            run_dsp(usb, net, primed, take, t, primed_direct);
         }
         usb.net_rendering = mixing;
-        if (!commit_playback(net, primed, static_cast<snd_pcm_uframes_t>(take), t)) {
+        if (!commit_playback(net, primed, static_cast<snd_pcm_uframes_t>(take), t, primed_direct)) {
             return false;
         }
         depth += skip + take;
@@ -2484,21 +2574,21 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
         // The ring's frames for the positions this block lands on, mixed in.
         net.ring.read(net.appl, net.ring_block.data(), static_cast<std::size_t>(frames));
         run_dsp_wide(usb, net, usb.tx_scratch.data(), net.ring_block.data(), usb.tx_scratch.data(),
-                     static_cast<std::size_t>(frames), t);
+                     static_cast<std::size_t>(frames), t, direct);
         t.net_mix_frames.fetch_add(static_cast<std::uint64_t>(frames), std::memory_order_relaxed);
         usb.net_rendering = true;
     } else {
-        run_dsp(usb, net, usb.tx_scratch.data(), frames, t);
+        run_dsp(usb, net, usb.tx_scratch.data(), frames, t, direct);
         usb.net_rendering = false;
     }
-    if (!commit_playback(net, usb.tx_scratch.data(), static_cast<snd_pcm_uframes_t>(frames), t)) return false;
+    if (!commit_playback(net, usb.tx_scratch.data(), static_cast<snd_pcm_uframes_t>(frames), t, direct)) return false;
     depth += frames;
     t.usb_tx_frames.fetch_add(static_cast<std::uint64_t>(frames), std::memory_order_relaxed);
     usb.tx_filter.add(static_cast<int>(depth));
     return true;
 }
 
-// Back, one wake: `frames` of Dante audio at `back` (16 channels), newest last.
+// Back, one wake: `frames` of Dante audio at `back` (the gadget's width, 16 or 32), newest last.
 // `net_taken`: the Inferno capture position after this wake's frames (NetHalf::taken).
 void service_rx(UsbHalf& usb, UsbHandles& handles, const Options& o, const std::int32_t* back, long frames,
                 std::uint64_t net_taken, Telemetry& t) noexcept {
@@ -2524,7 +2614,7 @@ void service_rx(UsbHalf& usb, UsbHandles& handles, const Options& o, const std::
         const std::int64_t real = std::min<std::int64_t>(frames, target);
         long rc = write_gadget(pcm, nullptr, static_cast<snd_pcm_uframes_t>(target - real));
         if (rc >= 0 && real > 0) {
-            rc = write_gadget(pcm, back + static_cast<std::size_t>(frames - real) * kChannels,
+            rc = write_gadget(pcm, back + static_cast<std::size_t>(frames - real) * pcm.channels,
                               static_cast<snd_pcm_uframes_t>(real));
         }
         if (rc >= 0) rc = snd_pcm_start(pcm.handle);
@@ -2585,10 +2675,10 @@ void service_rx(UsbHalf& usb, UsbHandles& handles, const Options& o, const std::
     }
     if (usb.impulse_trace && usb.rx_flowing) {
         trace_returned(usb, back, frames, static_cast<std::int64_t>(net_taken) - frames, frames - take,
-                       usb.in_written, t);
+                       usb.in_written, pcm.channels, t);
     }
     if (take > 0) {
-        const long rc = write_gadget(pcm, back + static_cast<std::size_t>(frames - take) * kChannels,
+        const long rc = write_gadget(pcm, back + static_cast<std::size_t>(frames - take) * pcm.channels,
                                      static_cast<snd_pcm_uframes_t>(take));
         if (rc < 0) {
             playback_fault(usb, handles, rc, t);
@@ -2755,18 +2845,18 @@ bool service(NetHalf& net, UsbHalf& usb, UsbHandles& handles, const Options& o, 
     // The newest selector map, taken whether or not a host is there, so the writer is never kept waiting.
     if (usb.return_ring != nullptr) usb.return_ring->take(usb.return_map);
     if (usb.attached) {
-        // The host's return: the 16 receive channels the selector names, after the print strips
-        // and the dante-capture tap. Receive channels 1-16 of a 16-wide capture pass in place.
+        // The host's return: the 16 (or 32) receive channels the selector names, after the print
+        // strips and the dante-capture tap. The identity over a capture as wide as the gadget passes in place.
         const std::int32_t* back = net.rx_scratch.data();
-        if (received > 0 && !(usb.return_map.identity && net.capture.channels == kChannels)) {
+        if (received > 0 && !(usb.return_map.identity && net.capture.channels == usb.usb_channels)) {
             usb16x16::owner::usb_return::gather(net.rx_scratch.data(), net.capture.channels,
-                                                static_cast<std::size_t>(received), usb.return_map,
+                                                static_cast<std::size_t>(received), usb.return_map, usb.usb_channels,
                                                 usb.rx_scratch.data());
             back = usb.rx_scratch.data();
         }
         if (received > 0) {
-            observe_peaks(back, received, t.back_peak_1, t.back_peak_2);
-            observe_holes(back, received, usb.back_zero_run, t.back_holes, t.back_hole_max);
+            observe_peaks(back, received, usb.usb_channels, t.back_peak_1, t.back_peak_2);
+            observe_holes(back, received, usb.usb_channels, usb.back_zero_run, t.back_holes, t.back_hole_max);
         }
         if (usb.seq_back.channels != 0) usb.seq_back.observe(back, received, t.seq);
         if (usb.holes_back.channels != 0) usb.holes_back.observe(back, received, t.chan_holes);
@@ -2840,7 +2930,7 @@ int main(int argc, char** argv) {
 
     std::printf("START usb16x16-dante-owner mode=%s pcm=%s rate=%u period=%lu buffer=%lu tx_lead=%lu guard=%lu priority=%d "
                 "mlock=%d rt=%d seconds=%u usb=%s usb_period=%lu usb_buffer=%lu rx_queue=%lu rx_slack=%lu kp=%g ki=%g "
-                "seed_ppm=%g seed_from_file=%d prime_drop=%ld capture_drain=%d idle_phase_us=%ld\n",
+                "seed_ppm=%g seed_from_file=%d prime_drop=%ld capture_drain=%d idle_phase_us=%ld%s\n",
                 options.no_usb ? "no-usb" : "usb", options.pcm.c_str(), options.rate, static_cast<unsigned long>(options.period),
                 static_cast<unsigned long>(options.buffer), static_cast<unsigned long>(options.tx_lead),
                 static_cast<unsigned long>(options.guard), options.priority, options.mlock ? 1 : 0,
@@ -2848,7 +2938,9 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long>(options.usb_period), static_cast<unsigned long>(options.usb_buffer),
                 static_cast<unsigned long>(options.rx_queue), static_cast<unsigned long>(options.rx_slack), options.kp,
                 options.ki, options.seed_ppm, seed_from_file ? 1 : 0, options.prime_drop, options.capture_drain ? 1 : 0,
-                options.idle_phase_us);
+                options.idle_phase_us,
+                // The gadget's width only when it is not the 16 every earlier line implied.
+                options.usb_channels != kChannels ? " usb_channels=32" : "");
 
     // 0. The preset, before anything is opened: an owner asked for DSP that ran
     // without it would be measured as if it had filtered.
@@ -2896,6 +2988,9 @@ int main(int argc, char** argv) {
     usb.seq_back.point = 1;
     usb.seq_out.channels = usb.seq_back.channels = std::min(options.seq_check, kChannels);
     usb.holes_back.channels = std::min(options.chan_holes, kChannels);
+    // The return is the gadget's width; both checks read its first 16 channels.
+    usb.usb_channels = options.usb_channels;
+    usb.seq_back.stride = usb.holes_back.stride = options.usb_channels;
     usb.open_phase = options.open_phase;
     usb.impulse_trace = options.impulse_trace;
     usb.prime_drop = options.prime_drop;
@@ -2954,16 +3049,20 @@ int main(int argc, char** argv) {
     // the thread owns every later poll. Only with the USB half.
     static usb16x16::owner::usb_return::ReturnMap return_ring;
     static usb16x16::owner::usb_return::UsbReturnControl return_control(
-        return_ring, {options.usb_return_file, options.usb_return_status}, options.dante_rx_channels);
+        return_ring, {options.usb_return_file, options.usb_return_status}, options.dante_rx_channels,
+        options.usb_channels);
     UsbReturnContext return_context{&return_control};
     pthread_t return_thread{};
     const bool return_enabled = !options.no_usb_return && !options.no_usb;
+    // Without the selector: receive channel n on USB n over the gadget's width (at 16, as always).
+    usb.return_map = usb16x16::owner::usb_return::identity_map(options.usb_channels);
     if (return_enabled) {
         usb.return_ring = &return_ring;
         return_control.poll();
         return_ring.take(usb.return_map);
-        std::printf("USBRETURN following file=%s status=%s capture=%u\n", options.usb_return_file.c_str(),
-                    options.usb_return_status.c_str(), options.dante_rx_channels);
+        std::printf("USBRETURN following file=%s status=%s capture=%u%s\n", options.usb_return_file.c_str(),
+                    options.usb_return_status.c_str(), options.dante_rx_channels,
+                    options.usb_channels != kChannels ? " usb=32" : "");
         print_usb_return("first", return_control);
         return_thread = start_thread(usb_return_entry, &return_context, "usb return");
     }
@@ -2971,14 +3070,15 @@ int main(int argc, char** argv) {
     // the thread owns every later poll. Only with the USB half.
     static usb16x16::owner::dante_tx::TxMap tx_ring;
     static usb16x16::owner::dante_tx::DanteTxControl tx_control(
-        tx_ring, {options.dante_tx_file, options.dante_tx_status}, options.dante_tx_channels);
+        tx_ring, {options.dante_tx_file, options.dante_tx_status}, options.dante_tx_channels, options.usb_channels);
     DanteTxContext tx_context{&tx_control};
     pthread_t tx_thread{};
     const bool tx_enabled = !options.no_dante_tx && !options.no_usb;
     if (tx_enabled) {
         tx_control.poll();
-        std::printf("DANTETX following file=%s status=%s playback=%u\n", options.dante_tx_file.c_str(),
-                    options.dante_tx_status.c_str(), options.dante_tx_channels);
+        std::printf("DANTETX following file=%s status=%s playback=%u%s\n", options.dante_tx_file.c_str(),
+                    options.dante_tx_status.c_str(), options.dante_tx_channels,
+                    options.usb_channels != kChannels ? " usb=32" : "");
         print_dante_tx("first", tx_control);
         tx_thread = start_thread(dante_tx_entry, &tx_context, "dante tx");
     }
@@ -3001,6 +3101,11 @@ int main(int argc, char** argv) {
     if (tx_enabled) {
         net.tx_ring = &tx_ring;
         tx_ring.take(net.tx_map);
+    } else if (options.usb_channels != kChannels) {
+        // Without the map at 32: source n to transmit channel n, the direct half clamped to the width.
+        net.tx_map = usb16x16::owner::dante_tx::identity_map(options.usb_channels);
+        usb16x16::owner::dante_tx::clamp(net.tx_map.direct, options.dante_tx_channels);
+        net.tx_map.identity = usb16x16::owner::dante_tx::is_identity(net.tx_map.dest, net.tx_map.direct);
     }
     net.capture = open_net(options, SND_PCM_STREAM_CAPTURE);
     net.playback = open_net(options, SND_PCM_STREAM_PLAYBACK);

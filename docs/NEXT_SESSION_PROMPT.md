@@ -117,10 +117,16 @@ mockup has nothing left unbuilt that this section knows of.
    high-bandwidth comes before a service form. High-bandwidth MEASURED the same day
    (`uac2-high-bandwidth-6.18.34.patch`, `setup-usb-aoip-32 start hb`): one 32 x 32
    device with all four rates enumerates on `dwc2`; noise probe clean at 48 and at 96
-   through `alsaloop`; 88.2 half read (the loop process ended between runs). Owed: 88.2
-   and 44.1 on it, the owner's 32-wide USB half (in progress, the handoff tail says),
-   the applier / web / page for 32-entry maps, the harness's 16-wide soak and bitexact
-   paths, a service gadget and module installer with rollback, the full battery.
+   through `alsaloop`; 88.2 half read (the loop process ended between runs). The owner
+   has `--usb-channels 16|32` (IMPLEMENTED and MEASURED 2026-12-11, development line,
+   candidate 01d7e4ad on the Pi): on that gadget at 48 kHz, direct, 368 / `daw_timeline`
+   520 x100, noise probe clean, a pass-through channel routed through the loop the same.
+   Owed, in this order: (a) applier, start wrapper key, web service and page for the
+   32-entry `DANTE_TX v=2` / `USB_RETURN v=2` maps; (b) the harness's 16-wide soak and
+   bitexact paths, so a 32-channel soak exists; (c) 44.1, 88.2 and 96 kHz with the owner
+   on the high-bandwidth gadget (96 needs the Dante side moved too), and a preset;
+   (d) a service gadget and module installer with rollback (the 16-channel gadget on the
+   high-bandwidth modules must be measured first); (e) the full battery.
 
 ## Pickup — 2026-11-24: phase 3 and the idle-phase owner are ACCEPTED, folded into the tree and merged to `main` (history; the Pi's state in it is superseded by the 2026-12-11 section, its rules still hold).
 

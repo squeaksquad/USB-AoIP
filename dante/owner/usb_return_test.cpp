@@ -195,6 +195,108 @@ void test_gather() {
     expect(out16[0] == 0 && out16[3] == 7, "beyond the width is silence");
 }
 
+// --usb-channels 32: v=2 files, the missing-file identity over 32, v=1 at 32, the status's two
+// added lines, and v=2 at 16 (USB 17-32 do not exist: dropped and counted).
+std::string seq32(int first, int count) {
+    std::string text;
+    for (int i = 0; i < count; ++i) text += (i ? " " : "") + std::to_string(first + i);
+    return text;
+}
+
+void test_v2_parse() {
+    Parsed p = parse("USB_RETURN v=2\nmap " + seq32(0, 32) + "\n");
+    expect(p.ok && p.entries == 32 && is_identity(p.source) && p.high[0] == 16 && p.high[15] == 31, "v2 identity parses");
+    p = parse(kIdentity);
+    expect(p.ok && p.entries == 16 && p.high == silent_high(), "v1 leaves USB 17-32 silent");
+    p = parse("USB_RETURN v=2\nmap " + seq32(0, 16) + " - 5 5 5 5 5 5 5 5 5 5 5 5 5 5 31\n");
+    expect(p.ok && p.high[0] == -1 && p.high[1] == 5 && p.high[15] == 31, "v2 dashes and duplicates");
+    p = parse("USB_RETURN v=2\nmap " + seq32(0, 31) + "\n");
+    expect(!p.ok && p.error == "map needs 32 entries", "v2 short refused");
+    p = parse("USB_RETURN v=2\nmap " + seq32(0, 32) + " 0\n");
+    expect(!p.ok && p.error == "map has more than 32 entries", "v2 long refused");
+    expect(!parse("USB_RETURN v=2\nmap " + seq32(0, 31) + " 32\n").ok, "v2 32 refused");
+    expect(!parse("USB_RETURN v=3\nmap " + seq32(0, 32) + "\n").ok, "v3 refused");
+    expect(!parse("USB_RETURN v=1\nmap " + seq32(0, 32) + "\n").ok, "v1 with 32 entries refused");
+}
+
+void test_v2_control() {
+    char dir_template[] = "/tmp/usb_return_test32XXXXXX";
+    const char* dir = mkdtemp(dir_template);
+    expect(dir != nullptr, "temp dir 32");
+    if (dir == nullptr) return;
+    const std::string file = std::string(dir) + "/usb-return", status = std::string(dir) + "/usb-return.status";
+    Map seen = identity_map();
+
+    // 32 USB channels, 32-wide capture, no file: identity over 32, passable in place.
+    ReturnMap ring;
+    UsbReturnControl control(ring, {file, status}, 32, 32);
+    control.poll();
+    expect(control.state() == State::def && control.clamped() == 0, "32: no file is default");
+    expect(ring.take(seen) && seen.identity && seen.source[0] == 0 && seen.high[0] == 16 && seen.high[15] == 31,
+           "32: identity over 32");
+    std::string text = slurp(status);
+    expect(text == std::string(kMark) + "\nstate default\nmap " + seq32(0, 16) +
+                       "\ncapture 32\nclamped 0\nreason -\nusb 32\nhigh " + seq32(16, 16) + "\n",
+           "32: status is the six lines, then usb and high");
+
+    // A v1 file at 32: USB 17-32 silent, so not passable in place.
+    spit(file, kIdentity);
+    control.poll();
+    expect(control.state() == State::applied && ring.take(seen) && !seen.identity && seen.high == silent_high(),
+           "32: v1 file leaves USB 17-32 silent");
+    expect(slurp(status).find("high - - - -") != std::string::npos, "32: status says so");
+
+    // A v2 file at 32.
+    spit(file, "USB_RETURN v=2\nmap " + seq32(16, 16) + " " + seq32(0, 16) + "\n");
+    control.poll();
+    expect(control.state() == State::applied && ring.take(seen) && seen.source[0] == 16 && seen.high[0] == 0 && !seen.identity,
+           "32: v2 swapped halves");
+
+    // A 16-wide capture under 32 USB channels: the high half's entries at or above 16 are clamped.
+    ReturnMap ring_narrow;
+    UsbReturnControl narrow(ring_narrow, {file, ""}, 16, 32);
+    spit(file, "USB_RETURN v=2\nmap " + seq32(0, 32) + "\n");
+    narrow.poll();
+    expect(narrow.state() == State::clamped && narrow.clamped() == 16 && ring_narrow.take(seen) &&
+               seen.high == silent_high() && seen.source[15] == 15,
+           "32 over a 16-wide capture: high clamped");
+
+    // 16 USB channels and a v2 file: USB 17-32 do not exist, dropped and counted; the status is the six lines.
+    ReturnMap ring16;
+    UsbReturnControl sixteen(ring16, {file, status}, 32);
+    spit(file, "USB_RETURN v=2\nmap " + seq32(0, 16) + " 0 - - - - - - - - - - - - - - 3\n");
+    sixteen.poll();
+    expect(sixteen.state() == State::clamped && sixteen.clamped() == 2 && sixteen.current().identity &&
+               sixteen.current().high == silent_high(),
+           "16: v2 entries above 16 dropped");
+    text = slurp(status);
+    expect(text.find("usb 32") == std::string::npos && text.find("high") == std::string::npos, "16: no added lines");
+
+    std::remove(file.c_str());
+    std::remove(status.c_str());
+    rmdir(dir);
+}
+
+void test_v2_gather() {
+    constexpr std::size_t width = 32, frames = 2;
+    std::vector<std::int32_t> in(width * frames), out(kMaxOutputs * frames, 99);
+    for (std::size_t f = 0; f < frames; ++f)
+        for (std::size_t c = 0; c < width; ++c) in[f * width + c] = static_cast<std::int32_t>(f * 1000 + c + 1);
+    Map m = identity_map(32);
+    m.source[0] = 31; m.high[0] = 0; m.high[1] = -1; m.identity = false;
+    gather(in.data(), width, frames, m, 32, out.data());
+    expect(out[0] == 32 && out[1] == 2 && out[16] == 1 && out[17] == 0 && out[31] == 32, "32-wide frame 0");
+    expect(out[kMaxOutputs + 16] == 1001 && out[kMaxOutputs + 18] == 1019, "32-wide frame 1");
+    // From a 16-wide capture, USB 17-32 naming receive 16+ read silence.
+    std::vector<std::int32_t> narrow(16 * frames, 7), out32(kMaxOutputs * frames, 99);
+    gather(narrow.data(), 16, frames, identity_map(32), 32, out32.data());
+    expect(out32[15] == 7 && out32[16] == 0 && out32[31] == 0, "beyond a 16-wide capture is silence");
+    // outputs 16 is the 16-wide gather.
+    std::vector<std::int32_t> out16(kOutputs * frames, 99);
+    gather(in.data(), width, frames, m, 16, out16.data());
+    expect(out16[0] == 32 && out16[kOutputs] == 1032, "outputs 16 is the old gather");
+}
+
 }  // namespace
 
 int main() {
@@ -203,6 +305,9 @@ int main() {
     test_ring();
     test_control();
     test_gather();
+    test_v2_parse();
+    test_v2_control();
+    test_v2_gather();
     if (failures == 0) std::printf("usb_return_test: all passed\n");
     return failures == 0 ? 0 : 1;
 }
