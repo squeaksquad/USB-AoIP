@@ -58,7 +58,9 @@ rate_of_conf() {
   [ -r "$1" ] || { echo ""; return; }
   sed -n 's/^[[:space:]]*RATE=//p' "$1" | tail -1
 }
-unit_state() { sys is-active "$1" 2>/dev/null || echo inactive; }
+# systemctl prints the state and also exits non-zero for anything but active:
+# take what it printed, and call a unit it says nothing about inactive.
+unit_state() { local s; s=$(sys is-active "$1" 2>/dev/null) || true; echo "${s:-inactive}"; }
 status_playback() {
   [ -r "$status_path" ] || { echo ""; return; }
   sed -n 's/^playback //p' "$status_path" | tail -1

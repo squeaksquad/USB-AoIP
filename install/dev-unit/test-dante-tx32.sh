@@ -30,7 +30,7 @@ cat > "$tmp/systemctl" <<'STUB'
 #!/bin/bash
 echo "$*" >> "$SYSTEMCTL_LOG"
 if [ "$1" = is-active ]; then
-  case " ${SYSTEMCTL_ACTIVE-usb16x16-dante.service} " in *" $2 "*) echo active ;; *) echo inactive ;; esac
+  case " ${SYSTEMCTL_ACTIVE-usb16x16-dante.service} " in *" $2 "*) echo active ;; *) echo inactive; exit 3 ;; esac   # as systemctl does
 elif [ "$1" = start ] && [ -n "${STATUS_ON_START:-}" ]; then
   tx=$(sed -n 's/^[[:space:]]*TX_CHANNELS[[:space:]]*"\([0-9]*\)".*$/\1/p' "$INFERNO_TARGET" | tail -1)
   mkdir -p "$(dirname "$STATUS_ON_START")"
