@@ -15,7 +15,8 @@
 // The two directions are separate loops because each can run without the
 // other (a host that only plays, or only records). They see the same two
 // clocks with opposite sign, so a direction that starts while the other has
-// settled is seeded with the other's integral, negated by the caller.
+// settled is seeded with the other's integral, negated by the caller. With
+// --tie-pitch one loop drives both controls instead (tied_error, below).
 //
 // No ALSA, no allocation: unit-tested on the Mac (servo_test.cpp).
 #pragma once
@@ -146,6 +147,34 @@ private:
     unsigned held_{0};
     unsigned long rejected_{0};
 };
+
+// The error for one PitchPi that drives both pitch controls (--tie-pitch,
+// docs/design/dante/TIED_PITCH_DESIGN.md), in the outgoing direction's sense:
+// positive when the outgoing lead is deep or the return queue shallow, which
+// both want the host's rate, as the gadget sees it, lowered. The offset x it
+// gives is applied as pitch_value(x, -1) and pitch_value(-x, +1), the same
+// integer, so the two controls never differ.
+//
+// With U the host's rate and D Dante's, in frames a second,
+//   d(tx)/dt = U pitch_c - D,  d(rx)/dt = D - U pitch_p,
+//   d(tx + rx)/dt = U (pitch_c - pitch_p).
+// Two servos with their own targets move the sum whenever they disagree, and
+// every frame it gains comes out of the host's own output buffer. Tied, the sum
+// stays where the primes left it, so the loop can only steer the difference:
+// with both directions flowing the error is half the differential error, which
+// moves at the same frames per ppm-second as one depth alone, so kp and ki keep
+// their meaning and their time constant. Each depth then rests at its target
+// plus half of (sum - target sum). With one direction flowing the other's depth
+// means nothing and the error is the flowing one's own, with its sign.
+[[nodiscard]] inline double tied_error(bool tx_flowing, double tx_figure, double tx_target, bool rx_flowing,
+                                       double rx_figure, double rx_target) noexcept {
+    const double tx_error = tx_figure - tx_target;
+    const double rx_error = rx_figure - rx_target;
+    if (tx_flowing && rx_flowing) return 0.5 * (tx_error - rx_error);
+    if (tx_flowing) return tx_error;
+    if (rx_flowing) return -rx_error;
+    return 0.0;
+}
 
 // The integer the gadget's pitch control takes for an offset in ppm.
 // sign is -1 for Capture Pitch (a deep outgoing buffer wants the gadget to ask

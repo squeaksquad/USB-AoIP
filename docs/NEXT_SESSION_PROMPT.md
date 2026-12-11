@@ -136,10 +136,17 @@ mockup has nothing left unbuilt that this section knows of.
    host-to-device stream alone is whole, and macOS underruns its own output whenever the
    gadget's feedback pitch sits above the return stream's pitch (shown with no owner, at
    32 and at 16 channels: about 3 s at +80 ppm). The owner's two servos differ by 7-23
-   ppm at 32 channels / 96 kHz against 3-7 at 16. Next: an owner candidate with the two
-   pitches tied (or the difference held on the harmless side), tested at 32 / 96 first;
-   find why the outgoing depth starts lower there; re-measure 48 kHz on the 2 x 672
-   module or put 2 x 624 back. After it: 44.1 and 88.2, a preset, the service gadget and
+   ppm at 32 channels / 96 kHz against 3-7 at 16. IMPLEMENTED and MEASURED 21:23 UTC:
+   `--tie-pitch` (one servo on both controls, off by default, candidate 3ca3aa4a on the
+   Pi; `docs/design/dante/TIED_PITCH_DESIGN.md`) and with it 32 / 96 is STILL wrong (ten
+   opens 612-728, the 8-frame step in each): the inference was wrong. Tied, the level is
+   the depths' sum plus 220.4 on every open, the first prime is anchored (sum 436), and
+   1 to 3 s into each open the host's outgoing stream is interrupted: the lead loses 24
+   frames and the level steps 8, or the direction starves and primes a second time at
+   an unchosen depth (5 opens of 11). Next: find what interrupts the stream (the gadget's
+   OUT request lengths across that second, the owner's gap and prime traces, an open with
+   the pitches left at nominal); `hb16` at 96 and 32 / 48 tied were not run, so 48 kHz
+   is still not re-measured on the 2 x 672 module. After it: 44.1 and 88.2, a preset, the service gadget and
    module installer with rollback, the full battery. The far loop is eight wide: a
    32-channel soak through Dante judges eight channels.
 

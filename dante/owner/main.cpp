@@ -122,6 +122,16 @@
 // share moved by that much; the restart puts u_audio's ring position back to 0
 // (uac_pcm_trigger). tx_drained is what was left, as snd_pcm_avail saw it.
 //
+// With --tie-pitch (experiment, off by default) one PitchPi drives both of the
+// gadget's pitch controls, so Capture Pitch and Playback Pitch are always the
+// same integer. Two servos with their own targets move the sum of the two
+// depths whenever they disagree, and every frame the sum gains comes out of
+// the host's output buffer; tied, the sum stays where the primes left it and
+// the loop steers the difference (servo.hpp, tied_error). Both controls hold
+// the one value while either direction flows and go to nominal only when
+// neither does. Each depth rests at its target plus half of (sum - target
+// sum). docs/design/dante/TIED_PITCH_DESIGN.md.
+//
 // With --impulse-trace (diagnostic, off by default) the loop finds impulse
 // onsets on channel 1 (above a quarter of half scale, as the host-driver
 // spike sends them) in both directions: each one the host sends, with its
@@ -355,6 +365,8 @@ struct Options {
     bool capture_drain{false};
     // Experiment (2026-11-20): the idle grid's phase after the host's last block, microseconds. -1 is off.
     long idle_phase_us{-1};
+    // Experiment (2026-12-11): one PitchPi on both pitch controls (TIED_PITCH_DESIGN.md).
+    bool tie_pitch{false};
     // Touch this many kilobytes of the loop thread's stack before it turns real-time, so the
     // loop never grows its stack (a page fault that can sleep). Experiment of 2026-10-13; on by
     // default (64 KiB) since 2026-12-10, the optimization plan's phase 4. 0 is off.
@@ -380,7 +392,7 @@ struct Options {
                "                     [--dante-tx-file PATH] [--dante-tx-status PATH] [--no-dante-tx]\n"
                "                     [--dante-rx-channels 16] [--dante-tx-channels 16]\n"
                "                     [--gap-trace MICROSECONDS] [--event-trace] [--seq-check N] [--chan-holes N] [--open-phase] [--impulse-trace] [--prime-drop D]\n"
-               "                     [--capture-drain]\n"
+               "                     [--capture-drain] [--tie-pitch]\n"
                "                     [--stack-prefault KILOBYTES]\n"
                "                     [--no-mlock] [--no-rt]\n"
                "  --no-usb    network half only: silence out, capture discarded, the gadget never opened\n"
@@ -442,6 +454,8 @@ struct Options {
                "  --capture-drain  experiment: restart the gadget capture PCM when the host stops sending\n"
                "  --idle-phase  experiment: the idle grid ticks this many microseconds (0..999) after the phase the\n"
                "                host's blocks last arrived on, whatever the wakes in between spent working\n"
+               "  --tie-pitch   experiment: one servo drives Capture Pitch and Playback Pitch to the same value,\n"
+               "                so the sum of the two depths stays where the primes left it\n"
                "  --stack-prefault   touch this much of the loop's stack (KiB) before it turns real-time;\n"
                "                     default 64, 0 is off\n"
                "  --no-mlock, --no-rt   for an unprivileged trial only\n",
@@ -470,6 +484,7 @@ Options parse_options(int argc, char** argv) {
         if (a == "--open-phase") { o.open_phase = true; continue; }
         if (a == "--impulse-trace") { o.impulse_trace = true; continue; }
         if (a == "--capture-drain") { o.capture_drain = true; continue; }
+        if (a == "--tie-pitch") { o.tie_pitch = true; continue; }
         if (a == "--no-monitor") { o.no_monitor = true; continue; }
         if (a == "--no-usb-return") { o.no_usb_return = true; continue; }
         if (a == "--no-dante-tx") { o.no_dante_tx = true; continue; }
@@ -694,6 +709,10 @@ struct Telemetry {
     std::atomic<bool> rx_flowing{false};
     std::atomic<int> wanted_capture_pitch{kNominalPitch};
     std::atomic<int> wanted_playback_pitch{kNominalPitch};
+    // --tie-pitch: bumped when a direction starts to flow. u_audio puts a stream's pitch back to
+    // nominal when the host starts it, and tied, the wanted value need not have changed since the
+    // steward last wrote it; the steward then writes both again whatever it remembers.
+    std::atomic<unsigned> pitch_epoch{0};
     // Depths after each write, as the servos see them: the last one-second means, in milliframes.
     std::atomic<std::int64_t> tx_mean_milli{0};
     std::atomic<std::int64_t> rx_mean_milli{0};
@@ -1638,6 +1657,8 @@ struct PitchControl {
         written_playback = static_cast<int>(snd_ctl_elem_value_get_integer(playback, 0));
         return 0;
     }
+    // What write() remembers is no longer what the gadget holds: the next write goes through.
+    void forget() noexcept { written_capture = written_playback = 0; }
     int write(int capture_pitch, int playback_pitch) {
         if (ctl == nullptr) return 0;
         int first = 0;
@@ -1730,6 +1751,7 @@ void* steward_entry(void* argument) {
     Telemetry& t = *context.telemetry;
     UsbHandles& usb = *context.handles;
     PitchControl pitch;
+    unsigned pitch_epoch_seen{0};
     std::int64_t next_try = 0;
     int last_reported = 1;   // not an ALSA error, so the first failure is printed
     // The host rates last reported as refused, so a refusal is printed once and its end once.
@@ -1755,6 +1777,11 @@ void* steward_entry(void* argument) {
         }
         const auto owner = static_cast<UsbOwner>(t.usb_owner.load(std::memory_order_acquire));
         if (owner == UsbOwner::loop) {
+            const unsigned epoch = t.pitch_epoch.load(std::memory_order_acquire);
+            if (epoch != pitch_epoch_seen) {
+                pitch_epoch_seen = epoch;
+                pitch.forget();
+            }
             const int rc = pitch.write(t.wanted_capture_pitch.load(std::memory_order_relaxed),
                                        t.wanted_playback_pitch.load(std::memory_order_relaxed));
             if (rc < 0) t.pitch_write_errors.fetch_add(1, std::memory_order_relaxed);
@@ -1907,6 +1934,8 @@ struct UsbHalf {
     std::int64_t next_servo_ns{0};
     usb16x16::owner::PitchPi tx_servo;
     usb16x16::owner::PitchPi rx_servo;
+    // --tie-pitch: tx_servo is the one servo, in the outgoing sense; rx_servo mirrors its integral.
+    bool tie_pitch{false};
     Scratch tx_scratch{};
     // --usb-channels 32: USB 17-32 of the same frames as tx_scratch (16 a frame), the direct sources.
     Scratch tx_direct{};
@@ -2008,6 +2037,14 @@ void set_tx_state(UsbHalf& usb, TxState state, Telemetry& t) noexcept {
     if (state == TxState::idle) usb.out_count = 0;
     t.tx_state.store(static_cast<int>(state), std::memory_order_relaxed);
     usb.tx_filter.restart();
+    if (usb.tie_pitch) {
+        // Tied: both controls keep the one value while the return flows; nominal when neither flows.
+        if (state != TxState::flow && !usb.rx_flowing) {
+            t.wanted_capture_pitch.store(kNominalPitch, std::memory_order_relaxed);
+            t.wanted_playback_pitch.store(kNominalPitch, std::memory_order_relaxed);
+        }
+        return;
+    }
     if (state != TxState::flow) t.wanted_capture_pitch.store(kNominalPitch, std::memory_order_relaxed);
 }
 
@@ -2015,7 +2052,21 @@ void set_rx_flowing(UsbHalf& usb, bool flowing, Telemetry& t) noexcept {
     usb.rx_flowing = flowing;
     t.rx_flowing.store(flowing, std::memory_order_relaxed);
     usb.rx_filter.restart();
+    if (usb.tie_pitch) {
+        if (!flowing && usb.tx != TxState::flow) {
+            t.wanted_capture_pitch.store(kNominalPitch, std::memory_order_relaxed);
+            t.wanted_playback_pitch.store(kNominalPitch, std::memory_order_relaxed);
+        }
+        return;
+    }
     if (!flowing) t.wanted_playback_pitch.store(kNominalPitch, std::memory_order_relaxed);
+}
+
+// --tie-pitch: both controls from the one servo's output, and the mirror kept.
+void store_tied_pitch(UsbHalf& usb, Telemetry& t) noexcept {
+    usb.rx_servo.restart(-usb.tx_servo.integral());
+    t.wanted_capture_pitch.store(usb16x16::owner::pitch_value(usb.tx_servo.output(), -1), std::memory_order_relaxed);
+    t.wanted_playback_pitch.store(usb16x16::owner::pitch_value(-usb.tx_servo.output(), +1), std::memory_order_relaxed);
 }
 
 // Hand the gadget back to the steward to be closed and looked for again.
@@ -2561,6 +2612,14 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
         t.tx_prime_dropped.store(frames - take, std::memory_order_relaxed);
         t.tx_prime_start.store(usb.out_count - frames, std::memory_order_relaxed);
         publish_trace(usb, t);
+        if (usb.tie_pitch) {
+            // Tied: joining a flowing return keeps the servo as it is; the first to flow restarts it.
+            if (!usb.rx_flowing) usb.tx_servo.restart(usb.tx_servo.integral());
+            set_tx_state(usb, TxState::flow, t);
+            store_tied_pitch(usb, t);
+            t.pitch_epoch.fetch_add(1, std::memory_order_release);
+            return true;
+        }
         // Both directions see the same two clocks with opposite sign.
         usb.tx_servo.restart(usb.rx_flowing && usb.rx_servo.settled() ? -usb.rx_servo.integral() : usb.tx_servo.integral());
         set_tx_state(usb, TxState::flow, t);
@@ -2635,7 +2694,12 @@ void service_rx(UsbHalf& usb, UsbHandles& handles, const Options& o, const std::
     // The host is pulling when the queue went down since the last write.
     if (usb.rx_last_after - queue > 0) {
         usb.rx_idle_wakes = 0;
-        if (!usb.rx_flowing) {
+        if (!usb.rx_flowing && usb.tie_pitch) {
+            if (usb.tx != TxState::flow) usb.tx_servo.restart(usb.tx_servo.integral());
+            set_rx_flowing(usb, true, t);
+            store_tied_pitch(usb, t);
+            t.pitch_epoch.fetch_add(1, std::memory_order_release);
+        } else if (!usb.rx_flowing) {
             usb.rx_servo.restart(usb.tx == TxState::flow && usb.tx_servo.settled() ? -usb.tx_servo.integral()
                                                                                    : usb.rx_servo.integral());
             set_rx_flowing(usb, true, t);
@@ -2727,11 +2791,45 @@ void sample_open_phase(UsbHalf& usb, std::int64_t now, Telemetry& t) noexcept {
     t.open_phase_count.fetch_add(1, std::memory_order_release);
 }
 
+// --tie-pitch, once a second: one PI law on both controls. It moves only in a
+// second when every flowing direction's filter closed, so a second one filter
+// held back as an artefact (at most five in a row) holds the pitch rather than
+// switching the error's form for a second; the telemetry is what it is untied.
+void run_tied_servo(UsbHalf& usb, const Options& o, double interval, Telemetry& t) noexcept {
+    double tx_figure = 0.0;
+    double rx_figure = 0.0;
+    const bool tx_closed = usb.tx_filter.finish(tx_figure);
+    t.tx_mean_milli.store(std::llround(usb.tx_filter.last_figure() * 1000.0), std::memory_order_relaxed);
+    const bool rx_closed = usb.rx_filter.finish(rx_figure);
+    t.rx_mean_milli.store(std::llround(usb.rx_filter.last_figure() * 1000.0), std::memory_order_relaxed);
+    t.servo_rejected.store(usb.tx_filter.rejected() + usb.rx_filter.rejected(), std::memory_order_relaxed);
+    const bool tx_flowing = usb.tx == TxState::flow;
+    const bool rx_flowing = usb.rx_flowing;
+    if (!tx_flowing && !rx_flowing) return;
+    if ((!tx_flowing || tx_closed) && (!rx_flowing || rx_closed)) {
+        usb.tx_servo.update(usb16x16::owner::tied_error(tx_flowing, tx_figure, static_cast<double>(o.tx_lead), rx_flowing,
+                                                        rx_figure, static_cast<double>(o.rx_queue)),
+                            interval);
+        store_tied_pitch(usb, t);
+        t.tx_integral_milli.store(std::llround(usb.tx_servo.integral() * 1000.0), std::memory_order_relaxed);
+        t.rx_integral_milli.store(std::llround(usb.rx_servo.integral() * 1000.0), std::memory_order_relaxed);
+    }
+    // The host's clock against Dante's: the one integral, once it has had time to mean something.
+    if (usb.tx_servo.settled()) {
+        t.ppm_estimate_milli.store(std::llround(usb.tx_servo.integral() * 1000.0), std::memory_order_relaxed);
+        t.ppm_known.store(true, std::memory_order_release);
+    }
+}
+
 // Once a second: each flowing direction's mean depth through its PI law.
 void run_servos(UsbHalf& usb, const Options& o, std::int64_t now, Telemetry& t) noexcept {
     if (now < usb.next_servo_ns) return;
     const double interval = usb.next_servo_ns == 0 ? 1.0 : 1.0 + static_cast<double>(now - usb.next_servo_ns) / 1e9;
     usb.next_servo_ns = now + 1000000000LL;
+    if (usb.tie_pitch) {
+        run_tied_servo(usb, o, interval, t);
+        return;
+    }
     double figure = 0.0;
     const bool tx_closed = usb.tx_filter.finish(figure);
     if (usb.tx == TxState::flow && tx_closed) {
@@ -2930,7 +3028,7 @@ int main(int argc, char** argv) {
 
     std::printf("START usb16x16-dante-owner mode=%s pcm=%s rate=%u period=%lu buffer=%lu tx_lead=%lu guard=%lu priority=%d "
                 "mlock=%d rt=%d seconds=%u usb=%s usb_period=%lu usb_buffer=%lu rx_queue=%lu rx_slack=%lu kp=%g ki=%g "
-                "seed_ppm=%g seed_from_file=%d prime_drop=%ld capture_drain=%d idle_phase_us=%ld%s\n",
+                "seed_ppm=%g seed_from_file=%d prime_drop=%ld capture_drain=%d idle_phase_us=%ld%s%s\n",
                 options.no_usb ? "no-usb" : "usb", options.pcm.c_str(), options.rate, static_cast<unsigned long>(options.period),
                 static_cast<unsigned long>(options.buffer), static_cast<unsigned long>(options.tx_lead),
                 static_cast<unsigned long>(options.guard), options.priority, options.mlock ? 1 : 0,
@@ -2940,7 +3038,9 @@ int main(int argc, char** argv) {
                 options.ki, options.seed_ppm, seed_from_file ? 1 : 0, options.prime_drop, options.capture_drain ? 1 : 0,
                 options.idle_phase_us,
                 // The gadget's width only when it is not the 16 every earlier line implied.
-                options.usb_channels != kChannels ? " usb_channels=32" : "");
+                options.usb_channels != kChannels ? " usb_channels=32" : "",
+                // Likewise the tied pitch, only when it is on.
+                options.tie_pitch ? " tie_pitch=1" : "");
 
     // 0. The preset, before anything is opened: an owner asked for DSP that ran
     // without it would be measured as if it had filtered.
@@ -2983,6 +3083,7 @@ int main(int argc, char** argv) {
     usb.rx_servo = usb16x16::owner::PitchPi({options.kp, options.ki, 250.0});
     usb.tx_servo.restart(options.seed_ppm);
     usb.rx_servo.restart(-options.seed_ppm);
+    usb.tie_pitch = options.tie_pitch;
     if (dsp.enabled()) usb.dsp = &dsp;
     usb.seq_out.point = 0;
     usb.seq_back.point = 1;
