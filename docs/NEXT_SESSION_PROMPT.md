@@ -131,10 +131,15 @@ mockup has nothing left unbuilt that this section knows of.
    with about 1,600 zero runs a second). The three controls (MEASURED 20:10 UTC) put it on
    32 channels at 96: 32 at 48 is anchored (368 on ten opens), 16 channels on the
    high-bandwidth modules at 96 read the installed 668, and `req_number` 8 anchors the
-   level at 680 but leaves impulses 8 frames early at the start and end of runs. Not
-   located. Start with the owner's diagnostics on that case (`--open-phase`,
-   `--impulse-trace`, `--gap-trace`) and the start-offset kernel instrument rebased on
-   the high-bandwidth modules. After it: 44.1 and 88.2, a preset, the service gadget and
+   level at 680 but leaves impulses 8 frames early at the start and end of runs. FOUND
+   20:46 UTC: the owner moves every frame by one constant amount (impulse trace), the
+   host-to-device stream alone is whole, and macOS underruns its own output whenever the
+   gadget's feedback pitch sits above the return stream's pitch (shown with no owner, at
+   32 and at 16 channels: about 3 s at +80 ppm). The owner's two servos differ by 7-23
+   ppm at 32 channels / 96 kHz against 3-7 at 16. Next: an owner candidate with the two
+   pitches tied (or the difference held on the harmless side), tested at 32 / 96 first;
+   find why the outgoing depth starts lower there; re-measure 48 kHz on the 2 x 672
+   module or put 2 x 624 back. After it: 44.1 and 88.2, a preset, the service gadget and
    module installer with rollback, the full battery. The far loop is eight wide: a
    32-channel soak through Dante judges eight channels.
 

@@ -1,11 +1,9 @@
 --- a/drivers/usb/gadget/function/f_uac2.c
 +++ b/drivers/usb/gadget/function/f_uac2.c
-@@ -733,6 +733,16 @@
- 			(DIV_ROUND_UP(srate, factor / (1 << (bint - 1))) + 1);
- 	}
+@@ -735,11 +735,22 @@
  	return max_size_bw;
-+}
-+
+ }
+ 
 +/*
 + * The bytes an isochronous endpoint carries in one service interval: at high
 + * speed wMaxPacketSize bits 12:11 say how many additional transactions a
@@ -14,10 +12,10 @@
 +static u16 uac2_ep_interval_bytes(const struct usb_endpoint_descriptor *ep_desc)
 +{
 +	return usb_endpoint_maxp(ep_desc) * usb_endpoint_maxp_mult(ep_desc);
- }
- 
++}
++
  static int set_ep_max_packet_size_bint(struct device *dev, const struct f_uac2_opts *uac2_opts,
-@@ -740,6 +750,7 @@
+ 	struct usb_endpoint_descriptor *ep_desc,
  	enum usb_device_speed speed, bool is_playback)
  {
  	u16 max_size_bw, max_size_ep;
@@ -49,24 +47,37 @@
  		break;
  
  	default:
-@@ -794,7 +821,15 @@
+@@ -794,7 +821,28 @@
  		max_size_bw = max_size_ep;
  	}
  
 -	ep_desc->wMaxPacketSize = cpu_to_le16(max_size_bw);
 +	max_packet = max_size_bw;
 +	if (speed == USB_SPEED_HIGH && max_size_bw > 1024) {
++		/*
++		 * Each transaction holds whole sample frames: a host that fills
++		 * a transaction with whole frames only (macOS does) can then send
++		 * every frame the interval is sized for. 32 channels of 24 bits at
++		 * 96 kHz: 13 frames, 1248 bytes, as 2 x 672 (7 frames each) and
++		 * not 2 x 624 (6.5 frames each, of which such a host uses 6).
++		 */
++		u16 frame = (is_playback ? num_channels(uac2_opts->p_chmask) * uac2_opts->p_ssize
++					 : num_channels(uac2_opts->c_chmask) * uac2_opts->c_ssize);
 +		u16 transactions = DIV_ROUND_UP(max_size_bw, 1024);
++		u16 size = roundup(DIV_ROUND_UP(max_size_bw, transactions), frame);
 +
-+		max_packet = DIV_ROUND_UP(max_size_bw, transactions) |
-+			((transactions - 1) << 11);
++		if (size > 1024) {
++			size = rounddown(1024, frame);
++			transactions = min_t(u16, DIV_ROUND_UP(max_size_bw, size), 3);
++		}
++		max_packet = size | ((transactions - 1) << 11);
 +	}
 +
 +	ep_desc->wMaxPacketSize = cpu_to_le16(max_packet);
  	ep_desc->bInterval = bint;
  
  	return 0;
-@@ -1354,10 +1389,10 @@
+@@ -1354,10 +1402,10 @@
  
  	agdev->in_ep_maxpsize = max_t(u16,
  				le16_to_cpu(fs_epin_desc.wMaxPacketSize),
