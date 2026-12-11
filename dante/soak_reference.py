@@ -51,6 +51,14 @@ The stimulus is the computer's side only: a state that makes a source on the
 Dante side audible (the owner then mixes the far loop's return into what it
 sends) is evidence this cannot decide, and the export refuses it.
 
+A 32-channel capture (`USB-AoIP 32`, 2026-12-11). The harness drives channels 1-16
+with the stimulus it drives on the 16-channel device and 17-32 with a second
+stream, and keeps 32 channels in each window. The reference is the preset's, 16
+channels wide, so only channels 1-16 are compared: alignment, the window and the
+zeros are judged on 1..min(loop, 16). A zero run on a looped channel above 16 is
+evidence this cannot decide (inconclusive, never a pass); 17-32's statistics are
+still held to the capture's own rules.
+
   soak_reference.py REPORT.json ARTIFACT.dsp --host-gain GAIN.json [--output DIR]
                     [--loop-channels N] [--monitor-state FILE [--monitor-limits FILE]]
 
@@ -70,6 +78,8 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+REFERENCE_CHANNELS = 16                # the preset reference's width
+STIMULUS_SEED_HIGH = 0x85ebca6b        # the harness's stream on channels 17-32 of a 32-channel device
 EXPORTER = HERE / 'owner' / 'reference_export.cpp'
 CORE = HERE.parent / 'dsp-core' / 'src' / 'bridge_core.cpp'
 STRIP_CORE = HERE.parent / 'dsp-core' / 'src' / 'input_strip.cpp'
@@ -105,10 +115,10 @@ def integer(value, low, high):
     return type(value) is int and low <= value <= high
 
 
-def decode(frame):
-    """One captured frame as sixteen values in 24-bit codes (not rounded)."""
+def decode(frame, width=16):
+    """One captured frame as `width` (16 or 32) values in 24-bit codes (not rounded)."""
     bits = frame['sampleBits']
-    require(len(bits) == 16 and all(integer(b, 0, 2**32 - 1) for b in bits), 'invalid sample bits')
+    require(len(bits) == width and all(integer(b, 0, 2**32 - 1) for b in bits), 'invalid sample bits')
     values = [struct.unpack('<f', struct.pack('<I', b))[0] for b in bits]
     require(all(math.isfinite(v) and abs(v) < 1 for v in values), 'invalid or full-scale sample')
     return [v * 8388608 for v in values]
@@ -136,11 +146,27 @@ def report_rate(report):
     return int(rate)
 
 
+def report_width(report):
+    """The capture's channel count: 16, or 32 with the event capture saying so."""
+    device = report['device']
+    width = device['input']['channels']
+    require(width in (16, 32) and device['output']['channels'] == width, 'unsupported channel count')
+    ec = report['eventCapture']
+    if width == 16:
+        require('channelCount' not in ec and 'stimulusSeedHigh' not in ec, 'unsupported event evidence: width')
+    else:
+        require(ec.get('channelCount') == width and ec.get('stimulusSeedHigh') == STIMULUS_SEED_HIGH,
+                'unsupported event evidence: width')
+    return width
+
+
 def validate_evidence(report, loop=16):
     """The capture is whole and its event records are self-consistent. Returns the events.
     Only channels 1..loop are looped back (2026-10-29: 8 at 96 kHz, where MADI halves):
-    the rest return silence, so their events and statistics are not evidence and are left out."""
-    require(integer(loop, 1, 16), 'unsupported loop width')
+    the rest return silence, so their events and statistics are not evidence and are left out.
+    On a 32-channel capture only channels 1-16 can be compared with the reference: a looped
+    event above 16 cannot be decided."""
+    require(integer(loop, 1, 32), 'unsupported loop width')
     require(report.get('kind') == 'continuous-activity-not-latency', 'unsupported stimulus report')
     require(report['amplitude'] == 0.1 and report['warmupSeconds'] == 2, 'unsupported amplitude/warmup')
     require(integer(report['seconds'], 5, POLICY['maximumSeconds']), 'unsupported duration')
@@ -150,9 +176,8 @@ def validate_evidence(report, loop=16):
     require(report['inputFrames'] == report['outputFrames'] == total, 'incomplete frame counts')
     for key in ('inputDiscontinuities', 'outputDiscontinuities', 'invalidBuffers', 'invalidTimestamps'):
         require(report[key] == 0, 'capture integrity error: ' + key)
-    device = report['device']
-    for direction in ('input', 'output'):
-        require(device[direction]['channels'] == 16, 'unsupported channel count')
+    width = report_width(report)
+    require(loop <= width, 'unsupported loop width')
     ec = report['eventCapture']
     for key, expected in dict(version=1, stimulus='xorshift32-interleaved-float32', stimulusSeed=0x9e3779b9,
                               beforeFrames=16, afterFrames=16, thresholdFrames=4, frameLimitPerEvent=96,
@@ -163,16 +188,18 @@ def validate_evidence(report, loop=16):
                                       f"{ec['eventLimit']}); shorten the soak or raise the harness's limit")
     events = ec['events']
     require(ec['triggeredEvents'] == len(events) <= ec['eventLimit'], 'missing event records')
-    longest = [0] * 16
+    longest = [0] * width
     origin = None
     identities = set()
     seen = {}
     looped = []
     for event in events:
         c, start, run = event['channel'], event['startInputFrame'], event['zeroFrames']
-        require(integer(c, 1, 16), 'invalid event coordinates')
+        require(integer(c, 1, width), 'invalid event coordinates')
         if c > loop:
             continue
+        require(c <= REFERENCE_CHANNELS, f'a zero run on channel {c}: the preset reference covers channels '
+                                         f'1-{REFERENCE_CHANNELS} only, so it cannot be checked')
         looped.append(event)
         require(integer(start, warmup, total - 1) and integer(run, 4, 64), 'invalid event coordinates')
         require((c, start) not in identities, 'duplicate event')
@@ -199,12 +226,12 @@ def validate_evidence(report, loop=16):
                         frame['outputCallbackSampleTime'], count)
             require(seen.setdefault(frame['inputFrame'], identity) == identity,
                     'overlapping event windows contradict each other')
-            values.append(decode(frame))
+            values.append(decode(frame, width))
         require(all(values[i][c - 1] == 0 for i in range(16, 16 + run)) and
                 values[15][c - 1] != 0 and values[16 + run][c - 1] != 0,
                 'zero-run metadata contradicts sample bits')
         longest[c - 1] = max(longest[c - 1], run)
-    require(len(report['channels']) == 16, 'missing aggregate channels')
+    require(len(report['channels']) == width, 'missing aggregate channels')
     for c, stats in enumerate(report['channels'][:loop]):
         require(stats['samples'] == total - warmup and stats['nonFinite'] == stats['fullScaleSamples'] == 0,
                 f'channel {c + 1}: short, non-finite or full-scale')
@@ -259,16 +286,18 @@ def check_windows(report, events, reference, input_gain, loop=16):
     result = {'policy': POLICY, 'status': 'inconclusive', 'wholeRunValidated': False,
               'coveredInputFrames': 0, 'events': []}
     limit = POLICY['maximumErrorLSB']
+    judged = min(loop, REFERENCE_CHANNELS)
     try:
+        width = report_width(report)
         if not events:
             result.update(status='no-events', reason='no zero run of four or more on any channel')
             return result
         common = None
         covered = set()
         for event in events:
-            values = [decode(f) for f in event['frames']]
+            values = [decode(f, width) for f in event['frames']]
             channel, run = event['channel'] - 1, event['zeroFrames']
-            anchors = [c for c in range(loop) if c != channel and
+            anchors = [c for c in range(judged) if c != channel and
                        max(v[c] for v in values[:16]) - min(v[c] for v in values[:16]) >= POLICY['minimumAnchorRangeLSB']]
             require(anchors, 'no other channel carries enough signal to align on')
             anchor = anchors[0]   # fixed channel order, chosen without looking at the reference
@@ -288,7 +317,7 @@ def check_windows(report, events, reference, input_gain, loop=16):
             worst = 0.0
             for i, row in enumerate(values):
                 expected = reference.row(first + i)
-                error = max(abs(row[c] - expected[c] * input_gain) for c in range(loop))
+                error = max(abs(row[c] - expected[c] * input_gain) for c in range(judged))
                 worst = max(worst, error)
                 if error > limit:
                     raise SignalMismatch(f'unexplained sample at input frame {event["frames"][i]["inputFrame"]} '
@@ -385,6 +414,8 @@ def analyze(report_path, artifact, work, gain_path, loop=16, monitor_state=None,
             result['evidenceComplete'] = True
         result.update(hostGain={'output': output_gain, 'input': input_gain}, hostGainSHA256=sha(gain_path),
                       loopChannels=loop)
+        if report_width(report) != REFERENCE_CHANNELS:
+            result.update(deviceChannels=report_width(report), judgedChannels=min(loop, REFERENCE_CHANNELS))
         result.update(reportSHA256=sha(report_path), checkerSHA256=sha(__file__), artifact=str(artifact),
                       seconds=report['seconds'],
                       longestZeroRuns=[c['longestZeroRun'] for c in report['channels']])
@@ -408,7 +439,8 @@ def main(argv=None):
                         help="the harness's hostgain (or bitexact) report, measured at the capture's rate")
     parser.add_argument('--output', type=Path, help='write result.json here (the directory is created)')
     parser.add_argument('--loop-channels', type=int, default=16,
-                        help='only channels 1..N are looped back and judged (default 16)')
+                        help='only channels 1..N are looped back (default 16; up to 32 on a 32-channel '
+                             'capture, of which the reference judges 1-16)')
     parser.add_argument('--monitor-state', type=Path,
                         help="the monitor's state file as the owner read it (/run/usb-aoip-monitor/state); "
                              'the reference then applies the monitor block at rest')
@@ -427,6 +459,9 @@ def main(argv=None):
     for event in events:
         by_channel.setdefault(event['channel'], []).append(event['zeroFrames'])
     print(f"reference: {result['status']}" + (f" - {result['reason']}" if result.get('reason') else ''))
+    if result.get('deviceChannels'):
+        print(f"  a {result['deviceChannels']}-channel capture: the preset reference judged channels "
+              f"1-{result['judgedChannels']} only")
     if events:
         print('  ' + '; '.join(f"ch{c}: {len(runs)} run(s), longest {max(runs)}" for c, runs in sorted(by_channel.items())) +
               f"; worst error {max(e['maximumErrorLSB'] for e in events):.2f} codes; one alignment "

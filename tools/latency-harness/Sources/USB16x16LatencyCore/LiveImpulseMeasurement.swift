@@ -65,7 +65,9 @@ public struct LiveMeasurementConfiguration: Codable, Equatable, Sendable {
 }
 
 struct DeterministicChannelLoad {
-    private var state: UInt32 = 0x9e37_79b9
+    private var state: UInt32
+
+    init(seed: UInt32 = 0x9e37_79b9) { state = seed }
 
     mutating func next(amplitude: Float) -> Float {
         state ^= state << 13
@@ -419,18 +421,25 @@ public enum LiveImpulseMeasurement {
             let markers = state.impulseOutputSampleTimes.map { Int(($0 - (state.inputBaseSampleTime ?? 0)).rounded()) }
             try? (markers.map(String.init).joined(separator: ",") + "\n").write(toFile: dumpPath + ".markers", atomically: true, encoding: .utf8)
         }
-        FileHandle.standardError.write(Data((
-            "diag: callbacks=\(state.callbackCount) inputWithData=\(state.inputCallbacksWithData)" +
-            " inputSkipped=\(state.inputCallbacksSkipped) copiedFrames=\(state.copiedFrames)" +
-            " placementMisses=\(state.placementMisses) rawInputPeak=\(state.rawInputPeak)" +
-            " capturePeak=\(state.capture.map(abs).max() ?? 0)" +
-            " firstOut=\(state.firstOutputSampleTime ?? -1) firstIn=\(state.firstInputSampleTime ?? -1)" +
-            " lastIn=\(state.lastInputSampleTime ?? -1) firstInBytes=\(state.firstInputByteSize)" +
-            " outputFrames=\(state.outputFrameCounter) inDisc=\(state.inputDiscontinuities)" +
-            " outDisc=\(state.outputDiscontinuities)" +
-            " peakIndex=\(peakIndexOf(state.capture)) captureCount=\(state.capture.count)" +
-            " markers=\(state.impulseOutputSampleTimes.prefix(4).map { Int(($0 - (state.inputBaseSampleTime ?? 0)).rounded()) })" +
-            " nonZeroSpan=\(nonZeroSpanOf(state.capture))\n").utf8))
+        // Built in parts: one expression of this size times out the Swift 6.4 type checker.
+        let capturePeak: Float = state.capture.map(abs).max() ?? 0
+        let firstOut: Double = state.firstOutputSampleTime ?? -1
+        let firstIn: Double = state.firstInputSampleTime ?? -1
+        let lastIn: Double = state.lastInputSampleTime ?? -1
+        let base: Double = state.inputBaseSampleTime ?? 0
+        let diagMarkers: [Int] = state.impulseOutputSampleTimes.prefix(4).map { Int(($0 - base).rounded()) }
+        var diag = "diag: callbacks=\(state.callbackCount) inputWithData=\(state.inputCallbacksWithData)"
+        diag += " inputSkipped=\(state.inputCallbacksSkipped) copiedFrames=\(state.copiedFrames)"
+        diag += " placementMisses=\(state.placementMisses) rawInputPeak=\(state.rawInputPeak)"
+        diag += " capturePeak=\(capturePeak)"
+        diag += " firstOut=\(firstOut) firstIn=\(firstIn)"
+        diag += " lastIn=\(lastIn) firstInBytes=\(state.firstInputByteSize)"
+        diag += " outputFrames=\(state.outputFrameCounter) inDisc=\(state.inputDiscontinuities)"
+        diag += " outDisc=\(state.outputDiscontinuities)"
+        diag += " peakIndex=\(peakIndexOf(state.capture)) captureCount=\(state.capture.count)"
+        diag += " markers=\(diagMarkers)"
+        diag += " nonZeroSpan=\(nonZeroSpanOf(state.capture))\n"
+        FileHandle.standardError.write(Data(diag.utf8))
         guard waitResult == .success else {
             throw LiveMeasurementError.timedOut(
                 callbacks: state.callbackCount,

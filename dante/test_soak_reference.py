@@ -204,6 +204,62 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaises(sr.EvidenceError):
             sr.validate_evidence(rep, loop=0)
 
+    def test_a_32_channel_capture_is_judged_on_channels_1_to_16(self):
+        # USB-AoIP 32 (2026-12-11): 32 channels in each window, the reference 16 wide.
+        def widen(rep, upper=lambda frame, c: bits(0.01 + c / 1000)):
+            rep['device']['input']['channels'] = rep['device']['output']['channels'] = 32
+            rep['eventCapture'].update(channelCount=32, stimulusSeedHigh=0x85ebca6b)
+            rep['channels'] += [dict(rep['channels'][0], longestZeroRun=1) for _ in range(16)]
+            for e in rep['eventCapture']['events']:
+                for frame in e['frames']:
+                    frame['sampleBits'] += [upper(frame, c) for c in range(16, 32)]
+            return rep
+        def judge(rep, loop):
+            try:
+                events = sr.validate_evidence(rep, loop)
+            except sr.EvidenceError as error:
+                return {'status': 'inconclusive', 'reason': str(error)}
+            return sr.check_windows(rep, events, FakeReference(RUNS), GAIN, loop=loop)
+        for loop in (16, 32):
+            result = judge(widen(report(good_events())), loop)
+            self.assertEqual(result['status'], 'matched-events', result.get('reason'))
+            self.assertEqual(len(result['events']), 3)
+        # Channels 17-32 are not compared with the reference, but a hole on 1-16 is still a hole.
+        rep = widen(report(good_events()))
+        rep['eventCapture']['events'][0]['frames'][20]['sampleBits'][3] = bits(0.001)
+        self.assertEqual(judge(rep, 32)['status'], 'inconclusive')
+        rep = widen(report(good_events()))
+        hole = event(5, 220000, 5, {5: [(220000 - LAG, 5)]})
+        rep['eventCapture']['events'].append(hole); rep['eventCapture']['triggeredEvents'] += 1
+        rep['channels'][5]['longestZeroRun'] = 5
+        for frame in hole['frames']:
+            frame['sampleBits'] += [bits(0.01)] * 16
+        self.assertEqual(judge(rep, 32)['status'], 'mismatch')
+        # A zero run on a looped channel above 16 cannot be decided; unlooped, it is left out.
+        rep = widen(report(good_events()))
+        upper = event(3, 260000, 6, {3: [(260000 - LAG, 6)]})
+        for frame in upper['frames']:
+            frame['sampleBits'] += [bits(0.01)] * 16
+            frame['sampleBits'][19], frame['sampleBits'][3] = frame['sampleBits'][3], bits(0.02)
+        upper['channel'] = 20
+        rep['eventCapture']['events'].append(upper); rep['eventCapture']['triggeredEvents'] += 1
+        rep['channels'][19]['longestZeroRun'] = 6
+        result = judge(rep, 32)
+        self.assertEqual(result['status'], 'inconclusive')
+        self.assertIn('channel 20', result['reason'])
+        self.assertEqual(judge(rep, 16)['status'], 'matched-events')
+        # The width must be stated where it is not 16, and absent where it is.
+        rep = widen(report(good_events())); del rep['eventCapture']['channelCount']
+        self.assertEqual(judge(rep, 16)['status'], 'inconclusive')
+        rep = widen(report(good_events())); rep['eventCapture']['stimulusSeedHigh'] = 1
+        self.assertEqual(judge(rep, 16)['status'], 'inconclusive')
+        rep = report(good_events()); rep['eventCapture']['channelCount'] = 16
+        self.assertEqual(check(rep)['status'], 'inconclusive')
+        rep = report(good_events()); rep['device']['input']['channels'] = 32
+        self.assertEqual(check(rep)['status'], 'inconclusive')
+        self.assertEqual(judge(report(good_events()), 17)['status'], 'inconclusive')
+        self.assertEqual(judge(widen(report(good_events())), 33)['status'], 'inconclusive')
+
     def test_search_is_bounded(self):
         late = event(3, 200000, 5, {3: [(200000 - 20000, 5)]}, lag=20000)   # further back than the search allows
         self.assertEqual(check(report([late]), {3: [(200000 - 20000, 5)]})['status'], 'mismatch')

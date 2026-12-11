@@ -69,24 +69,30 @@ public enum HostGainCalibration {
     static let smallSteps = 2
 
     /// The code channel `channel` holds in `step`: small for the first two, near full scale after, signs alternating.
+    /// Channels 17-32 take the codes of 1-16 moved by half a channel's spacing, which keeps
+    /// the small codes under 5,000 (unchanged by output rounding within 1e-4 of unity) and
+    /// the large ones under the limit at 0.999998; channels 1-16 are as they always were.
     public static func code(step: Int, channel: Int) -> Int32 {
         let sign: Int32 = (channel + step) % 2 == 0 ? 1 : -1
-        let magnitude = step < smallSteps ? 2_000 + 97 * channel + 1_031 * step
-                                          : 8_000_000 + 23_456 * channel + 11_111 * (step - smallSteps)
+        let k = channel % 16, bank = channel / 16
+        let magnitude = step < smallSteps ? 2_000 + 97 * k + 1_031 * step + 48 * bank
+                                          : 8_000_000 + 23_456 * k + 11_111 * (step - smallSteps) + 11_728 * bank
         return sign * Int32(magnitude)
     }
 
     /// The float sent for a code: exact, with no gain compensation.
     static func sample(step: Int, channel: Int) -> Float { Float(Double(code(step: step, channel: channel)) / scale) }
 
-    /// Gains from the steady returns, `readings[step][channel]`. Only channels
-    /// 1...loopChannels are read: a loop narrower than the device (2026-10-29: 8
-    /// channels at 96 kHz, MADI halving) leaves the rest unreturned.
-    public static func solve(_ readings: [[Float]], loopChannels: Int = 16) throws -> HostGain {
-        guard readings.count == steps, readings.allSatisfy({ $0.count == 16 }) else {
-            throw HostGainError.inconsistent("expected \(steps) steps of 16 readings")
+    /// Gains from the steady returns, `readings[step][channel]`, 16 or 32 to a step. Only
+    /// channels 1...loopChannels are read (default all): a loop narrower than the device
+    /// (2026-10-29: 8 channels at 96 kHz, MADI halving) leaves the rest unreturned.
+    public static func solve(_ readings: [[Float]], loopChannels requested: Int? = nil) throws -> HostGain {
+        let width = readings.first?.count ?? 0
+        guard readings.count == steps, SoakRate.widths.contains(width), readings.allSatisfy({ $0.count == width }) else {
+            throw HostGainError.inconsistent("expected \(steps) steps of 16 or 32 readings")
         }
-        guard (1...16).contains(loopChannels) else { throw HostGainError.inconsistent("loop channels \(loopChannels)") }
+        let loopChannels = requested ?? width
+        guard (1...width).contains(loopChannels) else { throw HostGainError.inconsistent("loop channels \(loopChannels)") }
         var inLow = 0.0, inHigh = Double.infinity
         for step in 0..<smallSteps {
             for channel in 0..<loopChannels {
@@ -124,8 +130,8 @@ public enum HostGainCalibration {
     }
 
     /// Run the steps on an open device: 0.5 s each, read at the end of each step.
-    static func measure(id: AudioDeviceID, rate: Int, loopChannels: Int = 16) throws -> HostGain {
-        let state = HostGainState(stepFrames: rate / 2)
+    static func measure(id: AudioDeviceID, rate: Int, loopChannels: Int, width: Int) throws -> HostGain {
+        let state = HostGainState(stepFrames: rate / 2, width: width)
         var proc: AudioDeviceIOProcID?
         func check(_ status: OSStatus) throws {
             if status != noErr { throw LiveMeasurementError.io(status, operation: "host gain") }
@@ -150,8 +156,9 @@ public enum HostGainCalibration {
         return try solve(state.readings, loopChannels: loopChannels)
     }
 
-    public static func run(deviceName: String, bufferFrames: UInt32, loopChannels: Int = 16) throws -> HostGainReport {
-        guard bufferFrames == 32 || bufferFrames == 64, (1...16).contains(loopChannels) else {
+    /// `loopChannels` nil: the device's width (16 or 32).
+    public static func run(deviceName: String, bufferFrames: UInt32, loopChannels requested: Int? = nil) throws -> HostGainReport {
+        guard bufferFrames == 32 || bufferFrames == 64, requested.map({ (1...32).contains($0) }) ?? true else {
             throw CoreAudioInspectionError.invalidProperty("host gain settings")
         }
         let before = try CoreAudioInspector.snapshot(named: deviceName)
@@ -159,9 +166,10 @@ public enum HostGainCalibration {
         try CoreAudioInspector.setBufferFrameSize(bufferFrames, on: id)
         defer { try? CoreAudioInspector.setBufferFrameSize(before.bufferFrameSize, on: id) }
         let device = try CoreAudioInspector.snapshot(named: deviceName)
-        let rate = try SoakRate.validate(device, bufferFrames: bufferFrames)
+        let (rate, width) = try SoakRate.validate(device, bufferFrames: bufferFrames)
+        let loopChannels = try SoakRate.loopChannels(requested, width: width)
         return HostGainReport(device: device, sampleRate: rate, loopChannels: loopChannels,
-                              hostGain: try measure(id: id, rate: rate, loopChannels: loopChannels))
+                              hostGain: try measure(id: id, rate: rate, loopChannels: loopChannels, width: width))
     }
 }
 
@@ -170,51 +178,60 @@ public enum HostGainCalibration {
 /// held for most of it; `steady` says for how many frames.
 final class HostGainState: @unchecked Sendable {
     let stepFrames: Int
+    let width: Int
     let finished = DispatchSemaphore(value: 0)
     var outputFrames = 0
     var inputFrames = 0
-    var readings = [[Float]](repeating: [Float](repeating: .nan, count: 16), count: HostGainCalibration.steps)
-    var steady = [[Int]](repeating: [Int](repeating: 0, count: 16), count: HostGainCalibration.steps)
-    private var last = [Float](repeating: .nan, count: 16)
-    private var run = [Int](repeating: 0, count: 16)
+    var readings: [[Float]]
+    var steady: [[Int]]
+    private var last: [Float]
+    private var run: [Int]
     private var signaled = false
 
-    init(stepFrames: Int) { self.stepFrames = stepFrames }
+    init(stepFrames: Int, width: Int = 16) {
+        self.stepFrames = stepFrames
+        self.width = width
+        readings = [[Float]](repeating: [Float](repeating: .nan, count: width), count: HostGainCalibration.steps)
+        steady = [[Int]](repeating: [Int](repeating: 0, count: width), count: HostGainCalibration.steps)
+        last = [Float](repeating: .nan, count: width)
+        run = [Int](repeating: 0, count: width)
+    }
 
     func process(_ input: UnsafePointer<AudioBufferList>, _ output: UnsafeMutablePointer<AudioBufferList>) {
         let outputs = UnsafeMutableAudioBufferListPointer(output)
         for buffer in outputs {
             if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) }
         }
-        guard !signaled, outputs.count == 1, let out = outputs.first, out.mNumberChannels == 16,
-              out.mDataByteSize % 64 == 0, let outData = out.mData else { return }
+        let bytesPerFrame = 4 * width
+        guard !signaled, outputs.count == 1, let out = outputs.first, out.mNumberChannels == width,
+              Int(out.mDataByteSize) % bytesPerFrame == 0, let outData = out.mData else { return }
         let total = stepFrames * HostGainCalibration.steps
-        let count = Int(out.mDataByteSize) / 64
+        let count = Int(out.mDataByteSize) / bytesPerFrame
         let samples = outData.assumingMemoryBound(to: Float.self)
         for frame in 0..<count {
             let step = min((outputFrames + frame) / stepFrames, HostGainCalibration.steps - 1)
-            for channel in 0..<16 { samples[frame * 16 + channel] = HostGainCalibration.sample(step: step, channel: channel) }
+            for channel in 0..<width { samples[frame * width + channel] = HostGainCalibration.sample(step: step, channel: channel) }
         }
         outputFrames += count
 
         let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
-        if inputs.count == 1, let buffer = inputs.first, buffer.mNumberChannels == 16,
-           buffer.mDataByteSize % 64 == 0, let data = buffer.mData {
+        if inputs.count == 1, let buffer = inputs.first, buffer.mNumberChannels == width,
+           Int(buffer.mDataByteSize) % bytesPerFrame == 0, let data = buffer.mData {
             let values = data.assumingMemoryBound(to: Float.self)
-            for frame in 0..<Int(buffer.mDataByteSize) / 64 {
+            for frame in 0..<Int(buffer.mDataByteSize) / bytesPerFrame {
                 let index = inputFrames + frame
                 guard index < total else { break }
-                for channel in 0..<16 {
-                    let value = values[frame * 16 + channel]
+                for channel in 0..<width {
+                    let value = values[frame * width + channel]
                     run[channel] = value == last[channel] ? run[channel] + 1 : 1
                     last[channel] = value
                 }
                 if index % stepFrames == stepFrames - 1 {
                     let step = index / stepFrames
-                    for channel in 0..<16 { readings[step][channel] = last[channel]; steady[step][channel] = run[channel] }
+                    for channel in 0..<width { readings[step][channel] = last[channel]; steady[step][channel] = run[channel] }
                 }
             }
-            inputFrames += Int(buffer.mDataByteSize) / 64
+            inputFrames += Int(buffer.mDataByteSize) / bytesPerFrame
         }
         if inputFrames >= total {
             signaled = true

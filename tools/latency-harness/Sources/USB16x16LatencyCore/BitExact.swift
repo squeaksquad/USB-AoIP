@@ -110,6 +110,8 @@ public struct BitExactChannel: Encodable, Sendable {
     public private(set) var slips: [BitExactSlip] = []
     static let slipCapacity = 4096
     private let gain: HostGain
+    /// The device's outputs, any of whose sequences an unlocked input may carry.
+    private let width: Int
     private var previous: UInt32?
     private var locked = false
     private var zeroRun = 0
@@ -121,8 +123,9 @@ public struct BitExactChannel: Encodable, Sendable {
 
     /// Reserves the slip list, so the IOProc never allocates. Each channel must
     /// be made by its own call: copies would share the buffer and copy it on the first slip.
-    init(gain: HostGain) {
+    init(gain: HostGain, width: Int = 16) {
         self.gain = gain
+        self.width = width
         slips.reserveCapacity(Self.slipCapacity)
     }
 
@@ -165,7 +168,7 @@ public struct BitExactChannel: Encodable, Sendable {
             return
         }
         // Not locked: whose sequence, if anyone's, does this pair of samples belong to?
-        for channel in 0..<16 {
+        for channel in 0..<width {
             let expected = BitExactSequence.next(previous, channel: channel)
             guard wire == BitExactSequence.wire(expected, gain), !BitExactSequence.atLimit(expected, gain) else { continue }
             source = channel + 1
@@ -231,16 +234,21 @@ final class BitExactState: @unchecked Sendable {
     var invalidBuffers = 0
     var inputStartUnixTime = 0.0
     let gain: HostGain
+    let width: Int
     var channels: [BitExactChannel]
-    var codes: [UInt32] = (0..<16).map { UInt32($0) &* 0x0001_0001 }
+    // Channel n's sequence is the same at either width: its start and its increment
+    // depend on n alone, so 17-32 extend the set and 1-16 are unchanged.
+    var codes: [UInt32]
     var expectedInput: Double?
     var expectedOutput: Double?
     var signaled = false
 
-    init(seconds: Int, sampleRate: Int = 48_000, gain: HostGain) {
+    init(seconds: Int, sampleRate: Int = 48_000, gain: HostGain, width: Int = 16) {
         totalFrames = seconds * sampleRate
         self.gain = gain
-        channels = (0..<16).map { _ in BitExactChannel(gain: gain) }
+        self.width = width
+        codes = (0..<width).map { UInt32($0) &* 0x0001_0001 }
+        channels = (0..<width).map { _ in BitExactChannel(gain: gain, width: width) }
     }
 
     func process(_ input: UnsafePointer<AudioBufferList>, _ inputTime: Double,
@@ -250,34 +258,35 @@ final class BitExactState: @unchecked Sendable {
             if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) }
         }
         guard !signaled else { return }
-        guard outputs.count == 1, let out = outputs.first, out.mNumberChannels == 16,
-              out.mDataByteSize > 0, out.mDataByteSize % 64 == 0, let outData = out.mData else {
+        let bytesPerFrame = 4 * width
+        guard outputs.count == 1, let out = outputs.first, out.mNumberChannels == width,
+              out.mDataByteSize > 0, Int(out.mDataByteSize) % bytesPerFrame == 0, let outData = out.mData else {
             invalidBuffers += 1
             return
         }
-        let count = Int(out.mDataByteSize) / 64
+        let count = Int(out.mDataByteSize) / bytesPerFrame
         if let expectedOutput, abs(outputTime - expectedOutput) > 0.5 { outputDiscontinuities += 1 }
         expectedOutput = outputTime + Double(count)
         let samples = outData.assumingMemoryBound(to: Float.self)
         for frame in 0..<count {
-            for channel in 0..<16 {
+            for channel in 0..<width {
                 codes[channel] = BitExactSequence.next(codes[channel], channel: channel)
-                samples[frame * 16 + channel] = BitExactSequence.sample(wire: BitExactSequence.wire(codes[channel], gain), gain)
+                samples[frame * width + channel] = BitExactSequence.sample(wire: BitExactSequence.wire(codes[channel], gain), gain)
             }
         }
         outputFrames += count
 
         let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
-        if inputs.count == 1, let buffer = inputs.first, buffer.mNumberChannels == 16,
-           buffer.mDataByteSize > 0, buffer.mDataByteSize % 64 == 0, let data = buffer.mData {
-            let frames = Int(buffer.mDataByteSize) / 64
+        if inputs.count == 1, let buffer = inputs.first, buffer.mNumberChannels == width,
+           buffer.mDataByteSize > 0, Int(buffer.mDataByteSize) % bytesPerFrame == 0, let data = buffer.mData {
+            let frames = Int(buffer.mDataByteSize) / bytesPerFrame
             if inputFrames == 0 { inputStartUnixTime = Date().timeIntervalSince1970 }
             if let expectedInput, abs(inputTime - expectedInput) > 0.5 { inputDiscontinuities += 1 }
             expectedInput = inputTime + Double(frames)
             let values = data.assumingMemoryBound(to: Float.self)
             for frame in 0..<frames {
-                for channel in 0..<16 {
-                    channels[channel].observe(values[frame * 16 + channel], frame: inputFrames + frame)
+                for channel in 0..<width {
+                    channels[channel].observe(values[frame * width + channel], frame: inputFrames + frame)
                 }
             }
             inputFrames += frames
@@ -292,8 +301,10 @@ final class BitExactState: @unchecked Sendable {
 }
 
 public enum BitExact {
-    public static func run(deviceName: String, bufferFrames: UInt32, seconds: Int, loopChannels: Int = 16) throws -> BitExactReport {
-        guard (5...3600).contains(seconds), bufferFrames == 32 || bufferFrames == 64, (1...16).contains(loopChannels) else {
+    /// `loopChannels` nil: the device's width (16 or 32).
+    public static func run(deviceName: String, bufferFrames: UInt32, seconds: Int, loopChannels requested: Int? = nil) throws -> BitExactReport {
+        guard (5...3600).contains(seconds), bufferFrames == 32 || bufferFrames == 64,
+              requested.map({ (1...32).contains($0) }) ?? true else {
             throw CoreAudioInspectionError.invalidProperty("bit-exact settings")
         }
         let before = try CoreAudioInspector.snapshot(named: deviceName)
@@ -301,9 +312,10 @@ public enum BitExact {
         try CoreAudioInspector.setBufferFrameSize(bufferFrames, on: id)
         defer { try? CoreAudioInspector.setBufferFrameSize(before.bufferFrameSize, on: id) }
         let device = try CoreAudioInspector.snapshot(named: deviceName)
-        let rate = try SoakRate.validate(device, bufferFrames: bufferFrames)
-        let gain = try HostGainCalibration.measure(id: id, rate: rate, loopChannels: loopChannels)
-        let state = BitExactState(seconds: seconds, sampleRate: rate, gain: gain)
+        let (rate, width) = try SoakRate.validate(device, bufferFrames: bufferFrames)
+        let loopChannels = try SoakRate.loopChannels(requested, width: width)
+        let gain = try HostGainCalibration.measure(id: id, rate: rate, loopChannels: loopChannels, width: width)
+        let state = BitExactState(seconds: seconds, sampleRate: rate, gain: gain, width: width)
         var proc: AudioDeviceIOProcID?
         func check(_ status: OSStatus) throws {
             if status != noErr { throw LiveMeasurementError.io(status, operation: "bit-exact run") }

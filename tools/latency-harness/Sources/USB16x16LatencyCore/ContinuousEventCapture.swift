@@ -34,11 +34,18 @@ public struct ContinuousEventReport: Encodable, Sendable {
     public let omittedEvents: Int
     public let continuityBreaks: Int
     public let events: [ContinuousZeroEvent]
+    /// Absent at 16 channels, so a 16-channel report is what it always was. At 32:
+    /// each frame's `samples` and `sampleBits` hold 32 values, channels 1-16 carry
+    /// the `stimulusSeed` stream as at 16, and 17-32 a second xorshift32 stream from
+    /// `stimulusSeedHigh`, interleaved 16 to a frame the same way.
+    public let channelCount: Int?
+    public let stimulusSeedHigh: UInt32?
 }
 
 // All callback storage is flat and allocated before AudioDeviceStart. No sample
 // arrays, report objects or JSON are constructed while audio is running.
 final class ContinuousEventCapture {
+    static let stimulusSeedHigh: UInt32 = 0x85eb_ca6b
     static let threshold = 4
     static let before = 16
     static let after = 16
@@ -64,18 +71,27 @@ final class ContinuousEventCapture {
         var postRemaining = -1
         var capped = false
     }
-    private var historyBits = [UInt32](repeating: 0, count: historySize * 16)
+    let width: Int
+    private var historyBits: [UInt32]
     private var historyStamps = [Stamp](repeating: Stamp(), count: historySize)
     private var historyNext = 0
     private var historyCount = 0
-    private var sampleBits = [UInt32](repeating: 0, count: limit * window * 16)
+    private var sampleBits: [UInt32]
     private var stamps = [Stamp](repeating: Stamp(), count: limit * window)
     private var slots = [Slot](repeating: Slot(), count: limit)
-    private var runs = [Int](repeating: 0, count: 16)
-    private var active = [Int](repeating: -1, count: 16)
+    private var runs: [Int]
+    private var active: [Int]
     private var used = 0
     private var triggered = 0
     private var breaks = 0
+
+    init(width: Int = 16) {
+        self.width = width
+        historyBits = [UInt32](repeating: 0, count: Self.historySize * width)
+        sampleBits = [UInt32](repeating: 0, count: Self.limit * Self.window * width)
+        runs = [Int](repeating: 0, count: width)
+        active = [Int](repeating: -1, count: width)
+    }
 
     func breakContinuity() {
         breaks += 1
@@ -83,7 +99,7 @@ final class ContinuousEventCapture {
             if slots[i].end == .ongoing { slots[i].end = .discontinuity }
             slots[i].collecting = false
         }
-        for c in 0..<16 { runs[c] = 0; active[c] = -1 }
+        for c in 0..<width { runs[c] = 0; active[c] = -1 }
         historyCount = 0
         historyNext = 0
     }
@@ -91,8 +107,8 @@ final class ContinuousEventCapture {
     private func appendHistory(_ historyIndex: Int, to slot: Int) {
         let destination = slot * Self.window + slots[slot].count
         stamps[destination] = historyStamps[historyIndex]
-        for c in 0..<16 {
-            sampleBits[destination * 16 + c] = historyBits[historyIndex * 16 + c]
+        for c in 0..<width {
+            sampleBits[destination * width + c] = historyBits[historyIndex * width + c]
         }
         slots[slot].count += 1
     }
@@ -103,7 +119,7 @@ final class ContinuousEventCapture {
         let current = historyNext
         historyStamps[current] = Stamp(inputFrame: inputFrame, inputTime: inputTime,
             outputFrame: outputFrame, outputTime: outputTime, outputFrames: outputFrames)
-        for c in 0..<16 { historyBits[current * 16 + c] = values[c].bitPattern }
+        for c in 0..<width { historyBits[current * width + c] = values[c].bitPattern }
         historyNext = (historyNext + 1) % Self.historySize
         historyCount = min(historyCount + 1, Self.historySize)
 
@@ -119,7 +135,7 @@ final class ContinuousEventCapture {
             }
         }
         guard armed else { return }
-        for c in 0..<16 {
+        for c in 0..<width {
             if values[c] == 0 {
                 runs[c] += 1
                 if active[c] >= 0 { slots[active[c]].zeroFrames = runs[c] }
@@ -157,7 +173,7 @@ final class ContinuousEventCapture {
             let frames = (0..<slot.count).map { f in
                 let index = i * Self.window + f
                 let stamp = stamps[index]
-                let bits = Array(sampleBits[(index * 16)..<((index + 1) * 16)])
+                let bits = Array(sampleBits[(index * width)..<((index + 1) * width)])
                 return ContinuousEventFrame(inputFrame: stamp.inputFrame,
                     inputSampleTime: stamp.inputTime, outputCallbackFirstFrame: stamp.outputFrame,
                     outputCallbackSampleTime: stamp.outputTime, outputCallbackFrames: stamp.outputFrames,
@@ -173,6 +189,8 @@ final class ContinuousEventCapture {
                 windowCapacityReached: slot.capped, frames: frames)
         }
         return ContinuousEventReport(triggeredEvents: triggered, omittedEvents: triggered - used,
-                                     continuityBreaks: breaks, events: events)
+                                     continuityBreaks: breaks, events: events,
+                                     channelCount: width == 16 ? nil : width,
+                                     stimulusSeedHigh: width == 16 ? nil : Self.stimulusSeedHigh)
     }
 }

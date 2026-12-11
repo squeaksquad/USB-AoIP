@@ -11,7 +11,7 @@
 #                                                    load on the other channels,
 #                                                    capture analysed by zeros.py
 #   measure-candidate.sh soak [SECONDS] [FRAMES] [LABEL]
-#                                                    all-16 continuous load (the
+#                                                    all-16 (or all-32) continuous load (the
 #                                                    battery's soak): every channel
 #                                                    must return signal with no zero
 #                                                    run of 4 or more; default 600 s.
@@ -27,8 +27,14 @@
 # USB16X16_LOOP_CHANNELS=N (soak): only channels 1..N are looped back, so only they
 #                                  are judged; all 16 are still loaded. For a loop
 #                                  narrower than the device (2026-10-29: 8 channels at
-#                                  96 kHz, where MADI halves). Default 16. Passed
-#                                  to a preset's zero-run check (soak_reference.py).
+#                                  96 kHz, where MADI halves). Default the device's
+#                                  width: 16, or 32 on a 32-channel device such as
+#                                  USB16X16_DEVICE="USB-AoIP 32" (2026-12-11), where
+#                                  all 32 are loaded and N may be up to 32. Passed
+#                                  to a preset's zero-run check (soak_reference.py),
+#                                  whose reference is 16 channels wide: on a 32-channel
+#                                  capture it judges channels 1-16 only, and a zero run
+#                                  on a looped channel above 16 is inconclusive (a FAIL).
 # Close RTL Utility first: the harness and RTL never share the device.
 set -uo pipefail
 
@@ -141,9 +147,11 @@ if [[ $mode == soak ]]; then
   measure_exit=$?
   print -r -- "measure_exit=$measure_exit result=$result_path"
   if (( measure_exit == 0 )) && [[ -s "$result_path" ]]; then
+    # Channels looped: USB16X16_LOOP_CHANNELS, or every channel the capture has (16, or 32 on a 32-channel device).
+    loop_channels=${USB16X16_LOOP_CHANNELS:-$(/usr/bin/python3 -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["channels"]))' "$result_path")}
     # The battery's criteria (work/dsp-service/validate.py): full-length capture,
     # signal on every channel, no zero run of 4 or more, nothing non-finite or at full scale.
-    /usr/bin/python3 - "$result_path" "${USB16X16_LOOP_CHANNELS:-16}" <<'PYEOF'
+    /usr/bin/python3 - "$result_path" "$loop_channels" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1])); bad = []; zero_runs = []
 loop = int(sys.argv[2])
@@ -188,6 +196,9 @@ grep -m1 "^DSP loaded file=" "$f" 2>/dev/null | cut -d" " -f3 | cut -d= -f2-')
         measure_exit=7
       else
         print -r -- "preset $preset ($(shasum -a 256 "$api_dir/preset.dsp" | cut -c1-8)): checking each zero run against it"
+        if (( loop_channels > 16 )); then
+          print -r -- "the preset reference is 16 channels wide: it judges channels 1-16 of this capture only; a zero run on channels 17-$loop_channels cannot be checked and is inconclusive"
+        fi
         # The Mac's gain each way, which the reference models. It cannot be measured now: the calibration's
         # constant codes go through the preset, which filters them (2026-10-27, loaded at 44.1). So it is the
         # hostgain or bitexact report of a direct or transparent run at this rate, named by USB16X16_HOST_GAIN.
@@ -218,7 +229,7 @@ grep -m1 "^DSP loaded file=" "$f" 2>/dev/null | cut -d" " -f3 | cut -d= -f2-')
         fi
         /usr/bin/python3 "$script_dir/soak_reference.py" "$result_path" "$api_dir/preset.dsp" \
           --host-gain "$api_dir/host-gain.json" --output "$api_dir/reference" \
-          --loop-channels "${USB16X16_LOOP_CHANNELS:-16}" "${monitor_args[@]}"
+          --loop-channels "$loop_channels" "${monitor_args[@]}"
         case $? in
           0) print -r -- "soak: PASS, every zero run is the preset's own (reference in ${api_dir:t}/reference)" ;;
           1) print -r -- "soak: FAIL, a zero run the preset does not produce"; measure_exit=7 ;;

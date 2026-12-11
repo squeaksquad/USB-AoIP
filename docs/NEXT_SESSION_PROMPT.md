@@ -121,12 +121,15 @@ mockup has nothing left unbuilt that this section knows of.
    has `--usb-channels 16|32` (IMPLEMENTED and MEASURED 2026-12-11, development line,
    candidate 01d7e4ad on the Pi): on that gadget at 48 kHz, direct, 368 / `daw_timeline`
    520 x100, noise probe clean, a pass-through channel routed through the loop the same.
-   Owed, in this order: (a) applier, start wrapper key, web service and page for the
-   32-entry `DANTE_TX v=2` / `USB_RETURN v=2` maps; (b) the harness's 16-wide soak and
-   bitexact paths, so a 32-channel soak exists; (c) 44.1, 88.2 and 96 kHz with the owner
-   on the high-bandwidth gadget (96 needs the Dante side moved too), and a preset;
-   (d) a service gadget and module installer with rollback (the 16-channel gadget on the
-   high-bandwidth modules must be measured first); (e) the full battery.
+   Same figure as the installed 16-channel set. Also IMPLEMENTED that day, Mac only: the
+   start wrapper key `USB_CHANNELS`, applier and web 1.17.0 and the page for the 32-entry
+   maps (access bundle re-pinned, not installed), and the harness's `continuous` /
+   `bitexact` / `hostgain` at 16 or 32 channels. Owed, in this order: (a) 44.1, 88.2 and
+   96 kHz with the owner on the high-bandwidth gadget (the Dante side moves too), and a
+   preset; (b) the 16-channel gadget measured on the high-bandwidth modules; (c) a service
+   gadget and module installer with rollback, and the operator's word on whether 32 x 32
+   replaces the 16-channel `USB-AoIP` device; (d) the full battery. The far loop is eight
+   wide: a 32-channel soak through Dante judges eight channels.
 
 ## Pickup — 2026-11-24: phase 3 and the idle-phase owner are ACCEPTED, folded into the tree and merged to `main` (history; the Pi's state in it is superseded by the 2026-12-11 section, its rules still hold).
 

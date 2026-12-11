@@ -30,7 +30,7 @@ Both commands run at the device's nominal rate instead of a fixed 48 kHz, so a
 soak can run on the multi-rate gadget (`history/experiments/multirate-gadget/setup-usb-16x16-multirate`).
 Accepted rates are 44.1, 48, 88.2 and 96 kHz; anything else, or any input or output
 stream format whose rate differs from the nominal rate, is refused before audio
-starts (`<rate> kHz interleaved Float32 16x16`). `--seconds` is wall time, so the
+starts (`<rate> kHz interleaved Float32 16x16 or 32x32`). `--seconds` is wall time, so the
 frame count is seconds times the rate, the `continuous` warmup is two seconds of
 frames, and `bitexact` expects the full-scale codes once the run covers 2^24
 samples' worth of 48 kHz time (360 s). Both JSON reports carry `sampleRate`. At
@@ -39,6 +39,22 @@ set the rate: set it in Audio MIDI Setup first. `measure` already took its rate
 from the device. At 88.2 kHz, wait 10 s after the switch before running anything:
 macOS can pass silence on the device if audio starts sooner, and the run would
 measure that (`history/experiments/multirate-gadget/MULTIRATE_GADGET_PLAN.md`, "88.2 kHz and macOS").
+
+## Width of `continuous`, `bitexact` and `hostgain`
+
+The three commands take their width from the device: 16 in and 16 out
+(`USB-AoIP`), or 32 and 32 (`USB-AoIP 32`, the 2026-12-11 experiment); anything
+else is refused before audio starts. Every output channel is driven.
+`--loop-channels N` (`bitexact`, `hostgain`) is 1...16 or 1...32 by the device and
+defaults to all of them. At 16 channels the stimulus and the reports are byte for
+byte what they were (pinned in `Tests/.../WidthGoldenTests.swift`). At 32, channels
+1-16 carry exactly the 16-channel stimulus: `continuous` draws them from the same
+xorshift32 stream, 16 to a frame, and 17-32 from a second stream (seed
+`0x85ebca6b`); `bitexact`'s sequence for channel n depends on n alone; `hostgain`'s
+codes for 17-32 are those of 1-16 moved by half a channel's spacing. A 32-channel
+`continuous` report keeps 32 values in each event frame and says so in
+`eventCapture.channelCount` and `eventCapture.stimulusSeedHigh`; both keys are
+absent at 16.
 
 ## Continuous-load event capture
 
