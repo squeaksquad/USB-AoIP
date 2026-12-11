@@ -59,7 +59,7 @@ mkdir -p "$tmp/repo/install" "$tmp/repo/dante" "$tmp/repo/dsp-core/src"
 cp -R "$repo/install/dev-unit" "$tmp/repo/install/"; cp -R "$repo/dante/owner" "$repo/dante/service" "$tmp/repo/dante/"
 cp -R "$repo/dsp-core/include" "$tmp/repo/dsp-core/"; cp "$repo/dsp-core/src/bridge_core.cpp" "$tmp/repo/dsp-core/src/"
 bash "$tmp/repo/install/dev-unit/stage-owner-idlephase.sh" "$tmp/copy-bundle" >/dev/null 2>&1 || bad "the copy of the repository does not stage as is"
-for f in dante/owner/point-of-record/servo.hpp dante/owner/idle-phase.patch install/dev-unit/wrapper-203c6fa5/usb16x16-dante-start-transport dante/service/transport-idlephase.conf; do
+for f in install/dev-unit/owner-idlephase-src/servo.hpp dante/owner/idle-phase.patch install/dev-unit/wrapper-203c6fa5/usb16x16-dante-start-transport dante/service/transport-idlephase.conf; do
   cp "$tmp/repo/$f" "$tmp/saved"; echo "# changed" >> "$tmp/repo/$f"
   bash "$tmp/repo/install/dev-unit/stage-owner-idlephase.sh" "$tmp/copy-bundle" > "$tmp/changed.out" 2>&1 && bad "a changed $f staged"
   grep -q "$(basename "$f")" "$tmp/changed.out" || bad "the refusal does not name the changed $f"

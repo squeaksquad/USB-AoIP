@@ -4,7 +4,7 @@
 # On the Mac, from a clean checkout: make the bundle that builds and installs
 # the Phase A Control Room sources owner (usb16x16-dante-owner) and offline
 # runner (usb16x16-dsp-offline) on the development unit. The bundle holds the
-# live sources the two binaries are built from (dante/owner/main.cpp, every
+# sources the two binaries are built from (dante/owner/main.cpp, every
 # header it includes, dsp-core/src/bridge_core.cpp, dsp-core/src/dsp_offline.cpp,
 # dsp-core/CMakeLists.txt and the sibling CMake targets), the build script, a
 # list of their hashes, and the installer with that list's hash written in.
@@ -20,8 +20,13 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 out=${1:-$repo/build/usb-aoip-owner-sources}
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -c1-64; else shasum -a 256 "$1" | cut -c1-64; fi; }
 
+# The sources are the Phase A owner's, which since dante/owner/ and dsp-core/
+# moved on past it (Phase B, Milestone D2) are the frozen copies in
+# install/dev-unit/owner-sources-src/ (taken from f77fcfd on 2026-12-11; this
+# bundle's list pins them), laid out as the bundle's src/.
 # Collect dante/owner/main.cpp and every local header it includes (transitively),
 # placing usb16x16/* under dsp-core/include and the rest under dante/owner.
+frozen=install/dev-unit/owner-sources-src
 headers=()
 pending=(dante/owner/main.cpp)
 while [ ${#pending[@]} -gt 0 ]; do
@@ -32,12 +37,12 @@ while [ ${#pending[@]} -gt 0 ]; do
     else
       src_rel="dante/owner/$name"
     fi
-    [ -f "$repo/$src_rel" ] || { echo "stage-owner-sources: $file includes \"$name\", which is not at $src_rel" >&2; exit 1; }
+    [ -f "$repo/$frozen/$src_rel" ] || { echo "stage-owner-sources: $file includes \"$name\", which is not at $src_rel" >&2; exit 1; }
     case " ${headers[*]:-} " in *" $src_rel "*) continue ;; esac
     headers+=("$src_rel"); pending+=("$src_rel")
-  done < <(sed -n 's/^[[:space:]]*#[[:space:]]*include[[:space:]]*"\([^"]*\)".*/\1/p' "$repo/$file")
+  done < <(sed -n 's/^[[:space:]]*#[[:space:]]*include[[:space:]]*"\([^"]*\)".*/\1/p' "$repo/$frozen/$file")
 done
-copy_in() { mkdir -p "$out/src/$(dirname "$2")"; cp "$repo/$1" "$out/src/$2"; }
+copy_in() { mkdir -p "$out/src/$(dirname "$2")"; cp "$repo/$frozen/$1" "$out/src/$2"; }
 
 rm -rf "$out"
 mkdir -p "$out/src"

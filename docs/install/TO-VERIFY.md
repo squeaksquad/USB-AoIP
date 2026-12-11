@@ -89,7 +89,7 @@ same run (TLS, item 16, and the no-address retry, item 17, were not).
 10. The built artifacts run: Statime locks to the leader, the device appears
     in Dante Controller under `DEVICE_NAME` with its own device ID, the host
     sees the gadget with the derived serial. The binaries will not hash to
-    the development unit's (owner bb3cd6ca since 2026-11-20, c84e6a36 before; c6b012ae, e1952224): compare behaviour,
+    the development unit's (owner 22f73f2f since 2026-12-11, bb3cd6ca from 2026-11-20, c84e6a36 before; c6b012ae, e1952224): compare behaviour,
     and record the new hashes from the manifest.
 11. Two units on one host at once: distinct serials, both usable.
 12. The web page as the dedicated `usb-aoip-web` user: it reads the journal
@@ -149,13 +149,15 @@ stack, never run on a Pi.
     after a reboot. `uninstall --purge` removes both. Also: whether the
     applier's unit (`ProtectKernelModules=yes`) can run `modinfo` at all: a
     support bundle's `hashes.usb_f_uac2_error` says what it got.
-23. The owner the installer builds (2026-11-24): `install.sh build` compiles
-    `dante/owner/point-of-record/` (now the accepted bb3cd6ca's sources,
-    main.cpp 4d885b76) with one `-I`, where `build-owner-idlephase.sh` used
-    two (`-I dante/owner -I dsp-core/include`) and gave bb3cd6ca. On the
-    development unit, with the same compiler, check whether the two builds
-    give the same hash; if not, the installer's owner is a new binary of the
-    same source and is measured as one.
+23. The owner the installer builds (2026-12-11): `install.sh build` compiles
+    `dante/owner/point-of-record/` (now the accepted 22f73f2f's sources,
+    main.cpp cecf0fdd, with `bridge_core.cpp` and `input_strip.cpp`) with
+    one `-I`, where `build-owner-strips.sh` used two (`-I dante/owner -I
+    dsp-core/include`) and gave 22f73f2f. In a Debian trixie aarch64
+    container on the Mac (GCC 14.2) both lines give 22f73f2f byte for byte;
+    on the development unit, with its compiler, confirm the same; if not, the
+    installer's owner is a new binary of the same source and is measured as
+    one. (The same item for bb3cd6ca, 2026-11-24, was never closed on the Pi.)
 
 ## Acceptance
 

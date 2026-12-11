@@ -5,7 +5,7 @@
 # the phase 3 owner (the monitor block) and the offline runner that knows the
 # artifact's monitor section, on the development unit. The bundle holds the
 # sources the two binaries are built from (bb3cd6ca's owner source, from
-# dante/owner/point-of-record/, with every header it includes and its bridge
+# install/dev-unit/owner-idlephase-src/, with every header it includes and its bridge
 # core, taken back to 8c9bf80e; dsp_offline.cpp and the CMake file
 # install/install.sh builds the runner with), the build
 # script, a list of their hashes, and the installer with that list's hash
@@ -22,13 +22,13 @@ out=${1:-$repo/build/usb-aoip-owner-monitor}
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -c1-64; else shasum -a 256 "$1" | cut -c1-64; fi; }
 
 # The owner's sources are bb3cd6ca's, which since dante/owner/ and dsp-core/
-# moved on past it are the frozen copies in dante/owner/point-of-record/
-# (pinned in install/pins.sha256): main.cpp, the headers beside it and
+# moved on past it are the frozen copies in install/dev-unit/owner-idlephase-src/
+# (the point of record until 2026-12-11; pinned by this bundle's list): main.cpp, the headers beside it and
 # usb16x16/bridge_core.hpp, and bridge_core.cpp. Every header that main.cpp
 # includes, followed through the headers, is taken from there and goes into the
 # bundle where the build expects it: usb16x16/* under dsp-core/include, the
 # rest under dante/owner.
-por=dante/owner/point-of-record
+por=install/dev-unit/owner-idlephase-src
 headers=()
 pending=(main.cpp)
 while [ ${#pending[@]} -gt 0 ]; do
@@ -49,7 +49,7 @@ mkdir -p "$out/src"
 # the same two cmake lines as install/install.sh's build part.
 for h in "${headers[@]}"; do copy_in "$por/$h" "$(bundle_path "$h")"; done
 copy_in "$por/bridge_core.cpp" dsp-core/src/bridge_core.cpp
-# The runner's other sources are not in the point of record: they are the live
+# The runner's other sources are not in the frozen copies: they are the live
 # files, unchanged since bb3cd6ca (the pinned list checks them). All but two
 # that moved on with the Control Room sources (2026-12): dsp_offline.cpp, which
 # now needs a bridge core this bundle does not carry, and the CMake file. The
@@ -59,7 +59,7 @@ for f in dsp-core/src/main.cpp dsp-core/src/meter_bench.cpp; do
 done
 copy_in install/dev-unit/owner-monitor-src/CMakeLists.txt dsp-core/CMakeLists.txt
 copy_in install/dev-unit/owner-monitor-src/dsp_offline.cpp dsp-core/src/dsp_offline.cpp
-# The point of record's main.cpp is the source of the accepted owner bb3cd6ca, which carries
+# The frozen main.cpp is the source of the formerly accepted owner bb3cd6ca, which carries
 # idle-phase.patch. This bundle is built from the source before it, 8c9bf80e: the patch is taken
 # back out of that frozen copy here, and the pinned list checks the result.
 mkdir -p "$out/src/dante/owner"

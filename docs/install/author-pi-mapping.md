@@ -61,14 +61,14 @@ Pi `status` will find the hash it expects.
 
 | Installed path | On the Pi (sha256) | New installer |
 |---|---|---|
-| `/usr/local/libexec/usb16x16-dante/usb16x16-dante-owner` | bb3cd6ca (ACCEPTED 2026-11-24), built from `main.cpp` 4d885b76 (`dante/owner/point-of-record/`); bc486911 from 2026-11-18, c84e6a36 before | Built on the machine; hash recorded. See question 2 below |
+| `/usr/local/libexec/usb16x16-dante/usb16x16-dante-owner` | 22f73f2f (ACCEPTED 2026-12-11, Phase A + B + D2), built from `main.cpp` cecf0fdd with `bridge_core.cpp` and `input_strip.cpp` (`dante/owner/point-of-record/`); bb3cd6ca from 2026-11-24, bc486911 from 2026-11-18, c84e6a36 before | Built on the machine; hash recorded. See question 2 below |
 | `/usr/local/libexec/usb16x16-dante/statime` | e1952224 | Built from `SOURCES.lock`; hash recorded |
 | `/usr/local/lib/usb16x16-dante/alsa-plugins/libasound_module_pcm_inferno.so` | c6b012ae (patches 0001-0005) | Built from `SOURCES.lock` with the five patches; hash recorded |
-| `/usr/local/libexec/usb16x16-dante/usb16x16-dante-start` | 203c6fa5 (df6a1b0b before 2026-11-20) | Same bytes |
+| `/usr/local/libexec/usb16x16-dante/usb16x16-dante-start` | dc0db95a (Milestone D2, the Inferno widths; 203c6fa5 before 2026-12-11, df6a1b0b before 2026-11-20) | Same bytes |
 | `/usr/local/libexec/usb16x16-dante/usb16x16-dante-startcheck` | fccfdd62 | Three lines changed (config keys), defaults identical |
 | `/etc/usb16x16/dante/transport.conf` | 6818176f (add1bc21 before 2026-11-20) | Same bytes; kept if already present |
 | `/etc/usb16x16/dante/owner.conf` | applier-written | Shipped default only if absent |
-| `/etc/usb16x16/dante/asound-inferno-owner.conf` | 85a5256f at 48 kHz | Rendered: `NAME`, `DEVICE_ID`, `STATE_ID`, `BIND_IP`, rates from config. With the Pi's values it must render to 85a5256f; the render test checks that |
+| `/etc/usb16x16/dante/asound-inferno-owner.conf` | 85a5256f at 48 kHz with `RX_CHANNELS "16"`; the Pi runs `RX_CHANNELS "32"` since 2026-12-11 (`install-dante-rx32.sh`), which `DANTE_RX_CHANNELS=32` renders | Rendered: `NAME`, `DEVICE_ID`, `STATE_ID`, `BIND_IP`, rates from config. With the Pi's values it must render to 85a5256f; the render test checks that |
 | `/etc/usb16x16/dante/statime.toml` | 11b055df | Rendered: interface. Pi's values must give 11b055df |
 | `/etc/systemd/system/usb16x16-dante.service` | 27b68877 | Rendered: interface in the carrier wait. Pi's values must give 27b68877 |
 | `/etc/systemd/system/usb16x16-statime.service` | 01f1bebb | Same bytes in this workstream (workstream 3 proposes its sandboxing) |
@@ -82,7 +82,7 @@ Pi `status` will find the hash it expects.
 | `/usr/local/sbin/usb16x16-stall-tuning`, `usb16x16-governor.service` | bde240b8, 00644010 | Tuning script rendered (IRQ patterns from config); unit same bytes |
 | `/usr/local/bin/usb16x16-web`, `usb16x16-apply` | 6b98e7cf, 347a7062 | Same bytes in this workstream; their `/home/bdimaio` defaults are overridden from the units. Workstream 3 changes the access design |
 | `usb16x16-web.service`, `usb16x16-apply.{path,service}` | f7c7d48c, 6d53b053, 23cb5b2e | Rendered: user, directories, interface, port |
-| `/usr/local/libexec/usb16x16-dsp-offline` | 4492a19c | Built from `dsp-core`; hash recorded |
+| `/usr/local/libexec/usb16x16-dsp-offline` | e3e5900f (since 2026-12-11; 4492a19c before) | Built from `dsp-core`; hash recorded |
 | Web UI and compiler modules | staged by hand to `~/usb-16x16-work/web-ui` | Installed to `/usr/local/share/usb-aoip/web-ui` (on the Pi, `adopt` keeps the staged directory) |
 | `/etc/sudoers.d/usb16x16-{dante,dante-candidate,dante-catch,stall-tuning}` | name `bdimaio` | Rendered for `OPERATOR_USER`; the candidate and catch tools are development aids and are installed only with `--with-dev-tools` |
 | `usb16x16-wlan-keepalive.service` | installed by hand, the Mac's two addresses | Rendered from `KEEPALIVE_TARGETS`; not installed when empty |
@@ -110,12 +110,18 @@ Pi's archive. So either the installer installs and holds that exact kernel
 to 6.18.50+ and becomes a new, unmeasured module.
 
 **The repository's owner source is the installed owner's (since
-2026-11-24).** The installed binary bb3cd6ca (ACCEPTED 2026-11-24) was
-built from `main.cpp` 4d885b76: 8c9bf80e with `dante/owner/idle-phase.patch`,
-which is now applied in the tree. `dante/owner/point-of-record/` holds that
-file with the headers and bridge core it was built from, and the installer
-builds from there. (Until 2026-11-24 it held c84e6a36's source, ec8d60bc,
-commit c4b273d, while the development line had moved on.)
+2026-12-11).** The installed binary 22f73f2f (ACCEPTED 2026-12-11: Phase A
+sources, Phase B input strips, Milestone D2 32-channel receive and the USB
+return selector; the 48 and 96 kHz batteries with `RX_CHANNELS=32`) was
+built from `main.cpp` cecf0fdd, the bundle `install/dev-unit/owner-strips.sha256`
+pins (c3a191a1). `dante/owner/point-of-record/` holds that file with the
+headers, bridge core and input strips it was built from, and the installer
+builds from there; with these files the installer's build line gives
+22f73f2f under GCC 14.2 (Debian trixie, aarch64, in a container on the Mac).
+`DANTE_RX_CHANNELS=32` is now accepted by `install`. (bb3cd6ca's source,
+the point of record 2026-11-24 to 2026-12-11, is frozen in
+`install/dev-unit/owner-idlephase-src/`; c84e6a36's, ec8d60bc, is at commit
+c4b273d.)
 
 ## 4. To read off the Pi before `adopt` or the install doc can be finished
 

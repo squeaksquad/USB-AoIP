@@ -493,13 +493,15 @@ cmd_build() {
   as_builder git -C "$build_dir/inferno" reset --quiet --hard "$(pin inferno_rev)"
   as_builder git -C "$build_dir/statime" reset --quiet --hard "$(pin statime_rev)"
 
-  # Its headers and the bridge core are the copies kept beside it, the files
-  # the accepted owner (bb3cd6ca, 2026-11-24) was built from: the development
-  # line (dante/owner, dsp-core) may move on without changing what is installed.
+  # Its headers, the bridge core and the input strips are the copies kept beside
+  # it, the files the accepted owner (22f73f2f, 2026-12-11) was built from: the
+  # development line (dante/owner, dsp-core) may move on without changing what
+  # is installed.
   say "building the owner (the point-of-record source)"
   as_builder g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror \
     -I "$repo/dante/owner/point-of-record" -o "$out/usb16x16-dante-owner" \
-    "$repo/dante/owner/point-of-record/main.cpp" "$repo/dante/owner/point-of-record/bridge_core.cpp" -lasound -lpthread
+    "$repo/dante/owner/point-of-record/main.cpp" "$repo/dante/owner/point-of-record/bridge_core.cpp" \
+    "$repo/dante/owner/point-of-record/input_strip.cpp" -lasound -lpthread
 
   say "building the DSP runner"
   as_builder cmake -S "$repo/dsp-core" -B "$build_dir/dsp-core" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF >/dev/null

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "usb16x16/input_strip.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -14,7 +16,20 @@
 
 namespace usb16x16 {
 
-constexpr std::size_t kChannels = 16;
+// Widths (Control Room sources, milestone A2). The stage's pipeline works on
+// the 16-wide programme; what feeds it is the computer's USB playback and, from
+// a `monitor 2` artifact on, the Dante receive side. Capacities here, the
+// running widths on the loaded stage (DspStage::in_channels / out_channels).
+constexpr std::size_t kUsbChannels = 16;
+constexpr std::size_t kProgrammeChannels = 16;
+// The programme width, by its old name: everything before sources says this.
+constexpr std::size_t kChannels = kProgrammeChannels;
+constexpr std::size_t kMaxDanteRx = 32;
+constexpr std::size_t kMaxDanteTx = 32;
+constexpr std::size_t kMaxSources = 12;
+constexpr std::size_t kMaxExtInputs = kMaxSources * kMaxDanteRx;
+// Mix rows one source may carry (`source ID DOMAIN WIDTH ROWS`).
+constexpr std::size_t kMaxSourceRows = 64;
 constexpr double kNominalRate = 48000.0;
 
 // SHA-256 as lower-case hex. Self-contained so the core stays free of any
@@ -54,15 +69,68 @@ struct MonitorTopology {
         std::vector<std::size_t> sets;
     };
 
+    // Version 2 (`monitor 2`): the Control Room's sources. A source is a run
+    // of stage inputs laid onto a set's programme by its rows:
+    // programme[dest] += gain * in[in]. Stage inputs are the USB side first
+    // (0 .. inputs_usb - 1), then the Dante side (inputs_usb ..), then ext.
+    enum class Domain : std::uint8_t { usb, net };
+    struct SourceRow {
+        std::size_t dest{};
+        std::size_t in{};
+        double gain{};
+    };
+    struct Source {
+        std::string id;
+        Domain domain{};
+        std::size_t width{};
+        std::vector<SourceRow> rows;
+        // Empty when the artifact gives none. Not shape.
+        std::string label;
+    };
+    struct Offer {
+        std::size_t set_idx{};
+        std::size_t src_idx{};
+    };
+
+    // 1 or 2. A version 1 section has no inputs line, sources or offers; its
+    // headphone rows read the inputs ('-').
+    unsigned version{1};
+    std::size_t inputs_usb{kUsbChannels};
+    std::size_t inputs_net{};
+    std::size_t inputs_ext{};
+
     std::vector<Set> sets;
     // Ascending by index; an output not listed is in no set.
     std::vector<Out> outs;
     // Per output; empty when the artifact gives none.
     std::array<std::string, kChannels> labels{};
+    // Version 2 only; empty otherwise.
+    std::vector<Source> sources;
+    // Ascending (set_idx, src_idx): the set may play the source.
+    std::vector<Offer> offers;
 
     // npos when there is no such set or fold.
     [[nodiscard]] std::size_t set_index(std::string_view id) const noexcept;
     [[nodiscard]] std::size_t fold_index(std::size_t set, std::string_view name) const noexcept;
+    [[nodiscard]] std::size_t source_index(std::string_view id) const noexcept;
+    [[nodiscard]] bool offered(std::size_t set, std::size_t source) const noexcept;
+};
+
+constexpr std::size_t kMaxMonitorSets = MonitorTopology::kMaxSets;
+// Which side of the device a source reads: the computer (usb) or Dante (net).
+using SourceDomain = MonitorTopology::Domain;
+// The largest gain a (set, source) pair may be asked for: 24 dB, a source's
+// trim and a headphone cue at their ceilings together.
+constexpr double kMaxSourceGain = 16.0;
+
+// What each set plays of each source (Control Room sources, milestone A3):
+// one linear gain per (set, source), 0 silent, 1 as the artifact mixes it.
+// Rows and columns past the loaded artifact's sets and sources are ignored.
+struct SourceGains {
+    double gain[kMaxMonitorSets][kMaxSources]{};
+    // Frames over which every pair that changes moves to its target; 0 is
+    // taken as 1.
+    std::size_t ramp_frames = 0;
 };
 
 // The DSP stage: 16 capture channels through the compiled pipeline and back to
@@ -99,9 +167,52 @@ struct MonitorTopology {
 // was running, or from the chain's own input history, so a band switched on
 // live starts exactly where it would have had it run all along.
 //
+// The source mix (a `monitor 2` section's sources; milestone A3). The stage
+// then has in_channels() inputs, the USB side first and the Dante side after
+// it, and every set has its own 16-wide programme, made from the inputs before
+// anything else in the stage; the set's fold-down, and every expand row tagged
+// with the set (in version 2 that is every row, the headphones' too), reads
+// that programme where it read the inputs. The arithmetic, exactly, so an
+// independent implementation can reproduce it (dsp-compiler/verify-sources.py
+// does). Per (set, source) the audio thread holds a ramped gain g, by
+// MonitorGains' rule: on the block that takes a set of targets, each pair
+// whose new target t differs from its target gets target = t and, unless g is
+// already t, step = (t - g) / N and remaining = N, with N = max(ramp_frames,
+// 1); per sample, a pair with remaining > 0 does g = g + step, remaining =
+// remaining - 1, and g = target when that reaches 0. Per side of the device
+// there is a fade f, at rest 1.0; fade_in_domain(side, N) makes it f = 0.0,
+// step = 1.0 / max(N, 1), remaining = max(N, 1), and per sample f = f + step,
+// remaining = remaining - 1, f = 1.0 when that reaches 0. Then, per sample,
+// for each set:
+//
+//       P[d] = 0.0 for the 16 programme slots
+//       for each source, in artifact order, and each of its rows in order:
+//           P[row.dest] = P[row.dest] + ((g * f) * row.gain) * in[row.in]
+//
+// with g the pair's gain and f its side's fade after this sample's step, and
+// row.gain the active coefficient set's (a source's level is a live publish).
+// Two cases skip the arithmetic and give what it would have given:
+//   - every gain of the set is 0.0 and none is ramping: the programme is
+//     silence, and the set's expand rows add nothing;
+//   - exactly one gain is not 0.0, it is 1.0, nothing of the set is ramping,
+//     the source is the 16 USB inputs as they are (16 rows, dest == in, every
+//     row gain 1.0) and the USB fade is at rest: the programme is the inputs
+//     themselves, no copy and no arithmetic, so a `monitor 2` artifact left
+//     on its default source runs bit-identically to its `monitor 1` twin.
+// A source whose gain is 0.0 and not ramping is skipped in the mixed case too.
+//
+// At load every set plays source 0 at 1.0 when source 0 is a USB source the
+// set is offered, and nothing otherwise: a Dante source plays only once the
+// control side asks for it. The stage does not enforce the offers afterwards;
+// whoever resolves the selection does (monitor_ctl). `reset()` leaves the
+// gains and the fades alone. The programmes are sized at load; the cost is a
+// source's rows per frame for each set it plays on, and nothing for a set on
+// one of the two fast paths.
+//
 // Fold-downs (the artifact's optional `monitor` section, MonitorTopology).
 // Each expand row is tagged with a set, or with none; a tagged row reads that
-// set's view of the 16 inputs instead of the inputs. A set on "full" that is
+// set's view of the 16 inputs instead of the inputs (with sources: of the
+// set's programme). A set on "full" that is
 // not crossfading has no view of its own: its rows read the inputs directly,
 // with no copy and no arithmetic, so an artifact whose sets all sit on full
 // runs bit-identically to the same artifact without the section. The section
@@ -202,6 +313,32 @@ public:
     // loaded artifact said; a live publish does not change them.
     [[nodiscard]] bool has_monitor() const noexcept { return has_monitor_; }
     [[nodiscard]] const MonitorTopology& monitor() const noexcept { return monitor_; }
+    [[nodiscard]] const MonitorTopology& topology() const noexcept { return monitor_; }
+    // Input strips (Phase B, `strips 1` section). `strip_specs()` / `strip_params()`
+    // hold every parsed strip (both monitor and print taps) in artifact order;
+    // `monitor_strips()` is Bank A (monitor-tap strips run inside DspStage::process).
+    [[nodiscard]] bool has_strips() const noexcept { return !strip_specs_.empty(); }
+    [[nodiscard]] const std::vector<StripSpec>& strip_specs() const noexcept { return strip_specs_; }
+    [[nodiscard]] const std::vector<StripParams>& strip_params() const noexcept { return strip_params_; }
+    [[nodiscard]] const StripBank& monitor_strips() const noexcept { return monitor_strips_; }
+    [[nodiscard]] StripBank& monitor_strips() noexcept { return monitor_strips_; }
+    // The stage's input width: 16 (the USB side) for an artifact without a
+    // `monitor 2` section, else usb + net + ext as it declares. The output
+    // width is 16.
+    [[nodiscard]] std::size_t in_channels() const noexcept { return in_channels_; }
+    // Physical inputs fed by the caller: USB + net (excludes internal `ext`
+    // slots filled by Bank A monitor strips inside DspStage::process).
+    [[nodiscard]] std::size_t physical_in_channels() const noexcept {
+        return monitor_.version == 2U ? (monitor_.inputs_usb + monitor_.inputs_net) : kUsbChannels;
+    }
+    [[nodiscard]] std::size_t out_channels() const noexcept { return out_channels_; }
+    // Most-negative gate/comp GR (dB) observed in the last process() call for
+    // Bank A monitor strip `i`.
+    [[nodiscard]] StripGr monitor_strip_gr(std::size_t i) const noexcept {
+        return i < kMaxStrips ? monitor_strip_gr_[i] : StripGr{};
+    }
+    // Whether any source reads the Dante side.
+    [[nodiscard]] bool has_net_sources() const noexcept;
     // Ask for `set` to move to `fold` (0 = full). Control thread; no
     // allocation, no lock. False, and nothing stored, when there is no
     // monitor section or either index is out of range.
@@ -217,11 +354,48 @@ public:
     // thread, or before the loop; no allocation, no lock.
     void snap_folds() noexcept;
 
+    // The source mix (see the class comment). True when the artifact has
+    // sources (a `monitor 2` section); the calls below do nothing without.
+    [[nodiscard]] bool has_sources() const noexcept { return source_count_ > 0; }
+    // Ask for these gains. Control thread (one of them); wait-free, no
+    // allocation, no lock: the newest call wins, and the audio thread takes it
+    // at the top of its next block, ramping each pair that changed over
+    // targets.ramp_frames. False, and nothing stored, when the artifact has no
+    // sources or a gain of a loaded (set, source) is not finite, is negative
+    // or exceeds kMaxSourceGain.
+    bool set_source_gains(const SourceGains& targets) noexcept;
+    // Every pair on `targets` at once, no ramp, and a set_source_gains() not
+    // yet taken is dropped: for a prime, when the output starts from silence.
+    // Audio thread, or before the loop. Refuses as set_source_gains does.
+    bool snap_source_gains(const SourceGains& targets) noexcept;
+    // The inputs of one side rise from silence over `ramp_frames` (0 is taken
+    // as 1), from the next sample: for the computer starting to play while a
+    // Dante source is already heard. Audio thread, or before the loop.
+    void fade_in_domain(SourceDomain domain, std::size_t ramp_frames) noexcept;
+    // Audio-thread state, for tests, the offline runner and the control
+    // side's start: a pair's gain as it stands and where it is going, whether
+    // any pair of a set is ramping, and a side's fade. 0 out of range.
+    [[nodiscard]] double source_gain(std::size_t set, std::size_t source) const noexcept;
+    [[nodiscard]] double source_gain_target(std::size_t set, std::size_t source) const noexcept;
+    [[nodiscard]] bool source_gains_ramping(std::size_t set) const noexcept;
+    [[nodiscard]] double domain_fade(SourceDomain domain) const noexcept;
+    // The gains a freshly loaded stage plays (the load-time default above).
+    [[nodiscard]] SourceGains default_source_gains() const noexcept;
+
     void reset() noexcept;
 
     // 16 interleaved channels in, the same buffer out. Frames must not exceed
     // what the caller's scratch holds; nothing here depends on the block size.
+    // On a stage with more than 16 inputs (a `monitor 2` artifact) the inputs
+    // past the 16 given here read as silence.
     void process(float* interleaved, std::size_t frames) noexcept;
+    // `in_channels` interleaved channels in, 16 out, into another buffer. The
+    // stage reads its own in_channels() of them: inputs the caller does not
+    // give read as silence, and channels past the stage's width are ignored.
+    // `out` may be `in` only when in_channels is 16. With frames 0 it only
+    // takes what the control thread published, and both may be null. An
+    // unloaded stage copies the first 16 channels through.
+    void process(const float* in, std::size_t in_channels, float* out, std::size_t frames) noexcept;
 
 private:
     // Shape: where things are. Fixed at load.
@@ -254,19 +428,34 @@ private:
         std::vector<std::uint32_t> run_count;
         std::vector<double> expand_gain;   // parallel to expand_
         std::vector<double> assign_gain;   // parallel to assign_
+        std::vector<double> source_gain;   // parallel to source_rows_
+        // Per source: 1 when it is the 16 USB inputs as they are, every row
+        // gain 1.0 (what the passthrough case needs). Sized at load.
+        std::vector<std::uint8_t> source_unit;
         std::array<double, kChannels> output_gain{};
         std::array<std::uint32_t, kChannels> output_delay{};
     };
 
-    // The sample by value: through a reference the compiler must assume each
-    // state store may change it, and keeps it in memory.
-    [[nodiscard]] double run_chain(const Coefficients& c, std::uint32_t first, std::uint32_t count,
-                                   std::size_t chain, double sample) noexcept;
+    // Frames per tile: process() runs each stage of the pipeline over up to
+    // this many frames at a time, planar, so a section's coefficients and
+    // state stay in registers across the tile. The arithmetic per sample, and
+    // its order, is the frame-by-frame form's exactly (bit-identical output).
+    static constexpr std::size_t kTile = 64;
+
+    // One chain over `frames` (<= kTile) consecutive samples of one channel,
+    // in place: records the chain's input history, then runs each section
+    // that runs over the whole tile, in chain order.
+    void run_chain(const Coefficients& c, std::uint32_t first, std::uint32_t count,
+                   std::size_t chain, double* samples, std::size_t frames) noexcept;
     // On the audio thread, when `now` replaces `before`: history for each section
     // that `before` skipped and `now` runs.
     void adopt(const Coefficients& before, const Coefficients& now) noexcept;
     // Fills `unity` and the running lists from the sections. Off the audio thread.
     void index_sections(Coefficients& c) const;
+    // Fills `source_unit` from the source rows and their gains. Off the audio thread.
+    void index_sources(Coefficients& c) const;
+    // Both process() overloads.
+    void run(const float* input, std::size_t in_channels, float* output, std::size_t frames) noexcept;
     void flush_denormals() noexcept;
     static std::string shape_text(const DspStage& stage);
 
@@ -293,9 +482,42 @@ private:
     // Set s's view of this frame's inputs: `in` itself when on full and not
     // crossfading, else its row of views_. Advances a crossfade by one sample.
     const double* fold_view(std::size_t set, const double* in) noexcept;
+    // The same over `frames` (<= kTile) samples, planar: set s's view of the
+    // programme `programme` (kChannels rows of kTile, or null for silence).
+    // Returns `programme` itself when the set is on full and not crossfading,
+    // else `own` (which may be `programme`), filled; null for silence.
+    const double* fold_tile(std::size_t set, const double* programme, double* own, std::size_t frames) noexcept;
+
+    // The source mix. Shape: every source's rows, flat, source s's being
+    // source_rows_[source_spans_[s].first .. + count].
+    struct SourceRowSpec {
+        std::uint16_t dest{};
+        std::uint16_t in{};
+    };
+    // Audio thread only: one ramped value (a pair's gain, a side's fade).
+    struct Ramp {
+        double gain{};
+        double target{};
+        double step{};
+        std::uint32_t remaining{};
+    };
+    struct SourceMixState {
+        Ramp pair[kMaxMonitorSets][kMaxSources]{};
+        Ramp fade[2]{{1.0, 1.0, 0.0, 0}, {1.0, 1.0, 0.0, 0}};
+    };
+    [[nodiscard]] bool source_gains_ok(const SourceGains& targets) const noexcept;
+    // Takes the newest published gains, if any: a ramp per pair that changed.
+    void take_source_gains() noexcept;
+    // Set s's programme over `frames` samples of the planar inputs `in`: `in`
+    // itself (passthrough), null (silence) or `own`, mixed. `fades` is each
+    // side's fade over these samples, null where the side is at rest.
+    const double* mix_sources(const Coefficients& c, std::size_t set, const double* in, double* own,
+                              std::size_t frames, const double* const* fades) noexcept;
 
     std::string preset_;
     std::string shape_;
+    std::size_t in_channels_{kUsbChannels};
+    std::size_t out_channels_{kChannels};
     std::size_t internal_channels_{};
     std::size_t delay_samples_{};
     unsigned rate_{};
@@ -312,11 +534,15 @@ private:
     // Which set the audio thread reads, and the publish count on each side.
     // `published_` is stored before `active_` (release); the audio thread
     // loads `active_` (acquire), then `published_`, and records it in `seen_`.
-    std::atomic<unsigned> active_{0};
+    // The control thread writes the first two and the audio thread the third:
+    // separate cache lines, so neither side's store evicts the other's line.
+    alignas(64) std::atomic<unsigned> active_{0};
     std::atomic<std::uint64_t> published_{0};
-    std::atomic<std::uint64_t> seen_{0};
-    // The set the last block ran on. Audio thread only.
+    alignas(64) std::atomic<std::uint64_t> seen_{0};
+    // The set the last block ran on, and the count last stored in `seen_`
+    // (stored again only when it changes). Audio thread only.
     unsigned taken_{0};
+    std::uint64_t last_seen_{0};
     // One contiguous block, max_delay_ per output, so a delay line never
     // allocates and the whole stage is one cache-friendly region.
     std::vector<double> delay_lines_;
@@ -339,10 +565,40 @@ private:
     std::uint32_t fold_ramp_{1};
     double fold_step_{1.0};
     // Requests from the control thread: one value each, so relaxed suffices.
-    std::array<std::atomic<std::uint32_t>, MonitorTopology::kMaxSets> fold_request_{};
-    std::array<FoldState, MonitorTopology::kMaxSets> fold_state_{};
+    // On their own cache line, away from the audio thread's state.
+    alignas(64) std::array<std::atomic<std::uint32_t>, MonitorTopology::kMaxSets> fold_request_{};
+    alignas(64) std::array<FoldState, MonitorTopology::kMaxSets> fold_state_{};
     // kChannels per set, sized at load.
     std::vector<double> views_;
+    // process()'s planar scratch, sized at load: the inputs (in_channels_
+    // rows), the internal channels (internal_channels_ rows), the outputs
+    // (kChannels rows), one programme or view per set (kChannels rows each)
+    // and, with sources, a row for each side's fade, kTile frames each.
+    std::vector<double> tile_;
+
+    // The source mix. Shape, fixed at load.
+    std::size_t source_count_{};
+    std::vector<SourceRowSpec> source_rows_;
+    std::array<FoldSpan, kMaxSources> source_spans_{};
+    std::array<std::uint8_t, kMaxSources> source_domain_{};
+    // Input strips (Phase B, `strips 1` section).
+    std::vector<StripSpec> strip_specs_;
+    std::vector<StripParams> strip_params_;
+    std::vector<std::string> strips_shape_;
+    StripBank monitor_strips_;
+    std::array<StripGr, kMaxStrips> monitor_strip_gr_{};
+    // Audio thread only.
+    SourceMixState source_state_{};
+    // The gains on their way from the control thread: three sets, of which
+    // the control thread owns one (`source_back_`), the audio thread one
+    // (`source_front_`) and `source_middle_` names the third, with kSourceDirty
+    // set when it holds a set the audio thread has not taken. Each side swaps
+    // its own for the middle one with one exchange, so neither ever waits.
+    static constexpr unsigned kSourceDirty = 4;
+    std::array<SourceGains, 3> source_sets_{};
+    unsigned source_back_{0};
+    unsigned source_front_{2};
+    alignas(64) std::atomic<unsigned> source_middle_{1};
 };
 
 // Ramp lengths for the monitor block, in one place so every caller moves at
@@ -439,17 +695,23 @@ private:
     void take() noexcept;
     void update_rest() noexcept;
 
+    // Control-written: the sets, the index and the count. The audio thread's
+    // `seen_` and state start on their own cache line.
     std::array<Targets, 2> sets_{};
-    std::atomic<unsigned> active_{0};
+    alignas(64) std::atomic<unsigned> active_{0};
     std::atomic<std::uint64_t> published_{0};
-    std::atomic<std::uint64_t> seen_{0};
+    alignas(64) std::atomic<std::uint64_t> seen_{0};
     // Audio thread only.
     unsigned taken_{0};
+    std::uint64_t last_seen_{0};
     std::array<double, kChannels> gain_{};
     std::array<double, kChannels> target_{};
     std::array<double, kChannels> step_{};
     std::array<std::uint32_t, kChannels> remaining_{};
     bool rest_unity_{true};
+    // True while any channel has a ramp left. When false, a block changes no
+    // state, so process() runs the steady loop and skips update_rest().
+    bool ramping_{false};
 };
 
 class AudioRing {
@@ -464,6 +726,11 @@ public:
     bool push(const float* interleaved, std::size_t frames) noexcept;
     void pop(std::size_t frames) noexcept;
     [[nodiscard]] float sample(std::size_t frame, std::size_t channel) const noexcept;
+    // The kChannels samples of logical frame `frame`, which must be < size().
+    // No bounds check: for a caller that has already checked the range.
+    [[nodiscard]] const float* frame_data(const std::size_t frame) const noexcept {
+        return samples_.data() + ((read_frame_ + frame) % capacity_frames_) * kChannels;
+    }
 
 private:
     std::vector<float> samples_;
@@ -812,11 +1079,66 @@ private:
     return std::max(floor_db, 20.0 * std::log10(amplitude));
 }
 
-[[nodiscard]] std::int32_t unpack_s24le(const std::uint8_t* source) noexcept;
-void pack_s24le(std::int32_t sample, std::uint8_t* destination) noexcept;
-[[nodiscard]] float s24_to_float(const std::uint8_t* source) noexcept;
-void float_to_s24(float sample, std::uint8_t* destination) noexcept;
-[[nodiscard]] float s32_to_float(std::int32_t sample) noexcept;
+// The per-sample converters, inline: the audio loops call them once per
+// sample, and a call across translation units costs more than the work.
+
+[[nodiscard]] inline std::int32_t unpack_s24le(const std::uint8_t* const source) noexcept {
+    std::uint32_t value = static_cast<std::uint32_t>(source[0]) |
+                          (static_cast<std::uint32_t>(source[1]) << 8U) |
+                          (static_cast<std::uint32_t>(source[2]) << 16U);
+    if ((value & 0x00800000U) != 0U) {
+        value |= 0xFF000000U;
+    }
+    return static_cast<std::int32_t>(value);
+}
+
+inline void pack_s24le(const std::int32_t sample, std::uint8_t* const destination) noexcept {
+    const std::int32_t clipped = std::clamp(sample, -8388608, 8388607);
+    const auto value = static_cast<std::uint32_t>(clipped);
+    destination[0] = static_cast<std::uint8_t>(value & 0xFFU);
+    destination[1] = static_cast<std::uint8_t>((value >> 8U) & 0xFFU);
+    destination[2] = static_cast<std::uint8_t>((value >> 16U) & 0xFFU);
+}
+
+[[nodiscard]] inline float s24_to_float(const std::uint8_t* const source) noexcept {
+    return static_cast<float>(unpack_s24le(source)) / 8388608.0F;
+}
+
+// The float rounded to nearest and saturated to a signed 24-bit integer, in
+// [-8388608, 8388607]: what float_to_s24 packs. Both converters clamp in the
+// integer domain, after rounding. The previous form clamped the float to
+// nextafter(1.0, 0) and rounded afterwards, and that rounds back up to
+// exactly +full scale: 8388607.5 -> 8388608 for S24 and 2147483647.9999998 ->
+// 2147483648 for S32. pack_s24le clamps its integer so the USB side survived,
+// but the S32 cast wrapped to -2147483648, so every positive intersample
+// overshoot the Farrow interpolator produced on hot material left the bridge
+// as a negative full-scale sample on the AES67 wire. Measured 2026-09-02:
+// audible crackle on 0 dBFS masters, gone at -3 dB. The clamp to [-2, 2]
+// before rounding keeps lrint in range (and a NaN where lrint puts it).
+[[nodiscard]] inline std::int32_t float_to_s24_value(const float sample) noexcept {
+    const double scaled = std::clamp(static_cast<double>(sample), -2.0, 2.0) * 8388608.0;
+    const auto rounded = static_cast<std::int32_t>(std::lrint(scaled));
+    return std::clamp(rounded, -8388608, 8388607);
+}
+
+inline void float_to_s24(const float sample, std::uint8_t* const destination) noexcept {
+    pack_s24le(float_to_s24_value(sample), destination);
+}
+
+// float_to_s24's 24 bits in the top of an S32, low byte zero: the owner's
+// wire form. The same value as packing with float_to_s24 and unpacking the
+// three bytes shifted up by 8, without the byte round trip or the second clamp.
+[[nodiscard]] inline std::int32_t float_to_s32_top24(const float sample) noexcept {
+    return static_cast<std::int32_t>(static_cast<std::uint32_t>(float_to_s24_value(sample)) << 8U);
+}
+
+// Exact: sample * 2^-31 rounded once to float. Converting to float first and
+// scaling by a power of two (exact, no underflow in this range) rounds the
+// same value once, the same way, as dividing in double and narrowing.
+[[nodiscard]] inline float s32_to_float(const std::int32_t sample) noexcept {
+    return static_cast<float>(sample) * 0x1p-31F;
+}
+
 [[nodiscard]] std::int32_t float_to_s32(float sample) noexcept;
 // True when float_to_s24 / float_to_s32 will clamp this sample.
 [[nodiscard]] bool exceeds_full_scale(float sample) noexcept;

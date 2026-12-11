@@ -80,15 +80,18 @@ jobs:
           "$RUNNER_TEMP/owner-build/usb16x16-dante-owner" --help 2>&1 | head -3 || true
           # The point of record builds from the headers and bridge core kept beside it, as install.sh does.
           g++ $CXXFLAGS_STRICT -I dante/owner/point-of-record -o "$RUNNER_TEMP/owner-build/usb16x16-dante-owner-por" \
-            dante/owner/point-of-record/main.cpp dante/owner/point-of-record/bridge_core.cpp -lasound -lpthread
+            dante/owner/point-of-record/main.cpp dante/owner/point-of-record/bridge_core.cpp \
+            dante/owner/point-of-record/input_strip.cpp -lasound -lpthread
           "$RUNNER_TEMP/owner-build/usb16x16-dante-owner-por" --help 2>&1 | grep -q -- --idle-phase
-      # The point of record's main.cpp (bb3cd6ca's source) carries idle-phase.patch. The development
-      # unit's two bundles rebuild the installed owners from the source before it by taking the patch
-      # back out of that frozen copy, so check that it still comes out to that source (8c9bf80e).
-      # dante/owner/main.cpp is the development line and may move on past bb3cd6ca.
-      - name: idle-phase.patch comes back out of the point of record's owner
+          "$RUNNER_TEMP/owner-build/usb16x16-dante-owner-por" --help 2>&1 | grep -q -- --dante-rx-channels
+      # bb3cd6ca's main.cpp (the point of record until 2026-12-11, frozen in
+      # install/dev-unit/owner-idlephase-src/) carries idle-phase.patch. The development unit's
+      # monitor and idle-phase bundles rebuild the owners installed before it from the source before
+      # it by taking the patch back out of that frozen copy, so check that it still comes out to
+      # that source (8c9bf80e).
+      - name: idle-phase.patch comes back out of bb3cd6ca's owner
         run: |
-          patch -s -f -R -r - -o "$RUNNER_TEMP/main-before-idlephase.cpp" dante/owner/point-of-record/main.cpp < dante/owner/idle-phase.patch
+          patch -s -f -R -r - -o "$RUNNER_TEMP/main-before-idlephase.cpp" install/dev-unit/owner-idlephase-src/main.cpp < dante/owner/idle-phase.patch
           echo "8c9bf80e9a23ef69056c812e8fdc3ed895618d5720002deb48444bde0c79a792  $RUNNER_TEMP/main-before-idlephase.cpp" | sha256sum -c -
 
   shell:
@@ -117,6 +120,10 @@ jobs:
         run: bash install/dev-unit/test-owner-idlephase.sh
       - name: The development unit's 32-channel Dante receive update, against a stand-in root
         run: bash install/dev-unit/test-dante-rx32.sh
+      - name: The development unit's owner-sources update, against a stand-in root
+        run: bash install/dev-unit/test-owner-sources.sh
+      - name: The development unit's owner-strips update, against a stand-in root
+        run: bash install/dev-unit/test-owner-strips.sh
 
   # The installer's own build step on arm64, as on the Pi: Statime and the
   # patched Inferno plugin at the pinned revisions, the owner, the DSP runner.

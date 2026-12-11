@@ -147,7 +147,183 @@ struct MonitorSection {
 // Reads from just after the word `monitor` through the section's `end`.
 // Strict, as the rest of the loader: every count, index and name is checked,
 // and the error names the offending line.
-MonitorSection read_monitor_section(ArtifactReader& reader, const std::size_t expand_rows) {
+struct StripsSection {
+    std::vector<StripSpec> specs;
+    std::vector<StripParams> params;
+    std::vector<std::string> shape;
+    std::size_t ext_total{0};
+};
+
+StripsSection read_strips_section(ArtifactReader& reader) {
+    StripsSection out;
+    std::string text;
+    std::vector<std::string> words;
+    // Literal prefix "dsp artifact: strips: " is also the binary capability
+    // marker checked by usb16x16-web and usb16x16-apply (control.strips).
+    const auto refuse = [&text](const std::string& why) -> std::runtime_error {
+        return std::runtime_error("dsp artifact: strips: " + why + " in '" + text + "'");
+    };
+    const auto next = [&](const char* what) {
+        if (!reader.line(text)) {
+            throw std::runtime_error(std::string("dsp artifact: strips: unexpected end, expected ") + what);
+        }
+        words = split_words(text);
+    };
+    const auto shape = [&]() {
+        std::string canonical;
+        for (std::size_t i = 0; i < words.size(); ++i) {
+            if (i != 0) canonical.push_back(' ');
+            canonical += words[i];
+        }
+        out.shape.push_back(std::move(canonical));
+    };
+    const auto number = [&](const std::size_t at, const std::size_t limit, const char* what) {
+        std::size_t value = 0;
+        if (at >= words.size() || !whole(words[at], limit, value)) {
+            throw refuse(std::string(what) + " must be a whole number no larger than " + std::to_string(limit));
+        }
+        return value;
+    };
+    const auto flag = [&](const std::size_t at, const char* what) {
+        if (at >= words.size() || (words[at] != "0" && words[at] != "1")) {
+            throw refuse(std::string(what) + " must be 0 or 1");
+        }
+        return words[at] == "1";
+    };
+    const auto real_val = [&](const std::size_t at, const char* what) {
+        if (at >= words.size()) throw refuse(std::string("missing ") + what);
+        double value = 0.0;
+        std::size_t used = 0;
+        if (words[at].find_first_not_of("+-0123456789.eE") == std::string::npos) {
+            try {
+                value = std::stod(words[at], &used);
+            } catch (const std::exception&) {
+                used = 0;
+            }
+        }
+        if (used != words[at].size() || !std::isfinite(value)) {
+            throw refuse(std::string(what) + " must be a finite number");
+        }
+        return value;
+    };
+
+    text = "strips " + reader.rest_of_line();
+    words = split_words(text);
+    if (words.size() != 2 || words[1] != "1") throw refuse("unsupported strips version");
+    shape();
+
+    next("count");
+    if (words.size() != 2 || words[0] != "count") throw refuse("expected 'count N'");
+    const std::size_t count = number(1, kMaxStrips, "strips count");
+    if (count == 0) throw refuse("strips section must have at least one strip");
+    shape();
+
+    std::array<bool, kMaxDanteRx> printed_ch{};
+    std::size_t ext_cursor = 0;
+
+    for (std::size_t i = 0; i < count; ++i) {
+        next("strip");
+        if (words.size() != 4 || words[0] != "strip") throw refuse("expected 'strip SOURCE TAP WIDTH'");
+        StripSpec sp;
+        sp.source_id = words[1];
+        if (!set_id_ok(sp.source_id)) throw refuse("strip source ID must match [a-z][a-z0-9-]{0,31}");
+        if (std::any_of(out.specs.begin(), out.specs.end(),
+                        [&](const StripSpec& prev) { return prev.source_id == sp.source_id; })) {
+            throw refuse("duplicate strip source ID");
+        }
+        if (words[2] == "monitor") sp.tap = StripTap::monitor;
+        else if (words[2] == "print") sp.tap = StripTap::print;
+        else throw refuse("strip tap must be monitor or print");
+        sp.width = number(3, kMaxStripChannels, "strip width");
+        if (sp.width == 0) throw refuse("strip width must be at least 1");
+        shape();
+
+        next("ch");
+        if (words.size() != sp.width + 1 || words[0] != "ch") {
+            throw refuse("expected 'ch' followed by " + std::to_string(sp.width) + " channel indices");
+        }
+        const std::size_t max_ch = (sp.tap == StripTap::print) ? (kMaxDanteRx - 1) : (kUsbChannels + kMaxDanteRx - 1);
+        std::array<bool, kUsbChannels + kMaxDanteRx> ch_seen{};
+        for (std::size_t c = 0; c < sp.width; ++c) {
+            const std::size_t ch = number(c + 1, max_ch, "strip channel");
+            if (ch_seen[ch]) throw refuse("duplicate channel in strip");
+            ch_seen[ch] = true;
+            if (sp.tap == StripTap::print) {
+                if (printed_ch[ch]) throw refuse("Dante channel printed by more than one strip");
+                printed_ch[ch] = true;
+            }
+            sp.channels[c] = ch;
+            if (sp.tap == StripTap::monitor) {
+                sp.ext_out[c] = ext_cursor + c;
+            }
+        }
+        if (sp.tap == StripTap::monitor) ext_cursor += sp.width;
+        shape();
+
+        StripParams pm;
+        next("bypass");
+        if (words.size() != 2 || words[0] != "bypass") throw refuse("expected 'bypass 0|1'");
+        pm.bypass = flag(1, "bypass");
+
+        next("gate");
+        if (words.size() != 10 || words[0] != "gate") {
+            throw refuse("expected 'gate EN MODE DET THR RATIO RNG ATK HLD REL'");
+        }
+        pm.gate.enabled = flag(1, "gate enabled");
+        if (words[2] == "gate") pm.gate.mode = GateMode::gate;
+        else if (words[2] == "expander") pm.gate.mode = GateMode::expander;
+        else throw refuse("gate mode must be gate or expander");
+        if (words[3] == "peak") pm.gate.detector = DetectorKind::peak;
+        else if (words[3] == "rms") pm.gate.detector = DetectorKind::rms;
+        else throw refuse("gate detector must be peak or rms");
+        pm.gate.threshold_db = real_val(4, "gate threshold");
+        pm.gate.ratio = real_val(5, "gate ratio");
+        pm.gate.range_db = real_val(6, "gate range");
+        pm.gate.attack_ms = real_val(7, "gate attack");
+        pm.gate.hold_ms = real_val(8, "gate hold");
+        pm.gate.release_ms = real_val(9, "gate release");
+
+        next("eq");
+        if (words.size() != 2 || words[0] != "eq") throw refuse("expected 'eq 0|1'");
+        pm.eq.enabled = flag(1, "eq enabled");
+        for (std::size_t b = 0; b < kStripEqBands; ++b) {
+            next("an eq biquad row");
+            if (words.size() != 5) throw refuse("expected 'B0 B1 B2 A1 A2'");
+            pm.eq.bands[b] = {real_val(0, "b0"), real_val(1, "b1"), real_val(2, "b2"),
+                              real_val(3, "a1"), real_val(4, "a2")};
+        }
+
+        next("comp");
+        if (words.size() != 9 || words[0] != "comp") {
+            throw refuse("expected 'comp EN DET THR RATIO KNEE ATK REL MKUP'");
+        }
+        pm.comp.enabled = flag(1, "comp enabled");
+        if (words[2] == "peak") pm.comp.detector = DetectorKind::peak;
+        else if (words[2] == "rms") pm.comp.detector = DetectorKind::rms;
+        else throw refuse("comp detector must be peak or rms");
+        pm.comp.threshold_db = real_val(3, "comp threshold");
+        pm.comp.ratio = real_val(4, "comp ratio");
+        pm.comp.knee_db = real_val(5, "comp knee");
+        pm.comp.attack_ms = real_val(6, "comp attack");
+        pm.comp.release_ms = real_val(7, "comp release");
+        pm.comp.makeup_db = real_val(8, "comp makeup");
+
+        try {
+            StripBank::validate_params(pm, sp.source_id);
+        } catch (const std::runtime_error& e) {
+            throw std::runtime_error(std::string("dsp artifact: strips: ") + e.what());
+        }
+
+        out.specs.push_back(std::move(sp));
+        out.params.push_back(pm);
+    }
+
+    out.ext_total = ext_cursor;
+    return out;
+}
+
+MonitorSection read_monitor_section(ArtifactReader& reader, const std::size_t expand_rows,
+                                    const StripsSection* const strips_sec = nullptr) {
     MonitorSection section;
     MonitorTopology& topology = section.topology;
     std::string text;
@@ -179,8 +355,28 @@ MonitorSection read_monitor_section(ArtifactReader& reader, const std::size_t ex
 
     text = "monitor " + reader.rest_of_line();
     words = split_words(text);
-    if (words.size() != 2 || words[1] != "1") throw refuse("unsupported monitor version");
+    if (words.size() != 2 || (words[1] != "1" && words[1] != "2")) throw refuse("unsupported monitor version");
+    const bool v2 = words[1] == "2";
+    topology.version = v2 ? 2U : 1U;
     shape();
+    if (v2) {
+        next("inputs");
+        if (words.size() != 7 || words[0] != "inputs" || words[1] != "usb" || words[3] != "net" || words[5] != "ext") {
+            throw refuse("expected 'inputs usb U net R ext E'");
+        }
+        topology.inputs_usb = number(2, kUsbChannels, "usb inputs");
+        if (topology.inputs_usb != kUsbChannels) {
+            throw refuse("the usb side has " + std::to_string(kUsbChannels) + " inputs");
+        }
+        topology.inputs_net = number(4, kMaxDanteRx, "net inputs");
+        const std::size_t expected_ext = strips_sec != nullptr ? strips_sec->ext_total : 0;
+        topology.inputs_ext = number(6, kMaxExtInputs, "ext inputs");
+        if (topology.inputs_ext != expected_ext) {
+            throw refuse("inputs ext " + std::to_string(topology.inputs_ext) +
+                         " does not match monitor strips total " + std::to_string(expected_ext));
+        }
+        shape();
+    }
 
     const std::size_t sets = header("sets", MonitorTopology::kMaxSets);
     if (sets == 0) throw refuse("a monitor section needs at least one set");
@@ -230,8 +426,9 @@ MonitorSection read_monitor_section(ArtifactReader& reader, const std::size_t ex
         shape();
     }
 
-    // Labels: zero or more, then expandsets. Not shape.
-    next("label or expandsets");
+    // Labels: zero or more, then expandsets (version 2: sources). Not shape.
+    const char* const after_labels = v2 ? "label or sources" : "label or expandsets";
+    next(after_labels);
     std::size_t last_label = 0;
     bool any_label = false;
     while (!words.empty() && words[0] == "label") {
@@ -254,7 +451,172 @@ MonitorSection read_monitor_section(ArtifactReader& reader, const std::size_t ex
         topology.labels[index] = label;
         last_label = index;
         any_label = true;
-        next("label or expandsets");
+        next(after_labels);
+    }
+
+    if (v2) {
+        // The sources, their labels and offers. Error text "dsp artifact:
+        // sources: ..." (also what the web service looks for in a binary to
+        // know its engine loads them).
+        const auto refuse_source = [&text](const std::string& why) -> std::runtime_error {
+            return std::runtime_error("dsp artifact: sources: " + why + " in '" + text + "'");
+        };
+        const auto source_number = [&](const std::size_t at, const std::size_t limit, const char* what) {
+            std::size_t value = 0;
+            if (at >= words.size() || !whole(words[at], limit, value)) {
+                throw refuse_source(std::string(what) + " must be a whole number no larger than " + std::to_string(limit));
+            }
+            return value;
+        };
+        if (words.size() != 2 || words[0] != "sources") throw refuse_source("expected 'sources N'");
+        const std::size_t count = source_number(1, kMaxSources, "sources");
+        if (count == 0) throw refuse_source("a monitor section needs at least one source");
+        shape();
+        const std::size_t usb = topology.inputs_usb;
+        const std::size_t net = topology.inputs_net;
+        const std::size_t ext = topology.inputs_ext;
+        const std::size_t ext_start = usb + net;
+        const std::size_t total_in = ext_start + ext;
+        for (std::size_t index = 0; index < count; ++index) {
+            next("source");
+            if (words.size() != 5 || words[0] != "source") throw refuse_source("expected 'source ID DOMAIN WIDTH ROWS'");
+            if (!set_id_ok(words[1])) throw refuse_source("source ID must match [a-z][a-z0-9-]{0,31}");
+            if (topology.source_index(words[1]) != MonitorTopology::npos) throw refuse_source("duplicate source ID");
+            MonitorTopology::Source source;
+            source.id = words[1];
+            std::size_t low = 0;
+            std::size_t size = 0;
+            if (words[2] == "usb") {
+                source.domain = MonitorTopology::Domain::usb;
+                size = usb;
+            } else if (words[2] == "net") {
+                source.domain = MonitorTopology::Domain::net;
+                low = usb;
+                size = net;
+            } else {
+                throw refuse_source("source domain must be usb or net");
+            }
+            if (size == 0) throw refuse_source("a source on a side with no inputs");
+            source.width = source_number(3, size, "source width");
+            if (source.width == 0) throw refuse_source("a source has at least one channel");
+            const std::size_t rows = source_number(4, kMaxSourceRows, "source rows");
+            shape();
+            const std::string domain = words[2];
+            std::size_t allow_ext_lo = total_in;
+            std::size_t allow_ext_hi = total_in;
+            if (strips_sec != nullptr) {
+                for (const auto& sp : strips_sec->specs) {
+                    if (sp.source_id == source.id && sp.tap == StripTap::monitor) {
+                        allow_ext_lo = ext_start + sp.ext_out[0];
+                        allow_ext_hi = allow_ext_lo + sp.width;
+                        break;
+                    }
+                }
+            }
+            std::vector<bool> seen(kProgrammeChannels * total_in, false);
+            for (std::size_t row = 0; row < rows; ++row) {
+                next("a source row");
+                if (words.size() != 3) throw refuse_source("expected 'DEST IN GAIN'");
+                MonitorTopology::SourceRow entry;
+                entry.dest = source_number(0, kProgrammeChannels - 1, "source destination");
+                entry.in = source_number(1, total_in - 1, "source input");
+                const bool in_domain = entry.in >= low && entry.in < low + size;
+                const bool in_ext = ext > 0 && entry.in >= allow_ext_lo && entry.in < allow_ext_hi;
+                if (!in_domain && !in_ext) {
+                    throw refuse_source("a " + domain + " source reads inputs " + std::to_string(low) + " to " +
+                                        std::to_string(low + size - 1));
+                }
+                const std::size_t pair = entry.dest * total_in + entry.in;
+                if (seen[pair]) throw refuse_source("a (DEST, IN) pair twice in one source");
+                seen[pair] = true;
+                double gain = 0.0;
+                std::size_t used = 0;
+                if (words[2].find_first_not_of("+-0123456789.eE") == std::string::npos) {
+                    try {
+                        gain = std::stod(words[2], &used);
+                    } catch (const std::exception&) {
+                        used = 0;
+                    }
+                }
+                if (used != words[2].size() || !std::isfinite(gain)) throw refuse_source("source gain must be a finite number");
+                entry.gain = gain;
+                source.rows.push_back(entry);
+                // The gain is a number, not shape: a source's level is a live edit.
+                section.shape.push_back(words[0] + " " + words[1]);
+            }
+            topology.sources.push_back(std::move(source));
+        }
+        if (strips_sec != nullptr) {
+            for (const auto& sp : strips_sec->specs) {
+                const std::size_t sidx = topology.source_index(sp.source_id);
+                if (sidx == MonitorTopology::npos) {
+                    throw std::runtime_error("dsp artifact: strips: strip references unknown source '" + sp.source_id + "'");
+                }
+                const auto& src = topology.sources[sidx];
+                if (src.width != sp.width) {
+                    throw std::runtime_error("dsp artifact: strips: strip '" + sp.source_id + "' width mismatch");
+                }
+                if (sp.tap == StripTap::print) {
+                    if (src.domain != MonitorTopology::Domain::net) {
+                        throw std::runtime_error("dsp artifact: strips: print strip '" + sp.source_id + "' must target a net source");
+                    }
+                    for (std::size_t c = 0; c < sp.width; ++c) {
+                        if (sp.channels[c] >= net) {
+                            throw std::runtime_error("dsp artifact: strips: print strip '" + sp.source_id + "' channel beyond net");
+                        }
+                    }
+                } else {
+                    const std::size_t lo = (src.domain == MonitorTopology::Domain::usb) ? 0 : usb;
+                    const std::size_t hi = (src.domain == MonitorTopology::Domain::usb) ? usb : (usb + net);
+                    for (std::size_t c = 0; c < sp.width; ++c) {
+                        if (sp.channels[c] < lo || sp.channels[c] >= hi) {
+                            throw std::runtime_error("dsp artifact: strips: monitor strip '" + sp.source_id + "' channel outside source domain");
+                        }
+                    }
+                }
+            }
+        }
+        // Source labels: zero or more, in source order. Not shape.
+        next("srclabel or offers");
+        bool any_source_label = false;
+        std::size_t last_source = 0;
+        while (!words.empty() && words[0] == "srclabel") {
+            if (words.size() < 3) throw refuse_source("expected 'srclabel ID TEXT'");
+            const std::size_t index = topology.source_index(words[1]);
+            if (index == MonitorTopology::npos) throw refuse_source("a srclabel for no source");
+            if (any_source_label && index <= last_source) throw refuse_source("srclabel lines must follow source order");
+            std::size_t at = text.find_first_not_of(" \t", 8);
+            at = text.find_first_of(" \t", at);
+            at = text.find_first_not_of(" \t", at);
+            const std::string label = at == std::string::npos ? std::string{} : text.substr(at);
+            if (label.empty() || label.size() > MonitorTopology::kMaxLabel ||
+                !std::all_of(label.begin(), label.end(), [](const char c) { return c >= ' ' && c <= '~'; })) {
+                throw refuse_source("a source label is 1 to 32 printable ASCII characters");
+            }
+            topology.sources[index].label = label;
+            last_source = index;
+            any_source_label = true;
+            next("srclabel or offers");
+        }
+        if (words.size() != 2 || words[0] != "offers") throw refuse_source("expected 'offers N'");
+        const std::size_t offers = source_number(1, sets * count, "offers");
+        shape();
+        for (std::size_t row = 0; row < offers; ++row) {
+            next("an offers row");
+            if (words.size() != 2) throw refuse_source("expected 'SET SOURCE'");
+            MonitorTopology::Offer offer;
+            offer.set_idx = source_number(0, sets - 1, "set index");
+            offer.src_idx = source_number(1, count - 1, "source index");
+            if (!topology.offers.empty()) {
+                const MonitorTopology::Offer& last = topology.offers.back();
+                if (offer.set_idx < last.set_idx || (offer.set_idx == last.set_idx && offer.src_idx <= last.src_idx)) {
+                    throw refuse_source("offers must ascend");
+                }
+            }
+            topology.offers.push_back(offer);
+            shape();
+        }
+        next("expandsets");
     }
 
     if (words.size() != 2 || words[0] != "expandsets") throw refuse("expected 'expandsets N'");
@@ -266,9 +628,12 @@ MonitorSection read_monitor_section(ArtifactReader& reader, const std::size_t ex
     section.expand_view.reserve(tagged);
     for (std::size_t row = 0; row < tagged; ++row) {
         next("an expandsets row");
-        if (words.size() != 1) throw refuse("expected a set index or '-'");
+        if (words.size() != 1) throw refuse(v2 ? "expected a set index" : "expected a set index or '-'");
+        // Version 2: every row names a set, headphones their own (whose view
+        // is the inputs while it sits on full, which a headphones set always
+        // does): no '-'.
         section.expand_view.push_back(
-            words[0] == "-" ? std::uint8_t{0} : static_cast<std::uint8_t>(number(0, sets - 1, "set index") + 1));
+            words[0] == "-" && !v2 ? std::uint8_t{0} : static_cast<std::uint8_t>(number(0, sets - 1, "set index") + 1));
         shape();
     }
 
@@ -340,9 +705,30 @@ std::size_t MonitorTopology::fold_index(const std::size_t set, const std::string
     return npos;
 }
 
+std::size_t MonitorTopology::source_index(const std::string_view id) const noexcept {
+    for (std::size_t index = 0; index < sources.size(); ++index) {
+        if (sources[index].id == id) return index;
+    }
+    return npos;
+}
+
+bool MonitorTopology::offered(const std::size_t set, const std::size_t source) const noexcept {
+    return std::any_of(offers.begin(), offers.end(), [set, source](const Offer& offer) {
+        return offer.set_idx == set && offer.src_idx == source;
+    });
+}
+
+bool DspStage::has_net_sources() const noexcept {
+    return std::any_of(monitor_.sources.begin(), monitor_.sources.end(), [](const MonitorTopology::Source& source) {
+        return source.domain == MonitorTopology::Domain::net;
+    });
+}
+
 DspStage::DspStage(DspStage&& other) noexcept
     : preset_(std::move(other.preset_)),
       shape_(std::move(other.shape_)),
+      in_channels_(other.in_channels_),
+      out_channels_(other.out_channels_),
       internal_channels_(other.internal_channels_),
       delay_samples_(other.delay_samples_),
       rate_(other.rate_),
@@ -358,6 +744,7 @@ DspStage::DspStage(DspStage&& other) noexcept
       published_(other.published_.load(std::memory_order_relaxed)),
       seen_(other.seen_.load(std::memory_order_relaxed)),
       taken_(other.taken_),
+      last_seen_(other.last_seen_),
       delay_lines_(std::move(other.delay_lines_)),
       delay_write_(other.delay_write_),
       has_monitor_(other.has_monitor_),
@@ -372,19 +759,37 @@ DspStage::DspStage(DspStage&& other) noexcept
       fold_ramp_(other.fold_ramp_),
       fold_step_(other.fold_step_),
       fold_state_(other.fold_state_),
-      views_(std::move(other.views_)) {
+      views_(std::move(other.views_)),
+      tile_(std::move(other.tile_)),
+      source_count_(other.source_count_),
+      source_rows_(std::move(other.source_rows_)),
+      source_spans_(other.source_spans_),
+      source_domain_(other.source_domain_),
+      strip_specs_(std::move(other.strip_specs_)),
+      strip_params_(std::move(other.strip_params_)),
+      strips_shape_(std::move(other.strips_shape_)),
+      monitor_strips_(std::move(other.monitor_strips_)),
+      monitor_strip_gr_(other.monitor_strip_gr_),
+      source_state_(other.source_state_),
+      source_sets_(other.source_sets_),
+      source_back_(other.source_back_),
+      source_front_(other.source_front_),
+      source_middle_(other.source_middle_.load(std::memory_order_relaxed)) {
     for (std::size_t set = 0; set < fold_request_.size(); ++set) {
         fold_request_[set].store(other.fold_request_[set].load(std::memory_order_relaxed), std::memory_order_relaxed);
     }
     other.internal_channels_ = 0;
     other.has_monitor_ = false;
     other.monitor_sets_ = 0;
+    other.source_count_ = 0;
 }
 
 DspStage& DspStage::operator=(DspStage&& other) noexcept {
     if (this != &other) {
         preset_ = std::move(other.preset_);
         shape_ = std::move(other.shape_);
+        in_channels_ = other.in_channels_;
+        out_channels_ = other.out_channels_;
         internal_channels_ = other.internal_channels_;
         delay_samples_ = other.delay_samples_;
         rate_ = other.rate_;
@@ -400,6 +805,7 @@ DspStage& DspStage::operator=(DspStage&& other) noexcept {
         published_.store(other.published_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         seen_.store(other.seen_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         taken_ = other.taken_;
+        last_seen_ = other.last_seen_;
         delay_lines_ = std::move(other.delay_lines_);
         delay_write_ = other.delay_write_;
         has_monitor_ = other.has_monitor_;
@@ -415,6 +821,21 @@ DspStage& DspStage::operator=(DspStage&& other) noexcept {
         fold_step_ = other.fold_step_;
         fold_state_ = other.fold_state_;
         views_ = std::move(other.views_);
+        tile_ = std::move(other.tile_);
+        source_count_ = other.source_count_;
+        source_rows_ = std::move(other.source_rows_);
+        source_spans_ = other.source_spans_;
+        source_domain_ = other.source_domain_;
+        strip_specs_ = std::move(other.strip_specs_);
+        strip_params_ = std::move(other.strip_params_);
+        strips_shape_ = std::move(other.strips_shape_);
+        monitor_strips_ = std::move(other.monitor_strips_);
+        monitor_strip_gr_ = other.monitor_strip_gr_;
+        source_state_ = other.source_state_;
+        source_sets_ = other.source_sets_;
+        source_back_ = other.source_back_;
+        source_front_ = other.source_front_;
+        source_middle_.store(other.source_middle_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         for (std::size_t set = 0; set < fold_request_.size(); ++set) {
             fold_request_[set].store(other.fold_request_[set].load(std::memory_order_relaxed),
                                      std::memory_order_relaxed);
@@ -422,6 +843,7 @@ DspStage& DspStage::operator=(DspStage&& other) noexcept {
         other.internal_channels_ = 0;
         other.has_monitor_ = false;
         other.monitor_sets_ = 0;
+        other.source_count_ = 0;
     }
     return *this;
 }
@@ -525,13 +947,39 @@ DspStage DspStage::load(const std::string_view text, const unsigned running_rate
         numbers.output_gain[output] = gain;
         stage.delay_samples_ = std::max(stage.delay_samples_, delay);
     }
-    const std::string closing = reader.word("'end'");
+    std::string closing = reader.word("'end'");
+    StripsSection strips_sec;
+    bool have_strips = false;
+    if (closing == "strips") {
+        strips_sec = read_strips_section(reader);
+        have_strips = true;
+        closing = reader.word("'monitor'");
+    }
     if (closing == "monitor") {
-        MonitorSection section = read_monitor_section(reader, stage.expand_.size());
+        MonitorSection section = read_monitor_section(reader, stage.expand_.size(), have_strips ? &strips_sec : nullptr);
+        if (have_strips && section.topology.version != 2U) {
+            throw std::runtime_error("dsp artifact: strips: strips section requires monitor 2");
+        }
         stage.has_monitor_ = true;
         stage.monitor_ = std::move(section.topology);
         stage.monitor_shape_ = std::move(section.shape);
         stage.expand_view_ = std::move(section.expand_view);
+        if (have_strips) {
+            stage.strip_specs_ = std::move(strips_sec.specs);
+            stage.strip_params_ = std::move(strips_sec.params);
+            stage.strips_shape_ = std::move(strips_sec.shape);
+            std::vector<StripSpec> mon_specs;
+            std::vector<StripParams> mon_params;
+            for (std::size_t i = 0; i < stage.strip_specs_.size(); ++i) {
+                if (stage.strip_specs_[i].tap == StripTap::monitor) {
+                    mon_specs.push_back(stage.strip_specs_[i]);
+                    mon_params.push_back(stage.strip_params_[i]);
+                }
+            }
+            if (!mon_specs.empty()) {
+                stage.monitor_strips_.configure(std::move(mon_specs), mon_params, stage.rate_);
+            }
+        }
         stage.monitor_sets_ = stage.monitor_.sets.size();
         for (std::size_t set = 0; set < stage.monitor_sets_; ++set) {
             stage.fold_first_[set] = static_cast<std::uint32_t>(stage.folds_.size());
@@ -549,17 +997,46 @@ DspStage DspStage::load(const std::string_view text, const unsigned running_rate
         stage.fold_ramp_ = std::max<std::uint32_t>(monitor_ramp_frames_fast(stage.rate_), 1);
         stage.fold_step_ = 1.0 / static_cast<double>(stage.fold_ramp_);
         stage.views_.assign(stage.monitor_sets_ * kChannels, 0.0);
+        if (stage.monitor_.version == 2) {
+            stage.in_channels_ = stage.monitor_.inputs_usb + stage.monitor_.inputs_net + stage.monitor_.inputs_ext;
+            stage.source_count_ = stage.monitor_.sources.size();
+            for (std::size_t index = 0; index < stage.source_count_; ++index) {
+                const MonitorTopology::Source& source = stage.monitor_.sources[index];
+                stage.source_spans_[index] = {static_cast<std::uint32_t>(stage.source_rows_.size()),
+                                              static_cast<std::uint32_t>(source.rows.size())};
+                stage.source_domain_[index] = source.domain == MonitorTopology::Domain::net ? 1 : 0;
+                for (const MonitorTopology::SourceRow& row : source.rows) {
+                    stage.source_rows_.push_back({static_cast<std::uint16_t>(row.dest), static_cast<std::uint16_t>(row.in)});
+                    numbers.source_gain.push_back(row.gain);
+                }
+            }
+            const SourceGains initial = stage.default_source_gains();
+            for (std::size_t set = 0; set < stage.monitor_sets_; ++set) {
+                for (std::size_t source = 0; source < stage.source_count_; ++source) {
+                    Ramp& pair = stage.source_state_.pair[set][source];
+                    pair.gain = initial.gain[set][source];
+                    pair.target = pair.gain;
+                }
+            }
+        }
+    } else if (have_strips) {
+        throw std::runtime_error("dsp artifact: strips: strips section requires monitor 2");
     } else if (closing != "end") {
         throw std::runtime_error("dsp artifact: expected 'end', found '" + closing + "'");
     }
 
     stage.index_sections(numbers);
+    stage.index_sources(numbers);
     // The second set is sized now, so a publish never allocates.
     stage.sets_[1] = numbers;
     stage.states_.assign(numbers.sections.size(), State{});
     stage.inputs_.assign(stage.branches_.size() + kChannels, State{});
     stage.delay_lines_.assign(kChannels * stage.max_delay_, 0.0);
     stage.delay_write_.fill(0);
+    // Two rows more with sources: each side's fade over a tile.
+    stage.tile_.assign((stage.in_channels_ + stage.internal_channels_ + kChannels + stage.monitor_sets_ * kChannels +
+                        (stage.source_count_ > 0 ? 2 : 0)) * kTile,
+                       0.0);
     stage.shape_ = shape_text(stage);
     return stage;
 }
@@ -593,6 +1070,9 @@ std::string DspStage::shape_text(const DspStage& stage) {
     for (std::size_t output = 0; output < kChannels; ++output) {
         out += std::to_string(output) + " " + std::to_string(stage.outputs_[output].count) + "\n";
     }
+    for (const std::string& line : stage.strips_shape_) {
+        out += line + "\n";
+    }
     // The monitor section, all of it but the labels, as the artifact wrote it
     // (fold gains included: they are shape). Absent, nothing: the shape of an
     // artifact without the section is what it always was.
@@ -625,6 +1105,15 @@ bool DspStage::publish(const DspStage& other, std::string& reason) noexcept {
         reason = "previous update not yet taken";
         return false;
     }
+    if (!monitor_strips_.empty()) {
+        std::string strip_reason;
+        if (!monitor_strips_.publish(other.monitor_strips_, strip_reason)) {
+            reason = (strip_reason == "previous strip publish not yet taken")
+                ? "previous update not yet taken"
+                : strip_reason;
+            return false;
+        }
+    }
     const unsigned active = active_.load(std::memory_order_relaxed);
     Coefficients& inactive = sets_[1 - active];
     const Coefficients& from = other.sets_[other.active_.load(std::memory_order_acquire)];
@@ -636,12 +1125,14 @@ bool DspStage::publish(const DspStage& other, std::string& reason) noexcept {
     std::copy(from.run_count.begin(), from.run_count.end(), inactive.run_count.begin());
     std::copy(from.expand_gain.begin(), from.expand_gain.end(), inactive.expand_gain.begin());
     std::copy(from.assign_gain.begin(), from.assign_gain.end(), inactive.assign_gain.begin());
+    std::copy(from.source_gain.begin(), from.source_gain.end(), inactive.source_gain.begin());
+    std::copy(from.source_unit.begin(), from.source_unit.end(), inactive.source_unit.begin());
     inactive.output_gain = from.output_gain;
     inactive.output_delay = from.output_delay;
     delay_samples_ = static_cast<std::size_t>(
         *std::max_element(from.output_delay.begin(), from.output_delay.end()));
-    published_.store(published + 1, std::memory_order_relaxed);
     active_.store(1 - active, std::memory_order_release);
+    published_.store(published + 1, std::memory_order_release);
     reason.clear();
     return true;
 }
@@ -667,6 +1158,20 @@ void DspStage::index_sections(Coefficients& c) const {
     for (std::size_t row = 0; row < branches_.size(); ++row) chain(row, branches_[row].first, branches_[row].count);
     for (std::size_t channel = 0; channel < kChannels; ++channel) {
         chain(branches_.size() + channel, outputs_[channel].first, outputs_[channel].count);
+    }
+}
+
+void DspStage::index_sources(Coefficients& c) const {
+    c.source_unit.assign(source_count_, 0);
+    for (std::size_t source = 0; source < source_count_; ++source) {
+        const FoldSpan& span = source_spans_[source];
+        // No (DEST, IN) pair comes twice in a source, so 16 rows with
+        // dest == in are the 16 USB inputs, each once.
+        bool unit = span.count == kChannels;
+        for (std::uint32_t row = span.first; unit && row < span.first + span.count; ++row) {
+            unit = source_rows_[row].dest == source_rows_[row].in && c.source_gain[row] == 1.0;
+        }
+        c.source_unit[source] = unit ? 1 : 0;
     }
 }
 
@@ -702,36 +1207,72 @@ void DspStage::reset() noexcept {
     }
     std::fill(delay_lines_.begin(), delay_lines_.end(), 0.0);
     delay_write_.fill(0);
+    if (!monitor_strips_.empty()) {
+        monitor_strips_.reset();
+    }
+    monitor_strip_gr_.fill(StripGr{});
 }
 
-double DspStage::run_chain(const Coefficients& c, const std::uint32_t first,
-                           const std::uint32_t count, const std::size_t chain, double sample) noexcept {
+namespace {
+
+// One Direct Form I section over `frames` samples in place, the form the
+// emitted coefficients are written for. Coefficients and history live in
+// locals for the whole run; the expression per sample is the frame-by-frame
+// form's, term for term, so the result is the same to the bit.
+inline void run_section(const DspStage::Section& section, double& sx1, double& sx2, double& sy1,
+                        double& sy2, double* const samples, const std::size_t frames) noexcept {
+    const double b0 = section.b0;
+    const double b1 = section.b1;
+    const double b2 = section.b2;
+    const double a1 = section.a1;
+    const double a2 = section.a2;
+    double x1 = sx1;
+    double x2 = sx2;
+    double y1 = sy1;
+    double y2 = sy2;
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+        const double input = samples[frame];
+        const double output = b0 * input + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1;
+        x1 = input;
+        y2 = y1;
+        y1 = output;
+        samples[frame] = output;
+    }
+    sx1 = x1;
+    sx2 = x2;
+    sy1 = y1;
+    sy2 = y2;
+}
+
+}  // namespace
+
+void DspStage::run_chain(const Coefficients& c, const std::uint32_t first, const std::uint32_t count,
+                         const std::size_t chain, double* const samples, const std::size_t frames) noexcept {
+    // The chain's last two inputs, as they stand after the tile.
     State& history = inputs_[chain];
-    history.x2 = history.x1;
-    history.x1 = sample;
-    // Direct form I, the form the emitted coefficients are written for.
-    const auto step = [&](const std::uint32_t index) {
-        const Section& section = c.sections[index];
-        State& state = states_[index];
-        const double input = sample;
-        const double output = section.b0 * input + section.b1 * state.x1 +
-                              section.b2 * state.x2 - section.a1 * state.y1 -
-                              section.a2 * state.y2;
-        state.x2 = state.x1;
-        state.x1 = input;
-        state.y2 = state.y1;
-        state.y1 = output;
-        sample = output;
-    };
+    if (frames >= 2) {
+        history.x2 = samples[frames - 2];
+        history.x1 = samples[frames - 1];
+    } else {
+        history.x2 = history.x1;
+        history.x1 = samples[0];
+    }
     const std::uint32_t running = c.run_count[chain];
+    if (running == 0) return;
+    // Section-major over the tile: section k's output at each frame is section
+    // k + 1's input at that frame, exactly as when every section ran per frame.
+    const auto step = [&](const std::uint32_t index) {
+        State& state = states_[index];
+        run_section(c.sections[index], state.x1, state.x2, state.y1, state.y2, samples, frames);
+    };
     if (running == count) {
         for (std::uint32_t index = first; index < first + count; ++index) step(index);
-        return sample;
+        return;
     }
     // Unity sections are left out: y = x, and their history is upstream's (adopt).
     const std::uint32_t* const list = c.running.data() + c.run_first[chain];
     for (std::uint32_t index = 0; index < running; ++index) step(list[index]);
-    return sample;
 }
 
 void DspStage::flush_denormals() noexcept {
@@ -811,14 +1352,229 @@ const double* DspStage::fold_view(const std::size_t set, const double* const in)
     return view;
 }
 
+const double* DspStage::fold_tile(const std::size_t set, const double* const programme, double* const own,
+                                  const std::size_t frames) noexcept {
+    FoldState& state = fold_state_[set];
+    if (state.remaining == 0 && state.current == 0) return programme;
+    if (programme == nullptr) {
+        // Silence folds to silence; a crossfade still runs its course.
+        for (std::size_t frame = 0; frame < frames && state.remaining > 0; ++frame) {
+            state.a += fold_step_;
+            if (--state.remaining == 0) {
+                state.a = 1.0;
+                state.current = state.to;
+            }
+        }
+        return nullptr;
+    }
+    // The views advance a crossfade sample by sample, so this stays frame by
+    // frame. `own` may be `programme`: each frame is read whole before it is
+    // written.
+    std::array<double, kChannels> frame_in{};
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+        for (std::size_t channel = 0; channel < kChannels; ++channel) {
+            frame_in[channel] = programme[channel * kTile + frame];
+        }
+        const double* const view = fold_view(set, frame_in.data());
+        for (std::size_t channel = 0; channel < kChannels; ++channel) {
+            own[channel * kTile + frame] = view[channel];
+        }
+    }
+    return own;
+}
+
+// ------------------------------------------------------------- source mix
+
+SourceGains DspStage::default_source_gains() const noexcept {
+    SourceGains gains;
+    gains.ramp_frames = 1;
+    if (source_count_ == 0 || source_domain_[0] != 0) return gains;
+    for (std::size_t set = 0; set < monitor_sets_; ++set) {
+        if (monitor_.offered(set, 0)) gains.gain[set][0] = 1.0;
+    }
+    return gains;
+}
+
+bool DspStage::source_gains_ok(const SourceGains& targets) const noexcept {
+    if (source_count_ == 0) return false;
+    for (std::size_t set = 0; set < monitor_sets_; ++set) {
+        for (std::size_t source = 0; source < source_count_; ++source) {
+            const double g = targets.gain[set][source];
+            // Written so that NaN fails too: every comparison with it is false.
+            if (!(g >= 0.0 && g <= kMaxSourceGain)) return false;
+        }
+    }
+    return true;
+}
+
+bool DspStage::set_source_gains(const SourceGains& targets) noexcept {
+    if (!source_gains_ok(targets)) return false;
+    source_sets_[source_back_] = targets;
+    // The filled set becomes the middle one, marked; what was there (taken
+    // already, or an older request never taken) is the control thread's now.
+    source_back_ = source_middle_.exchange(source_back_ | kSourceDirty, std::memory_order_acq_rel) & 3U;
+    return true;
+}
+
+void DspStage::take_source_gains() noexcept {
+    if ((source_middle_.load(std::memory_order_relaxed) & kSourceDirty) == 0) return;
+    source_front_ = source_middle_.exchange(source_front_, std::memory_order_acq_rel) & 3U;
+    const SourceGains& targets = source_sets_[source_front_];
+    const std::uint32_t frames = static_cast<std::uint32_t>(
+        std::clamp<std::size_t>(targets.ramp_frames, 1, std::numeric_limits<std::uint32_t>::max()));
+    for (std::size_t set = 0; set < monitor_sets_; ++set) {
+        for (std::size_t source = 0; source < source_count_; ++source) {
+            Ramp& pair = source_state_.pair[set][source];
+            const double t = targets.gain[set][source];
+            if (t == pair.target) continue;
+            pair.target = t;
+            if (pair.gain == t) {
+                pair.remaining = 0;
+                continue;
+            }
+            pair.step = (t - pair.gain) / static_cast<double>(frames);
+            pair.remaining = frames;
+        }
+    }
+}
+
+bool DspStage::snap_source_gains(const SourceGains& targets) noexcept {
+    if (!source_gains_ok(targets)) return false;
+    // A request not yet taken is older than this one: drop it.
+    if ((source_middle_.load(std::memory_order_relaxed) & kSourceDirty) != 0) {
+        source_front_ = source_middle_.exchange(source_front_, std::memory_order_acq_rel) & 3U;
+    }
+    for (std::size_t set = 0; set < monitor_sets_; ++set) {
+        for (std::size_t source = 0; source < source_count_; ++source) {
+            Ramp& pair = source_state_.pair[set][source];
+            pair.gain = targets.gain[set][source];
+            pair.target = pair.gain;
+            pair.remaining = 0;
+        }
+    }
+    return true;
+}
+
+void DspStage::fade_in_domain(const SourceDomain domain, const std::size_t ramp_frames) noexcept {
+    Ramp& fade = source_state_.fade[domain == SourceDomain::net ? 1 : 0];
+    const std::uint32_t frames = static_cast<std::uint32_t>(
+        std::clamp<std::size_t>(ramp_frames, 1, std::numeric_limits<std::uint32_t>::max()));
+    fade.gain = 0.0;
+    fade.target = 1.0;
+    fade.step = 1.0 / static_cast<double>(frames);
+    fade.remaining = frames;
+}
+
+double DspStage::source_gain(const std::size_t set, const std::size_t source) const noexcept {
+    return set < monitor_sets_ && source < source_count_ ? source_state_.pair[set][source].gain : 0.0;
+}
+
+double DspStage::source_gain_target(const std::size_t set, const std::size_t source) const noexcept {
+    return set < monitor_sets_ && source < source_count_ ? source_state_.pair[set][source].target : 0.0;
+}
+
+bool DspStage::source_gains_ramping(const std::size_t set) const noexcept {
+    if (set >= monitor_sets_) return false;
+    for (std::size_t source = 0; source < source_count_; ++source) {
+        if (source_state_.pair[set][source].remaining > 0) return true;
+    }
+    return false;
+}
+
+double DspStage::domain_fade(const SourceDomain domain) const noexcept {
+    return source_state_.fade[domain == SourceDomain::net ? 1 : 0].gain;
+}
+
+const double* DspStage::mix_sources(const Coefficients& c, const std::size_t set, const double* const in,
+                                    double* const own, const std::size_t frames,
+                                    const double* const* const fades) noexcept {
+    Ramp* const pairs = source_state_.pair[set];
+    bool ramping = false;
+    std::size_t playing = 0;
+    std::size_t only = 0;
+    for (std::size_t source = 0; source < source_count_; ++source) {
+        if (pairs[source].remaining > 0) {
+            ramping = true;
+        } else if (pairs[source].gain != 0.0) {
+            ++playing;
+            only = source;
+        }
+    }
+    if (!ramping) {
+        if (playing == 0) return nullptr;
+        if (playing == 1 && pairs[only].gain == 1.0 && c.source_unit[only] != 0 && fades[0] == nullptr &&
+            source_state_.fade[0].gain == 1.0) {
+            return in;
+        }
+    }
+    for (std::size_t channel = 0; channel < kChannels; ++channel) {
+        std::fill(own + channel * kTile, own + channel * kTile + frames, 0.0);
+    }
+    for (std::size_t source = 0; source < source_count_; ++source) {
+        Ramp& pair = pairs[source];
+        const std::size_t domain = source_domain_[source];
+        const double* const fade = fades[domain];
+        const FoldSpan& span = source_spans_[source];
+        if (pair.remaining == 0 && fade == nullptr) {
+            // At rest: one factor for the tile.
+            const double factor = pair.gain * source_state_.fade[domain].gain;
+            if (pair.gain == 0.0) continue;
+            for (std::uint32_t row = span.first; row < span.first + span.count; ++row) {
+                const double weight = factor * c.source_gain[row];
+                const double* const from = in + source_rows_[row].in * kTile;
+                double* const into = own + source_rows_[row].dest * kTile;
+                for (std::size_t frame = 0; frame < frames; ++frame) into[frame] += weight * from[frame];
+            }
+            continue;
+        }
+        // Moving: the pair's gain times its side's fade, sample by sample. A
+        // local, so the compiler knows the rows below do not write it.
+        std::array<double, kTile> scale{};
+        const double rest = source_state_.fade[domain].gain;
+        for (std::size_t frame = 0; frame < frames; ++frame) {
+            if (pair.remaining > 0) {
+                pair.gain += pair.step;
+                if (--pair.remaining == 0) pair.gain = pair.target;
+            }
+            scale[frame] = pair.gain * (fade != nullptr ? fade[frame] : rest);
+        }
+        for (std::uint32_t row = span.first; row < span.first + span.count; ++row) {
+            const double gain = c.source_gain[row];
+            const double* const from = in + source_rows_[row].in * kTile;
+            double* const into = own + source_rows_[row].dest * kTile;
+            for (std::size_t frame = 0; frame < frames; ++frame) into[frame] += (scale[frame] * gain) * from[frame];
+        }
+    }
+    return own;
+}
+
 void DspStage::process(float* const interleaved, const std::size_t frames) noexcept {
     if (internal_channels_ == 0) {
         return;
     }
+    run(interleaved, kChannels, interleaved, frames);
+}
+
+void DspStage::process(const float* const in, const std::size_t in_channels, float* const out,
+                       const std::size_t frames) noexcept {
+    if (internal_channels_ == 0) {
+        // Direct mode is the absence of the stage: the first 16 channels, as they are.
+        if (in_channels == kChannels && in == out) return;
+        const std::size_t given = std::min(in_channels, kChannels);
+        for (std::size_t frame = 0; frame < frames; ++frame) {
+            for (std::size_t channel = 0; channel < kChannels; ++channel) {
+                out[frame * kChannels + channel] = channel < given ? in[frame * in_channels + channel] : 0.0F;
+            }
+        }
+        return;
+    }
+    run(in, in_channels, out, frames);
+}
+
+void DspStage::run(const float* const input, const std::size_t in_channels, float* const output,
+                   const std::size_t frames) noexcept {
     // Fold requests, once per block: a set that is not crossfading and is
-    // asked for another fold starts one here. Any set off full or crossfading
-    // makes this block read views; otherwise the expand loop is today's.
-    bool folding = false;
+    // asked for another fold starts one here.
     for (std::size_t set = 0; set < monitor_sets_; ++set) {
         FoldState& state = fold_state_[set];
         if (state.remaining == 0) {
@@ -829,12 +1585,17 @@ void DspStage::process(float* const interleaved, const std::size_t frames) noexc
                 state.a = 0.0;
             }
         }
-        folding = folding || state.remaining > 0 || state.current != 0;
     }
-    // One acquire per block: this block runs on one set throughout. The
-    // publish count is read after the index so the value seen is at least
-    // the one that went with this set; recording it releases the other set
-    // back to the control thread.
+    // The source gains the control thread asked for, the same way.
+    if (source_count_ > 0) take_source_gains();
+    // Bank A monitor-tap strips take any newly published live strip parameters
+    // before the frames == 0 short-circuit so idle takes still advance generation.
+    if (!monitor_strips_.empty()) monitor_strips_.take_params();
+    // Read `published_` (acquire) before `active_` (acquire) matching the
+    // publisher's `active_` then `published_` release order, so observing a
+    // new generation guarantees `active_` and `sets_[active]` are visible, and
+    // `seen_` is never advanced ahead of `active_`.
+    const std::uint64_t published = published_.load(std::memory_order_acquire);
     const unsigned active = active_.load(std::memory_order_acquire);
     const Coefficients& c = sets_[active];
     // A new set: give its newly running sections their history, from the old
@@ -843,64 +1604,161 @@ void DspStage::process(float* const interleaved, const std::size_t frames) noexc
     if (active != taken_) {
         adopt(sets_[taken_], c);
         taken_ = active;
-    }
-    seen_.store(published_.load(std::memory_order_relaxed), std::memory_order_release);
-    // A delay that shrank under a live update: keep the write index inside
-    // the new length. Up to `delay` stale samples come out of the line once.
-    for (std::size_t channel = 0; channel < kChannels; ++channel) {
-        const std::uint32_t delay = c.output_delay[channel];
-        if (delay > 0 && delay_write_[channel] >= delay) {
-            delay_write_[channel] %= delay;
-        }
-    }
-    std::array<double, kMaxInternalChannels> internal{};
-    std::array<double, kChannels> in{};
-    std::array<double, kChannels> out{};
-    // What each expand row reads: [0] the inputs, [s + 1] set s's view.
-    std::array<const double*, MonitorTopology::kMaxSets + 1> sources{};
-    sources.fill(in.data());
-    for (std::size_t frame = 0; frame < frames; ++frame) {
-        float* const block = interleaved + frame * kChannels;
+        // A delay that shrank under a live update: keep the write index inside
+        // the new length. Up to `delay` stale samples come out of the line once.
+        // Delays change only with the set, so this is the only place to check.
         for (std::size_t channel = 0; channel < kChannels; ++channel) {
-            in[channel] = static_cast<double>(block[channel]);
+            const std::uint32_t delay = c.output_delay[channel];
+            if (delay > 0 && delay_write_[channel] >= delay) {
+                delay_write_[channel] %= delay;
+            }
         }
-        std::fill(internal.begin(), internal.begin() + internal_channels_, 0.0);
-        if (folding) {
+    }
+    // Stored only when it changes: an unchanged count needs no release, and an
+    // idle store would still take the line from the control thread.
+    if (published != last_seen_) {
+        last_seen_ = published;
+        seen_.store(published, std::memory_order_release);
+    }
+    if (frames == 0) {
+        flush_denormals();
+        return;
+    }
+
+    // Planar scratch, kTile frames per row.
+    const std::size_t width = in_channels_;
+    const std::size_t phys_width = physical_in_channels();
+    const std::size_t given = std::min(in_channels, phys_width);
+    const std::size_t internal_channels = internal_channels_;
+    const std::size_t branch_count = branches_.size();
+    double* const in = tile_.data();
+    double* const internal = in + width * kTile;
+    double* const out = internal + internal_channels * kTile;
+    double* const programmes = out + kChannels * kTile;
+    const bool tagged = !expand_view_.empty();
+    const bool mixing = source_count_ > 0;
+    const bool has_mon_strips = !monitor_strips_.empty();
+    // Physical inputs the caller does not carry are silence; ext rows are
+    // filled by Bank A monitor strips below.
+    if (given < phys_width) std::fill(in + given * kTile, in + phys_width * kTile, 0.0);
+    if (has_mon_strips) {
+        for (std::size_t i = 0; i < monitor_strips_.count(); ++i) {
+            monitor_strip_gr_[i] = StripGr{0.0, 0.0};
+        }
+    }
+
+    for (std::size_t start = 0; start < frames; start += kTile) {
+        const std::size_t n = std::min(kTile, frames - start);
+        const float* const block_in = input + start * in_channels;
+        float* const block = output + start * kChannels;
+        for (std::size_t frame = 0; frame < n; ++frame) {
+            const float* const source = block_in + frame * in_channels;
+            for (std::size_t channel = 0; channel < given; ++channel) {
+                in[channel * kTile + frame] = static_cast<double>(source[channel]);
+            }
+        }
+        // Bank A: monitor-tap input strips process physical inputs into `ext`
+        // slots ahead of SourceMix so overlapping unstriped sources stay dry.
+        if (has_mon_strips) {
+            const std::size_t ext_start = monitor_.inputs_usb + monitor_.inputs_net;
+            const double* in_ptrs[kMaxStripChannels];
+            double* out_ptrs[kMaxStripChannels];
+            for (std::size_t i = 0; i < monitor_strips_.count(); ++i) {
+                const StripSpec& sp = monitor_strips_.spec(i);
+                for (std::size_t c = 0; c < sp.width; ++c) {
+                    in_ptrs[c] = in + sp.channels[c] * kTile;
+                    out_ptrs[c] = in + (ext_start + sp.ext_out[c]) * kTile;
+                }
+                monitor_strips_.process_planar(i, in_ptrs, out_ptrs, n);
+                const StripGr gr = monitor_strips_.block_gr(i);
+                if (gr.gate_db < monitor_strip_gr_[i].gate_db) monitor_strip_gr_[i].gate_db = gr.gate_db;
+                if (gr.comp_db < monitor_strip_gr_[i].comp_db) monitor_strip_gr_[i].comp_db = gr.comp_db;
+            }
+        }
+        // Each set's view of this tile: its programme (the inputs, without
+        // sources) through its fold. Index 0 is the inputs, for an untagged row.
+        std::array<const double*, MonitorTopology::kMaxSets + 1> views{};
+        views[0] = in;
+        if (monitor_sets_ > 0) {
+            // With sources: each side's fade over this tile, where it is moving.
+            double* const ramps = programmes + monitor_sets_ * kChannels * kTile;
+            const double* fades[2] = {nullptr, nullptr};
+            if (mixing) {
+                for (std::size_t domain = 0; domain < 2; ++domain) {
+                    Ramp& fade = source_state_.fade[domain];
+                    if (fade.remaining == 0) continue;
+                    double* const tile = ramps + domain * kTile;
+                    for (std::size_t frame = 0; frame < n; ++frame) {
+                        if (fade.remaining > 0) {
+                            fade.gain += fade.step;
+                            if (--fade.remaining == 0) fade.gain = fade.target;
+                        }
+                        tile[frame] = fade.gain;
+                    }
+                    fades[domain] = tile;
+                }
+            }
             for (std::size_t set = 0; set < monitor_sets_; ++set) {
-                sources[set + 1] = fold_view(set, in.data());
-            }
-            for (std::size_t row = 0; row < expand_.size(); ++row) {
-                const MixEntry& entry = expand_[row];
-                internal[entry.dest] += c.expand_gain[row] * sources[expand_view_[row]][entry.source];
-            }
-        } else {
-            for (std::size_t row = 0; row < expand_.size(); ++row) {
-                const MixEntry& entry = expand_[row];
-                internal[entry.dest] += c.expand_gain[row] * in[entry.source];
+                double* const own = programmes + set * kChannels * kTile;
+                const double* const programme = mixing ? mix_sources(c, set, in, own, n, fades) : in;
+                views[set + 1] = fold_tile(set, programme, own, n);
             }
         }
-        for (std::size_t row = 0; row < branches_.size(); ++row) {
+        std::fill(internal, internal + internal_channels * kTile, 0.0);
+        for (std::size_t row = 0; row < expand_.size(); ++row) {
+            const MixEntry& entry = expand_[row];
+            const double* const view = tagged ? views[expand_view_[row]] : in;
+            // A silent programme adds nothing.
+            if (view == nullptr) continue;
+            const double gain = c.expand_gain[row];
+            const double* const source = view + entry.source * kTile;
+            double* const dest = internal + entry.dest * kTile;
+            for (std::size_t frame = 0; frame < n; ++frame) dest[frame] += gain * source[frame];
+        }
+        // Branches in row order: two on one internal channel run one after the
+        // other on it, as they did per frame.
+        for (std::size_t row = 0; row < branch_count; ++row) {
             const Chain& chain = branches_[row];
-            internal[chain.channel] = run_chain(c, chain.first, chain.count, row, internal[chain.channel]);
+            run_chain(c, chain.first, chain.count, row, internal + chain.channel * kTile, n);
         }
-        out.fill(0.0);
+        std::fill(out, out + kChannels * kTile, 0.0);
         for (std::size_t row = 0; row < assign_.size(); ++row) {
             const MixEntry& entry = assign_[row];
-            out[entry.dest] += c.assign_gain[row] * internal[entry.source];
+            const double gain = c.assign_gain[row];
+            const double* const source = internal + entry.source * kTile;
+            double* const dest = out + entry.dest * kTile;
+            for (std::size_t frame = 0; frame < n; ++frame) dest[frame] += gain * source[frame];
         }
         for (std::size_t channel = 0; channel < kChannels; ++channel) {
             const OutputSpec& spec = outputs_[channel];
-            double sample = run_chain(c, spec.first, spec.count, branches_.size() + channel, out[channel]);
+            double* const samples = out + channel * kTile;
+            run_chain(c, spec.first, spec.count, branch_count + channel, samples, n);
             const std::uint32_t delay = c.output_delay[channel];
             if (delay > 0) {
+                // The line swapped with the tile in at most two contiguous runs:
+                // each sample out is the one written `delay` samples before.
                 double* const line = delay_lines_.data() + channel * max_delay_;
-                const std::uint32_t write = delay_write_[channel];
-                const double delayed = line[write];
-                line[write] = sample;
-                delay_write_[channel] = (write + 1) % delay;
-                sample = delayed;
+                std::uint32_t write = delay_write_[channel];
+                std::size_t frame = 0;
+                while (frame < n) {
+                    const std::size_t run = std::min<std::size_t>(n - frame, delay - write);
+                    double* const cell = line + write;
+                    double* const sample = samples + frame;
+                    for (std::size_t i = 0; i < run; ++i) {
+                        const double delayed = cell[i];
+                        cell[i] = sample[i];
+                        sample[i] = delayed;
+                    }
+                    frame += run;
+                    write += static_cast<std::uint32_t>(run);
+                    if (write == delay) write = 0;
+                }
+                delay_write_[channel] = write;
             }
-            block[channel] = static_cast<float>(sample * c.output_gain[channel]);
+            const double gain = c.output_gain[channel];
+            for (std::size_t frame = 0; frame < n; ++frame) {
+                block[frame * kChannels + channel] = static_cast<float>(samples[frame] * gain);
+            }
         }
     }
     flush_denormals();
@@ -963,16 +1821,23 @@ void MonitorGains::take() noexcept {
         taken_ = active;
         update_rest();
     }
-    // Releases the other set back to the control thread.
-    seen_.store(published, std::memory_order_release);
+    // Releases the other set back to the control thread. Stored only when it
+    // changes: an idle store would still take the line from the control thread.
+    if (published != last_seen_) {
+        last_seen_ = published;
+        seen_.store(published, std::memory_order_release);
+    }
 }
 
 void MonitorGains::update_rest() noexcept {
     bool rest = true;
+    bool ramping = false;
     for (std::size_t channel = 0; channel < kChannels; ++channel) {
         rest = rest && remaining_[channel] == 0 && gain_[channel] == 1.0;
+        ramping = ramping || remaining_[channel] > 0;
     }
     rest_unity_ = rest;
+    ramping_ = ramping;
 }
 
 void MonitorGains::start_from_silence(const std::uint32_t frames) noexcept {
@@ -992,6 +1857,27 @@ void MonitorGains::start_from_silence(const std::uint32_t frames) noexcept {
 void MonitorGains::process(float* const interleaved, const std::size_t frames) noexcept {
     take();
     if (rest_unity_ || frames == 0) return;
+    if (!ramping_) {
+        // Every channel at rest, some off unity: nothing in the state changes,
+        // so no update_rest(). Frame-outer and channel-inner over contiguous
+        // samples (vectorizable). A channel at exactly 1.0 is left as it is,
+        // as the ramping path leaves it: selected, not multiplied.
+        std::array<double, kChannels> gain{};
+        std::array<std::uint8_t, kChannels> unity{};
+        for (std::size_t channel = 0; channel < kChannels; ++channel) {
+            gain[channel] = gain_[channel];
+            unity[channel] = gain_[channel] == 1.0 ? 1 : 0;
+        }
+        for (std::size_t frame = 0; frame < frames; ++frame) {
+            float* const sample = interleaved + frame * kChannels;
+            for (std::size_t channel = 0; channel < kChannels; ++channel) {
+                const float x = sample[channel];
+                const float y = static_cast<float>(static_cast<double>(x) * gain[channel]);
+                sample[channel] = unity[channel] != 0 ? x : y;
+            }
+        }
+        return;
+    }
     for (std::size_t channel = 0; channel < kChannels; ++channel) {
         double g = gain_[channel];
         std::uint32_t remaining = remaining_[channel];
@@ -1098,11 +1984,16 @@ bool AudioRing::push(const float* interleaved, const std::size_t frames) noexcep
     if (frames > free()) {
         return false;
     }
-    for (std::size_t frame = 0; frame < frames; ++frame) {
-        const std::size_t destination_frame = (read_frame_ + size_frames_ + frame) % capacity_frames_;
-        std::memcpy(samples_.data() + destination_frame * kChannels,
-                    interleaved + frame * kChannels,
-                    kChannels * sizeof(float));
+    if (frames > 0) {
+        // At most two contiguous copies: up to the end of the storage, then
+        // the rest from its start.
+        const std::size_t write_frame = (read_frame_ + size_frames_) % capacity_frames_;
+        const std::size_t first = std::min(frames, capacity_frames_ - write_frame);
+        std::memcpy(samples_.data() + write_frame * kChannels, interleaved, first * kChannels * sizeof(float));
+        if (first < frames) {
+            std::memcpy(samples_.data(), interleaved + first * kChannels,
+                        (frames - first) * kChannels * sizeof(float));
+        }
     }
     size_frames_ += frames;
     return true;
@@ -1137,18 +2028,24 @@ std::size_t FarrowResampler::render(AudioRing& source,
             break;
         }
         const float fraction = static_cast<float>(position_ - static_cast<double>(center));
+        // In range by the check above (1 <= center, center + 2 < size()).
+        const float* const row0 = source.frame_data(center - 1);
+        const float* const row1 = source.frame_data(center);
+        const float* const row2 = source.frame_data(center + 1);
+        const float* const row3 = source.frame_data(center + 2);
+        float* const into = output + produced * kChannels;
         for (std::size_t channel = 0; channel < kChannels; ++channel) {
-            const float y0 = source.sample(center - 1, channel);
-            const float y1 = source.sample(center, channel);
-            const float y2 = source.sample(center + 1, channel);
-            const float y3 = source.sample(center + 2, channel);
+            const float y0 = row0[channel];
+            const float y1 = row1[channel];
+            const float y2 = row2[channel];
+            const float y3 = row3[channel];
 
             // Cubic Farrow form (Catmull-Rom). It has two frames of lookahead
             // and no coefficient-table lookup on the real-time path.
             const float a0 = -0.5F * y0 + 1.5F * y1 - 1.5F * y2 + 0.5F * y3;
             const float a1 = y0 - 2.5F * y1 + 2.0F * y2 - 0.5F * y3;
             const float a2 = -0.5F * y0 + 0.5F * y2;
-            output[produced * kChannels + channel] = ((a0 * fraction + a1) * fraction + a2) * fraction + y1;
+            into[channel] = ((a0 * fraction + a1) * fraction + a2) * fraction + y1;
         }
         ++produced;
         position_ += source_step;
@@ -1497,45 +2394,8 @@ bool LevelMeter::read(Snapshot& out) const noexcept {
     return false;
 }
 
-std::int32_t unpack_s24le(const std::uint8_t* source) noexcept {
-    std::uint32_t value = static_cast<std::uint32_t>(source[0]) |
-                          (static_cast<std::uint32_t>(source[1]) << 8U) |
-                          (static_cast<std::uint32_t>(source[2]) << 16U);
-    if ((value & 0x00800000U) != 0U) {
-        value |= 0xFF000000U;
-    }
-    return static_cast<std::int32_t>(value);
-}
-
-void pack_s24le(const std::int32_t sample, std::uint8_t* destination) noexcept {
-    const std::int32_t clipped = std::clamp(sample, -8388608, 8388607);
-    const auto value = static_cast<std::uint32_t>(clipped);
-    destination[0] = static_cast<std::uint8_t>(value & 0xFFU);
-    destination[1] = static_cast<std::uint8_t>((value >> 8U) & 0xFFU);
-    destination[2] = static_cast<std::uint8_t>((value >> 16U) & 0xFFU);
-}
-
-float s24_to_float(const std::uint8_t* source) noexcept {
-    return static_cast<float>(unpack_s24le(source)) / 8388608.0F;
-}
-
-// Both converters clamp in the integer domain, after rounding. The previous
-// form clamped the float to nextafter(1.0, 0) and rounded afterwards, and
-// that rounds back up to exactly +full scale: 8388607.5 -> 8388608 for S24
-// and 2147483647.9999998 -> 2147483648 for S32. pack_s24le clamps its integer
-// so the USB side survived, but the S32 cast wrapped to -2147483648, so every
-// positive intersample overshoot the Farrow interpolator produced on hot
-// material left the bridge as a negative full-scale sample on the AES67 wire.
-// Measured 2026-09-02: audible crackle on 0 dBFS masters, gone at -3 dB.
-void float_to_s24(const float sample, std::uint8_t* destination) noexcept {
-    const double scaled = std::clamp(static_cast<double>(sample), -2.0, 2.0) * 8388608.0;
-    const auto rounded = static_cast<std::int32_t>(std::lrint(scaled));
-    pack_s24le(std::clamp(rounded, -8388608, 8388607), destination);
-}
-
-float s32_to_float(const std::int32_t sample) noexcept {
-    return static_cast<float>(static_cast<double>(sample) / 2147483648.0);
-}
+// unpack_s24le, pack_s24le, s24_to_float, float_to_s24 and s32_to_float are
+// inline in bridge_core.hpp.
 
 std::int32_t float_to_s32(const float sample) noexcept {
     const double scaled = std::clamp(static_cast<double>(sample), -2.0, 2.0) * 2147483648.0;

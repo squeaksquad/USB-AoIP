@@ -6,7 +6,7 @@ follower. Not an Audinate product.
 
 | Path | What it is |
 |---|---|
-| `owner/` | `usb16x16-dante-owner`, the one long-lived process that moves audio between the USB gadget and the Inferno ALSA plugin. `main.cpp` has the build line in its header; it links `../dsp-core/src/bridge_core.cpp`. The `*_test.cpp` files test the headers and build anywhere. `monitor_ctl.hpp` is the monitor block's control (the three files of `docs/web/MONITOR-FILES.md`; options `--monitor-state`, `--monitor-saved`, `--monitor-limits`, `--monitor-status` with compiled-in defaults, `--no-monitor`); `monitor_sim.cpp` runs it and the stage without ALSA for end-to-end checks on the Mac, and is not installed. |
+| `owner/` | `usb16x16-dante-owner`, the one long-lived process that moves audio between the USB gadget and the Inferno ALSA plugin. `main.cpp` has the build line in its header; it links `../dsp-core/src/bridge_core.cpp` and `../dsp-core/src/input_strip.cpp`. `point-of-record/` holds the installed, accepted owner's sources (22f73f2f since 2026-12-11), which `install/install.sh` builds. The `*_test.cpp` files test the headers and build anywhere. `monitor_ctl.hpp` is the monitor block's control (the three files of `docs/web/MONITOR-FILES.md`; options `--monitor-state`, `--monitor-saved`, `--monitor-limits`, `--monitor-status` with compiled-in defaults, `--no-monitor`); `monitor_sim.cpp` runs it and the stage without ALSA for end-to-end checks on the Mac, and is not installed. |
 | `patches/` | The five patches applied to Inferno, in order. |
 | `SOURCES.lock` | The pinned Inferno and Statime revisions and the hashes of what was built from them. |
 | `build-candidate.sh`, `build-patched.sh` | Build Statime and the patched plugin on the Pi. |
@@ -59,10 +59,11 @@ checks all of it against a stand-in root (CI, `install-render`).
 ## The owner's idle phase (installed, ACCEPTED 2026-11-24)
 
 `owner/idle-phase.patch` (2026-11-20) adds `--idle-phase US` to the owner.
-Since 2026-11-24 it is applied in the tree: `owner/main.cpp` (4d885b76) and
-`owner/point-of-record/main.cpp` are the installed owner bb3cd6ca's source.
-The patch file is kept because the development unit's bundles take it back
-out to rebuild the owners installed before it. Its service form:
+Since 2026-11-24 it is applied in the tree: `owner/main.cpp` (4d885b76 then)
+was the installed owner bb3cd6ca's source. Since 2026-12-11 that owner's
+sources are frozen in `install/dev-unit/owner-idlephase-src/`, and the patch
+file is kept because the development unit's monitor and idle-phase bundles
+take it back out of that copy to rebuild the owners installed before it. Its service form:
 
 - `service/usb16x16-dante-start-transport` has the transport key
   `IDLE_PHASE` (0 to 999, per rate like the others); without it the command
@@ -78,6 +79,20 @@ out to rebuild the owners installed before it. Its service form:
   rollback comes before that one's. It is an owner change: the full battery
   at 48 and 96 kHz. `test-owner-idlephase.sh` checks it against a stand-in
   root (CI, `install-render`).
+
+## The point of record's owner (22f73f2f, ACCEPTED 2026-12-11)
+
+`owner/point-of-record/` holds the sources of the unified Phase A + Phase B
++ Milestone D2 owner 22f73f2f (Control Room sources, input strips Bank A and
+Bank B, 32-channel Dante receive with the USB return selector
+`usb16x16 usb-return v1`): main.cpp cecf0fdd with its eleven headers, the
+bridge core and the input strips, the files `install/dev-unit/owner-strips.sha256`
+(c3a191a1) pins. It runs with the start wrapper dc0db95a and, at
+`DANTE_RX_CHANNELS=32`, `RX_CHANNELS "32"` in the Inferno config; the
+installer's runner from `dsp-core/` is e3e5900f. Accepted on the full
+batteries at 48 kHz and 96 kHz with `RX_CHANNELS=32` (handoff, 2026-12-11).
+On the author's Pi it is installed by `install/dev-unit/install-owner-strips.sh`
+and `install-dante-rx32.sh`.
 
 Design documents are in `docs/design/dante/`; superseded installers and
 configs in `history/installers/dante/`.
