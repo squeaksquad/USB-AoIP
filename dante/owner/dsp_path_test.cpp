@@ -495,7 +495,9 @@ void test_print_strips_bank_b_and_bit_exact_bypass() {
     const auto block_orig = block;
     // Run 100 ms (100 blocks of 48) past 10 ms fade-in & comp attack.
     for (int b = 0; b < 100; ++b) {
-        block = block_orig;
+        // Copy in place: GCC 15 reads vector::operator= as a possible
+        // reallocation and raises a false -Wstringop-overflow.
+        std::copy(block_orig.begin(), block_orig.end(), block.begin());
         check(dsp->process_print(block.data(), 16, 48), "active print strip runs");
     }
     // Untouched channels retain exact bit pattern including low byte 0x3C!
