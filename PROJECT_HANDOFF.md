@@ -19209,3 +19209,5 @@ in `docs/NEXT_SESSION_PROMPT.md` (2026-11-24 section). Not in
   - `tx32-96k-direct-r{1..4}-roundtrip-32f-20261211T{164146,164521,164856,165231}Z`: all four 667 x800, spread 0, score 1.000, `daw_timeline` 903, discontinuities 0 / 0, endpoint lines +0 / +0 / +0.
   - `tx32-96k-direct-soak-600s-32f-20261211T165606Z` (`USB16X16_LOOP_CHANNELS=8`): PASS, longest zero run 1, peak 0.1000, discontinuities 0 / 0; `capture_faults=0 playback_faults=0`.
 - Left: the preset form of owner.conf restored at 96 kHz (start check `ok` at 17:07 UTC). Everything on the Dante network is at 96k; `dante-sync sync --rate 48000 --interface en7` returns it.
+
+**ACCEPTED 2026-12-11 (operator's word, after the 96 kHz battery above): owner `201667ed` at RX 32 / TX 32 is the Dante point of record at 96 kHz as well (667 / `daw_timeline` 903), with the one unexplained 2 / 2 discontinuity count on the first preset run noted and accepted. Returned to 48 kHz at 17:17 UTC by `dante-sync sync --rate 48000 --interface en7`: "Immersive with UDH", start check `ok` rate 6014, `playback 32`.**
