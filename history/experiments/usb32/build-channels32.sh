@@ -12,6 +12,12 @@
 #                limit raised from 27 to 32 and channel names 17 to 32. u_audio is
 #                not patched, so its module must come out as the control's. For
 #                setup-usb-aoip-32 only, never installed.
+#   highband/    channels32 plus uac2-high-bandwidth-6.18.34.patch: a high-speed
+#                endpoint that needs more than 1024 bytes a microframe gets two or
+#                three transactions (wMaxPacketSize bits 12:11), and u_audio sizes
+#                its requests by them, so 32 channels fit at 88.2 / 96 kHz (1248
+#                bytes as 2 x 624). A gadget that fits one transaction gets the
+#                descriptor it had. Both modules change. Never installed.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -25,7 +31,8 @@ installed_u_audio_sha256=ed539ca898298b3d90863db51808153f83a702f4f330d08bb12753e
 installed_f_uac2_sha256=505c6ad0bad44f92f5487988d2f192efd9bd7018b7fc60e45e86c90080e20fe2
 
 [ "$(uname -r)" = "$expected_kernel_release" ] || { echo "kernel is $(uname -r), not $expected_kernel_release" >&2; exit 3; }
-for f in $installed_patches $patch32; do
+patch_hb=uac2-high-bandwidth-6.18.34.patch
+for f in $installed_patches $patch32 $patch_hb; do
   [ -r "$here/$f" ] || { echo "missing $here/$f" >&2; exit 2; }
 done
 
@@ -73,3 +80,11 @@ else
   echo "  u_audio differs from the control's"
 fi
 echo "  usb_f_uac2 needs: $(/usr/sbin/modinfo -F depends "$here/build/$out/usb_f_uac2.ko")"
+
+echo "highband build ($patch32 + $patch_hb)"
+prepare "$here/build/highband"
+patch -s -p5 -d "$here/build/highband" < "$here/$patch32"
+patch -s -p5 -d "$here/build/highband" < "$here/$patch_hb"
+make -s -C "$kdir" M="$here/build/highband" modules >"$here/build/highband.log" 2>&1 || { tail -20 "$here/build/highband.log"; exit 5; }
+if grep -E 'warning|error' "$here/build/highband.log"; then echo "the build has warnings; see build/highband.log" >&2; exit 6; fi
+report "$here/build/highband"

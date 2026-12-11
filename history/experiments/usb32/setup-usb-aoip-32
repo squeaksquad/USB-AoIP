@@ -10,10 +10,17 @@ set -euo pipefail
 # `rollback` or a reboot brings the installed module and the service's gadget back.
 #
 # Usage:
-#   sudo ./setup-usb-aoip-32 start [REQ_NUMBER]
-#       Stops usb-16x16.service, swaps usb_f_uac2 for the candidate (u_audio is the
-#       installed one and stays loaded), makes the gadget and waits for the host.
-#       A failure after the swap rolls back by itself. REQ_NUMBER defaults to 4.
+#   sudo ./setup-usb-aoip-32 start [1x|hb] [REQ_NUMBER]
+#       Stops usb-16x16.service, swaps the modules for the candidate's, makes the
+#       gadget and waits for the host. A failure after the swap rolls back by
+#       itself. REQ_NUMBER defaults to 4.
+#         1x (default)  build/channels32: usb_f_uac2 26735a99 alone (u_audio is the
+#                       installed one and stays loaded); rates 48000,44100.
+#         hb            build/highband: usb_f_uac2 9e62451d and u_audio 221fbf10,
+#                       with high-bandwidth isochronous endpoints; rates
+#                       48000,44100,88200,96000, so the endpoints are sized for
+#                       96 kHz at every rate: 1248 bytes a microframe as two
+#                       transactions of 624 (wMaxPacketSize 0x0a70).
 #   sudo ./setup-usb-aoip-32 rollback
 #       Removes the gadget, loads the installed usb_f_uac2 and restarts
 #       usb-16x16.service. It does not start usb16x16-dante.
@@ -22,9 +29,10 @@ set -euo pipefail
 # What differs from setup-usb-aoip, and why:
 #   * p_chmask / c_chmask 4294967295: 32 channels. The names patch sets
 #     bmChannelConfig to 0, so the mask is only a count.
-#   * Rates 48000,44100 only. The kernel sizes the endpoints for the highest rate
-#     listed: 7 frames x 96 bytes = 672 bytes every 125 us here. With 88200 or 96000
-#     listed 32 channels need 1152 / 1248 bytes, over the 1024-byte packet.
+#   * 1x: rates 48000,44100 only. The kernel sizes the endpoints for the highest
+#     rate listed: 7 frames x 96 bytes = 672 bytes every 125 us here. With 88200 or
+#     96000 listed 32 channels need 1152 / 1248 bytes, over the 1024-byte packet,
+#     which only the hb modules can describe.
 #   * p_hs_bint / c_hs_bint 1, not 0: when no interval fits, the kernel's automatic
 #     choice writes bInterval 0 into the descriptor. Fixed at 1 it cannot.
 #   * Gadget usb-aoip-32, product `USB-AoIP 32`, serial AUDDEV032, so the Mac holds
@@ -37,17 +45,15 @@ F="$G/functions/uac2.usb0"
 C="$G/configs/c.1"
 LINK="$C/uac2.usb0"
 UDC=1000480000.usb
-RATES=48000,44100
 CHMASK=4294967295
 MARKER=/run/usb-aoip-32
-STAGING=/home/bdimaio/usb-16x16-work/gadget-channels32/build/channels32
+BUILD=/home/bdimaio/usb-16x16-work/gadget-channels32/build
 CANDIDATE_DIR=/var/lib/usb16x16-channels32
 EXPECTED_KERNEL=6.18.34+rpt-rpi-2712
 UPDATES=/lib/modules/$EXPECTED_KERNEL/updates/usb-16x16
-CANDIDATE_F_UAC2=26735a99742dd63a7e437aafb40e8b663ff8b09203250bb7a845e5c1287d1183
-CANDIDATE_SRCVERSION=3BD3878F08488A35A1D15BB
 INSTALLED_F_UAC2=505c6ad0bad44f92f5487988d2f192efd9bd7018b7fc60e45e86c90080e20fe2
 INSTALLED_SRCVERSION=3373101B95DBCD81E04F33F
+INSTALLED_U_AUDIO=ed539ca898298b3d90863db51808153f83a702f4f330d08bb12753ed7b9baf57
 U_AUDIO_SRCVERSION=681145C2E4636CAF77983DE
 SERVICE_SETUP=/usr/local/sbin/setup-usb-aoip
 SERVICE_SETUP_SHA256=65d26567a29fa22c4d61c79c155004c9faaff99012ae492368d39a998995d585
@@ -55,8 +61,35 @@ SERVICE_SETUP_SHA256=65d26567a29fa22c4d61c79c155004c9faaff99012ae492368d39a99899
 HOLDERS="usb16x16-dante.service usb16x16-dante-candidate.service usb16x16-aes67.service usb16x16-apply.service usb16x16-dante-rate.service"
 
 ACTION=${1:-status}
-REQ_NUMBER=${2:-4}
+MODE=${2:-1x}
+REQ_NUMBER=${3:-4}
 swapped=0
+
+# Per mode: the build directory, the rate list, the candidate usb_f_uac2 (hash,
+# srcversion) and, when the mode has its own, the candidate u_audio.
+set_mode() {
+	case "$MODE" in
+		1x)
+			STAGING=$BUILD/channels32
+			RATES=48000,44100
+			CANDIDATE_F_UAC2=26735a99742dd63a7e437aafb40e8b663ff8b09203250bb7a845e5c1287d1183
+			CANDIDATE_SRCVERSION=3BD3878F08488A35A1D15BB
+			CANDIDATE_U_AUDIO=
+			CANDIDATE_U_AUDIO_SRCVERSION=$U_AUDIO_SRCVERSION
+			EXPECTED_PACKET="672-byte packets expected"
+			;;
+		hb)
+			STAGING=$BUILD/highband
+			RATES=48000,44100,88200,96000
+			CANDIDATE_F_UAC2=9e62451d873b6102dbecbe3221fafbd39d313a2c13d79f772a5d9d32a9b2bd4f
+			CANDIDATE_SRCVERSION=13D601B32A9DDD7D20A3C8B
+			CANDIDATE_U_AUDIO=221fbf10faec413c1abf4f116021dbd566ee36c7bcb318f5fb6c093aea1d654a
+			CANDIDATE_U_AUDIO_SRCVERSION=00DC26E8687455704B1B901
+			EXPECTED_PACKET="2 x 624 bytes a microframe expected"
+			;;
+		*) die "MODE must be 1x or hb" 2 ;;
+	esac
+}
 
 die() { echo "$1" >&2; exit "${2:-1}"; }
 sha256() { [ -e "$1" ] && sha256sum "$1" | awk '{print $1}' || echo -; }
@@ -149,10 +182,13 @@ rollback() {
 	set +e
 	remove_gadget
 	[[ -d "$G" ]] && echo "rollback: $G is still there" >&2
-	if [[ "$(f_uac2_loaded)" != "$INSTALLED_SRCVERSION" ]]; then
+	if [[ "$(f_uac2_loaded)" != "$INSTALLED_SRCVERSION" || "$(u_audio_loaded)" != "$U_AUDIO_SRCVERSION" ]]; then
+		systemctl stop usb-16x16.service
 		if [[ -d /sys/module/usb_f_uac2 ]]; then
-			systemctl stop usb-16x16.service
 			/usr/sbin/rmmod usb_f_uac2 || echo "rollback: rmmod usb_f_uac2 failed" >&2
+		fi
+		if [[ -d /sys/module/u_audio && "$(u_audio_loaded)" != "$U_AUDIO_SRCVERSION" ]]; then
+			/usr/sbin/rmmod u_audio || echo "rollback: rmmod u_audio failed" >&2
 		fi
 		/usr/sbin/modprobe usb_f_uac2
 	fi
@@ -160,8 +196,9 @@ rollback() {
 	systemctl restart usb-16x16.service
 	local ok=0
 	[[ "$(f_uac2_loaded)" == "$INSTALLED_SRCVERSION" ]] || { echo "rollback: usb_f_uac2 loaded is $(f_uac2_loaded), not the installed $INSTALLED_SRCVERSION; a reboot restores it" >&2; ok=1; }
+	[[ "$(u_audio_loaded)" == "$U_AUDIO_SRCVERSION" ]] || { echo "rollback: u_audio loaded is $(u_audio_loaded), not the installed $U_AUDIO_SRCVERSION; a reboot restores it" >&2; ok=1; }
 	wait_configured || { echo "rollback: usb-16x16.service restarted but UDC is $(udc_state)/$(udc_speed) after 20 s" >&2; ok=1; }
-	echo "service gadget back: usb_f_uac2 $(f_uac2_loaded), UDC $(udc_state)/$(udc_speed), usb-16x16.service $(systemctl is-active usb-16x16.service)"
+	echo "service gadget back: u_audio $(u_audio_loaded), usb_f_uac2 $(f_uac2_loaded), UDC $(udc_state)/$(udc_speed), usb-16x16.service $(systemctl is-active usb-16x16.service)"
 	echo "usb16x16-dante is $(systemctl is-active usb16x16-dante); start it with: sudo systemctl start usb16x16-dante"
 	set -e
 	return "$ok"
@@ -178,6 +215,7 @@ on_exit() {
 
 start() {
 	local unit
+	set_mode
 	case "$REQ_NUMBER" in
 		''|*[!0-9]*) die "REQ_NUMBER must be an unsigned integer" 2 ;;
 	esac
@@ -196,6 +234,8 @@ start() {
 	# What rollback returns to must be the known installed set before anything moves.
 	[[ "$(sha256 "$UPDATES/usb_f_uac2.ko")" == "$INSTALLED_F_UAC2" ]] ||
 		die "refusing: $UPDATES/usb_f_uac2.ko is not the installed 505c6ad0" 5
+	[[ "$(sha256 "$UPDATES/u_audio.ko")" == "$INSTALLED_U_AUDIO" ]] ||
+		die "refusing: $UPDATES/u_audio.ko is not the installed ed539ca8" 5
 	[[ "$(sha256 "$SERVICE_SETUP")" == "$SERVICE_SETUP_SHA256" ]] ||
 		die "refusing: $SERVICE_SETUP is not 65d26567" 5
 	[[ "$(u_audio_loaded)/$(f_uac2_loaded)" == "$U_AUDIO_SRCVERSION/$INSTALLED_SRCVERSION" ]] ||
@@ -205,21 +245,31 @@ start() {
 	rm -rf "$CANDIDATE_DIR"; install -d -o root -g root -m 755 "$CANDIDATE_DIR"
 	install -o root -g root -m 644 "$STAGING/usb_f_uac2.ko" "$CANDIDATE_DIR/"
 	[[ "$(sha256 "$CANDIDATE_DIR/usb_f_uac2.ko")" == "$CANDIDATE_F_UAC2" ]] ||
-		die "refusing: candidate usb_f_uac2.ko is not 26735a99 (build it with build-channels32.sh)" 4
+		die "refusing: candidate usb_f_uac2.ko is not ${CANDIDATE_F_UAC2:0:8} (build it with build-channels32.sh)" 4
+	if [[ -n "$CANDIDATE_U_AUDIO" ]]; then
+		install -o root -g root -m 644 "$STAGING/u_audio.ko" "$CANDIDATE_DIR/"
+		[[ "$(sha256 "$CANDIDATE_DIR/u_audio.ko")" == "$CANDIDATE_U_AUDIO" ]] ||
+			die "refusing: candidate u_audio.ko is not ${CANDIDATE_U_AUDIO:0:8} (build it with build-channels32.sh)" 4
+	fi
 
 	trap on_exit EXIT
 	trap 'exit 130' HUP INT TERM
 	swapped=1   # from here on, a failure rolls back
 	systemctl stop usb-16x16.service
 	/usr/sbin/rmmod usb_f_uac2
+	if [[ -n "$CANDIDATE_U_AUDIO" ]]; then
+		/usr/sbin/rmmod u_audio
+		/usr/sbin/insmod "$CANDIDATE_DIR/u_audio.ko"
+	fi
 	/usr/sbin/insmod "$CANDIDATE_DIR/usb_f_uac2.ko"
-	[[ "$(f_uac2_loaded)" == "$CANDIDATE_SRCVERSION" ]] || die "the candidate did not load: $(f_uac2_loaded)" 10
+	[[ "$(u_audio_loaded)/$(f_uac2_loaded)" == "$CANDIDATE_U_AUDIO_SRCVERSION/$CANDIDATE_SRCVERSION" ]] ||
+		die "the candidate did not load: $(u_audio_loaded)/$(f_uac2_loaded)" 10
 
 	make_gadget
-	printf 'rates=%s req_number=%s at=%s\n' "$RATES" "$REQ_NUMBER" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$MARKER"
+	printf 'mode=%s rates=%s req_number=%s at=%s\n' "$MODE" "$RATES" "$REQ_NUMBER" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$MARKER"
 	wait_configured || die "gadget bound but UDC is $(udc_state)/$(udc_speed) after 20 s" 11
 	swapped=0
-	echo "USB-AoIP 32 bound: 32 in / 32 out, rates=$(cat "$F/p_srate"), bInterval 1 (672-byte packets expected), req_number=$(cat "$F/req_number"); UDC configured/high-speed"
+	echo "USB-AoIP 32 bound: 32 in / 32 out, rates=$(cat "$F/p_srate"), bInterval 1 ($EXPECTED_PACKET), req_number=$(cat "$F/req_number"); UDC configured/high-speed"
 	echo "ALSA: $(grep -h -A1 UAC2 /proc/asound/cards | head -1 || true)"
 	echo "back to the service's gadget: sudo $0 rollback"
 }
@@ -233,12 +283,14 @@ status() {
 	fi
 	echo "udc=$(udc_state)/$(udc_speed)"
 	case "$(f_uac2_loaded)" in
-		"$CANDIDATE_SRCVERSION") echo "usb_f_uac2 loaded: the 32-channel candidate ($CANDIDATE_SRCVERSION)" ;;
+		3BD3878F08488A35A1D15BB) echo "usb_f_uac2 loaded: the 1x candidate (3BD3878F08488A35A1D15BB)" ;;
+		13D601B32A9DDD7D20A3C8B) echo "usb_f_uac2 loaded: the hb candidate (13D601B32A9DDD7D20A3C8B)" ;;
 		"$INSTALLED_SRCVERSION") echo "usb_f_uac2 loaded: the installed one ($INSTALLED_SRCVERSION)" ;;
-		*) echo "usb_f_uac2 loaded: $(f_uac2_loaded) (neither the installed nor the candidate)" ;;
+		*) echo "usb_f_uac2 loaded: $(f_uac2_loaded) (neither the installed nor a candidate)" ;;
 	esac
-	echo "u_audio loaded: $(u_audio_loaded) (installed $U_AUDIO_SRCVERSION)"
-	echo "candidate build: $(sha256 "$STAGING/usb_f_uac2.ko" | cut -c1-8) (pinned ${CANDIDATE_F_UAC2:0:8})   installed file: $(sha256 "$UPDATES/usb_f_uac2.ko" | cut -c1-8) (pinned ${INSTALLED_F_UAC2:0:8})"
+	echo "u_audio loaded: $(u_audio_loaded) (installed $U_AUDIO_SRCVERSION, hb candidate 00DC26E8687455704B1B901)"
+	echo "builds: 1x usb_f_uac2 $(sha256 "$BUILD/channels32/usb_f_uac2.ko" | cut -c1-8) (pinned 26735a99)   hb usb_f_uac2 $(sha256 "$BUILD/highband/usb_f_uac2.ko" | cut -c1-8) (pinned 9e62451d) u_audio $(sha256 "$BUILD/highband/u_audio.ko" | cut -c1-8) (pinned 221fbf10)"
+	echo "installed files: usb_f_uac2 $(sha256 "$UPDATES/usb_f_uac2.ko" | cut -c1-8) (pinned ${INSTALLED_F_UAC2:0:8}) u_audio $(sha256 "$UPDATES/u_audio.ko" | cut -c1-8) (pinned ${INSTALLED_U_AUDIO:0:8})"
 	echo "usb-16x16.service=$(systemctl is-active usb-16x16.service) $(for u in $HOLDERS; do printf '%s=%s ' "${u%.service}" "$(systemctl is-active "$u")"; done)"
 }
 
@@ -255,7 +307,7 @@ case "$ACTION" in
 		status
 		;;
 	*)
-		echo "Usage: $0 {start [REQ_NUMBER]|rollback|status}" >&2
+		echo "Usage: $0 {start [1x|hb] [REQ_NUMBER]|rollback|status}" >&2
 		exit 2
 		;;
 esac

@@ -112,9 +112,15 @@ mockup has nothing left unbuilt that this section knows of.
    `/usr/local/sbin` with a NOPASSWD rule, so a session runs it). At 48 kHz the Mac
    sees `USB-AoIP 32` 32 x 32 with names 1-32; through a 32-channel `alsaloop` channels
    1 and 32 read 978 x100 at 32 frames and the noise probe has no zeros. Rolled back.
-   Next: an owner USB half wider than 16 (`kChannels`), the harness's 16-wide soak and
-   bitexact paths, a service gadget with its installer, the full battery, and the 2x
-   decision (high-bandwidth patch or a narrower device there).
+   DECIDED 2026-12-11 (operator): USB 17-32 are pass-through (playback 17-32 skip the
+   processor and are extra Dante TX sources; the return selector grows to 32), and
+   high-bandwidth comes before a service form. High-bandwidth MEASURED the same day
+   (`uac2-high-bandwidth-6.18.34.patch`, `setup-usb-aoip-32 start hb`): one 32 x 32
+   device with all four rates enumerates on `dwc2`; noise probe clean at 48 and at 96
+   through `alsaloop`; 88.2 half read (the loop process ended between runs). Owed: 88.2
+   and 44.1 on it, the owner's 32-wide USB half (in progress, the handoff tail says),
+   the applier / web / page for 32-entry maps, the harness's 16-wide soak and bitexact
+   paths, a service gadget and module installer with rollback, the full battery.
 
 ## Pickup — 2026-11-24: phase 3 and the idle-phase owner are ACCEPTED, folded into the tree and merged to `main` (history; the Pi's state in it is superseded by the 2026-12-11 section, its rules still hold).
 

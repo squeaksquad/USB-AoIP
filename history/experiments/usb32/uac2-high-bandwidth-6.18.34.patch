@@ -1,0 +1,148 @@
+--- a/drivers/usb/gadget/function/f_uac2.c
++++ b/drivers/usb/gadget/function/f_uac2.c
+@@ -733,6 +733,16 @@
+ 			(DIV_ROUND_UP(srate, factor / (1 << (bint - 1))) + 1);
+ 	}
+ 	return max_size_bw;
++}
++
++/*
++ * The bytes an isochronous endpoint carries in one service interval: at high
++ * speed wMaxPacketSize bits 12:11 say how many additional transactions a
++ * microframe has (high-bandwidth), each of up to bits 10:0 bytes.
++ */
++static u16 uac2_ep_interval_bytes(const struct usb_endpoint_descriptor *ep_desc)
++{
++	return usb_endpoint_maxp(ep_desc) * usb_endpoint_maxp_mult(ep_desc);
+ }
+ 
+ static int set_ep_max_packet_size_bint(struct device *dev, const struct f_uac2_opts *uac2_opts,
+@@ -740,6 +750,7 @@
+ 	enum usb_device_speed speed, bool is_playback)
+ {
+ 	u16 max_size_bw, max_size_ep;
++	u16 max_packet;
+ 	u8 bint, opts_bint;
+ 	char *dir;
+ 
+@@ -771,7 +782,23 @@
+ 				if (max_size_bw <= max_size_ep)
+ 					break;
+ 			}
++			/*
++			 * Nothing fits one transaction: the shortest interval,
++			 * never bInterval 0.
++			 */
++			if (bint == 0) {
++				bint = 1;
++				max_size_bw = get_max_bw_for_bint(
++					uac2_opts, bint, 8000, is_playback);
++			}
+ 		}
++		/*
++		 * High-bandwidth: a high-speed isochronous endpoint may have up
++		 * to three transactions of 1024 bytes a microframe. Used only
++		 * when one transaction is too small.
++		 */
++		if (speed == USB_SPEED_HIGH)
++			max_size_ep = 3 * 1024;
+ 		break;
+ 
+ 	default:
+@@ -794,7 +821,15 @@
+ 		max_size_bw = max_size_ep;
+ 	}
+ 
+-	ep_desc->wMaxPacketSize = cpu_to_le16(max_size_bw);
++	max_packet = max_size_bw;
++	if (speed == USB_SPEED_HIGH && max_size_bw > 1024) {
++		u16 transactions = DIV_ROUND_UP(max_size_bw, 1024);
++
++		max_packet = DIV_ROUND_UP(max_size_bw, transactions) |
++			((transactions - 1) << 11);
++	}
++
++	ep_desc->wMaxPacketSize = cpu_to_le16(max_packet);
+ 	ep_desc->bInterval = bint;
+ 
+ 	return 0;
+@@ -1354,10 +1389,10 @@
+ 
+ 	agdev->in_ep_maxpsize = max_t(u16,
+ 				le16_to_cpu(fs_epin_desc.wMaxPacketSize),
+-				le16_to_cpu(hs_epin_desc.wMaxPacketSize));
++				uac2_ep_interval_bytes(&hs_epin_desc));
+ 	agdev->out_ep_maxpsize = max_t(u16,
+ 				le16_to_cpu(fs_epout_desc.wMaxPacketSize),
+-				le16_to_cpu(hs_epout_desc.wMaxPacketSize));
++				uac2_ep_interval_bytes(&hs_epout_desc));
+ 
+ 	agdev->in_ep_maxpsize = max_t(u16, agdev->in_ep_maxpsize,
+ 				le16_to_cpu(ss_epin_desc.wMaxPacketSize));
+--- a/drivers/usb/gadget/function/u_audio.c
++++ b/drivers/usb/gadget/function/u_audio.c
+@@ -102,6 +102,16 @@
+ 	.periods_min = MIN_PERIODS,
+ };
+ 
++/*
++ * The bytes one request on an isochronous endpoint may carry: maxpacket times
++ * the transactions per service interval (more than one on a high-bandwidth
++ * high-speed endpoint; config_ep_by_speed() sets mult from the descriptor).
++ */
++static unsigned int uac_ep_request_bytes(const struct usb_ep *ep)
++{
++	return ep->maxpacket * (ep->mult ? ep->mult : 1);
++}
++
+ static void u_audio_set_fback_frequency(enum usb_device_speed speed,
+ 					struct usb_ep *out_ep,
+ 					unsigned long long freq,
+@@ -215,9 +225,9 @@
+ 
+ 		p_pktsize = min_t(unsigned int,
+ 					uac->p_framesize * frames,
+-					ep->maxpacket);
++					uac_ep_request_bytes(ep));
+ 
+-		if (p_pktsize < ep->maxpacket) {
++		if (p_pktsize < uac_ep_request_bytes(ep)) {
+ 			residue_frames_mil = pitched_rate_mil - frames * p_interval_mil;
+ 			p_pktsize_residue_mil = uac->p_framesize * residue_frames_mil;
+ 		} else
+@@ -622,7 +632,7 @@
+ 		return ret;
+ 	}
+ 
+-	req_len = ep->maxpacket;
++	req_len = uac_ep_request_bytes(ep);
+ 
+ 	prm->ep_enabled = true;
+ 	ret = usb_ep_enable(ep);
+@@ -643,7 +653,7 @@
+ 			req->context = prm;
+ 			req->length = req_len;
+ 			req->complete = u_audio_iso_complete;
+-			req->buf = prm->rbuf + i * ep->maxpacket;
++			req->buf = prm->rbuf + i * uac_ep_request_bytes(ep);
+ 		}
+ 
+ 		if (usb_ep_queue(ep, prm->reqs[i], GFP_ATOMIC))
+@@ -755,7 +765,7 @@
+ 	p_pktsize = min_t(unsigned int,
+ 				uac->p_framesize *
+ 					(prm->srate / uac->p_interval),
+-				ep->maxpacket);
++				uac_ep_request_bytes(ep));
+ 
+ 	req_len = p_pktsize;
+ 	uac->p_residue_mil = 0;
+@@ -779,7 +789,7 @@
+ 			req->context = prm;
+ 			req->length = req_len;
+ 			req->complete = u_audio_iso_complete;
+-			req->buf = prm->rbuf + i * ep->maxpacket;
++			req->buf = prm->rbuf + i * uac_ep_request_bytes(ep);
+ 		}
+ 
+ 		if (usb_ep_queue(ep, prm->reqs[i], GFP_ATOMIC))

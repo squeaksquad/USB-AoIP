@@ -7,7 +7,7 @@ upstream licence, whose text is in [`LICENSES/`](LICENSES/).
 
 | Files | Licence | Why |
 |---|---|---|
-| `kernel/*.patch` | GPL-2.0-only | Patches to the Linux kernel (`u_audio`, `f_uac2`). |
+| `kernel/*.patch`, `history/experiments/kernel/*.patch`, `history/experiments/usb32/*.patch` | GPL-2.0-only | Patches to the Linux kernel (`u_audio`, `f_uac2`). |
 | `work/protected-baseline-2026-08-31/usb_f_uac2.ko` | GPL-2.0-only | A Linux kernel module binary; its source is the Linux 6.18.34 tree with the patches above. |
 | `history/aes67/ravenna-tx-fix/*.patch`, `history/aes67/ravenna-lead-export/*.patch` | GPL-2.0-only | Patches to the RAVENNA ALSA kernel module (`MODULE_LICENSE("GPL v2")`) from aes67-linux-daemon. |
 | `dante/patches/*.patch` | GPL-3.0-or-later | Patches to [Inferno](https://github.com/teodly/inferno), dual-licensed GPL-3.0-or-later / AGPL-3.0-or-later upstream; offered here under GPL-3.0-or-later. |
