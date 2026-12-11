@@ -124,12 +124,16 @@ mockup has nothing left unbuilt that this section knows of.
    Same figure as the installed 16-channel set. Also IMPLEMENTED that day, Mac only: the
    start wrapper key `USB_CHANNELS`, applier and web 1.17.0 and the page for the 32-entry
    maps (access bundle re-pinned, not installed), and the harness's `continuous` /
-   `bitexact` / `hostgain` at 16 or 32 channels. Owed, in this order: (a) 44.1, 88.2 and
-   96 kHz with the owner on the high-bandwidth gadget (the Dante side moves too), and a
-   preset; (b) the 16-channel gadget measured on the high-bandwidth modules; (c) a service
-   gadget and module installer with rollback, and the operator's word on whether 32 x 32
-   replaces the 16-channel `USB-AoIP` device; (d) the full battery. The far loop is eight
-   wide: a 32-channel soak through Dante judges eight channels.
+   `bitexact` / `hostgain` at 16 or 32 channels. DECIDED: 32 x 32 replaces the 16-channel
+   device under the same name. FOUND 2026-12-11 19:31 UTC: at 96 kHz the 32-channel
+   high-bandwidth gadget is NOT sound with the owner (an 8-frame gap early in every host
+   open, the level 622-653 from open to open against the installed 667, one open in ten
+   with about 1,600 zero runs a second); the host-to-device stream alone is whole. Start
+   there: the handoff entry lists the untested causes and the three controls (16 channels
+   on the high-bandwidth modules at 96; 32 at 96 with `req_number` 8; ten opens at 48).
+   After it: 44.1 and 88.2, a preset, the service gadget and module installer with
+   rollback, the full battery. The far loop is eight wide: a 32-channel soak through
+   Dante judges eight channels.
 
 ## Pickup — 2026-11-24: phase 3 and the idle-phase owner are ACCEPTED, folded into the tree and merged to `main` (history; the Pi's state in it is superseded by the 2026-12-11 section, its rules still hold).
 
