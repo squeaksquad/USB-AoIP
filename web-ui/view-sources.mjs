@@ -1,47 +1,98 @@
 // Processor > Sources (preset model v4 + Phase B fixed-strip input DSP):
 // what the speakers and headphones can listen to, plus each source's optional
-// linked Gate/Expander -> 4-band Biquad EQ -> Compressor channel strip,
-// live gain-reduction bars, and real-time CPU budget readout.
+// linked Gate/Expander -> 4-band Biquad EQ -> Compressor channel strip (rotary
+// knobs, transfer curves, vertical gain-reduction meters and an interactive EQ
+// graph, drawn by strip-ui.mjs), and the real-time CPU budget readout.
 // Pure: state in, HTML text out (zero inline styles, zero inline handlers).
 import { SOURCE_LAYOUTS, SOURCE_LAYOUT_IDS, SOURCE_LIMITS, CUSTOM_LAYOUT, domainWidth, firstChoices, channelSpan, sourceOffered,
   loopbackRisks, offeredBounds, isDefaultUsbOnlySources, usbReturnOf, isIdentityReturn, USB_RETURN_CHANNELS } from './sources.mjs';
-import { estimateConfigBudget, stripSummaryText, STRIP_BAND_TYPES } from './strip.mjs';
+import { estimateConfigBudget, stripSummaryText } from './strip.mjs';
+import { knobHtml, grMeterHtml, xferHtml, eqGraphHtml, bandPillText, isPassBand } from './strip-ui.mjs';
 import { esc, pressed, options, disabledAttr, numField, dbText } from './ui.mjs';
 
 const DOMAINS = [['usb', 'USB'], ['dante', 'Dante']];
 const BAND_TYPE_OPTIONS = [
+  ['highPass', 'HPF'],
+  ['lowShelf', 'Low Shelf'],
   ['bell', 'Bell'],
-  ['lowShelf', 'Low shelf'],
-  ['highShelf', 'High shelf'],
-  ['highPass', 'High pass'],
-  ['lowPass', 'Low pass'],
+  ['highShelf', 'High Shelf'],
+  ['lowPass', 'LPF'],
 ];
 const GATE_MODE_OPTIONS = [['expander', 'Expander'], ['gate', 'Gate']];
 const DETECTOR_OPTIONS = [['peak', 'Peak'], ['rms', 'RMS']];
 const words = db => `${db < 0 ? '−' : db > 0 ? '+' : ''}${Math.abs(Math.round(db * 10) / 10).toFixed(1)} dB`;
-const plainNum = (v, digits = 1) => String(Math.round(v * (10 ** digits)) / (10 ** digits));
 
-function stripDrawer(source) {
+/** A segmented pill toggle whose buttons say `act` with "id,value". */
+const pills = (act, id, label, items, value) => `<div class="seg-pill" role="group" aria-label="${esc(label)}">${items.map(([v, text]) =>
+  `<button type="button" data-act="${act}" data-v="${id},${esc(v)}" ${pressed(v === value)}>${esc(text)}</button>`).join('')}</div>`;
+
+function gateCard(source, id) {
+  const g = source.strip.gate, sid = source.id, name = source.label;
+  const k = f => knobHtml({f: `strip.gate.${f}`, i: sid, value: g[f], name});
+  return `<div class="strip-card strip-card-dyn${g.enabled ? ' is-on' : ''}" data-strip-card="gate">
+    <div class="strip-card-head">
+      <strong>Gate / Expander</strong>
+      <button type="button" class="toggle" data-act="strip-gate-en" data-v="${id}" ${pressed(g.enabled)}>${g.enabled ? 'On' : 'Off'}</button>
+    </div>
+    <div class="dyn-modes">
+      ${pills('strip-gate-mode', id, `Gate mode of ${name}`, GATE_MODE_OPTIONS, g.mode)}
+      ${pills('strip-gate-det', id, `Gate detector of ${name}`, DETECTOR_OPTIONS, g.detector)}
+    </div>
+    <div class="dyn-body">
+      <div class="dyn-knobs">${k('thresholdDb')}${g.mode === 'expander' ? k('ratio') : ''}${k('rangeDb')}${k('attackMs')}${k('holdMs')}${k('releaseMs')}</div>
+      <div class="dyn-side">${xferHtml('gate', sid, g)}${grMeterHtml('gate', sid)}</div>
+    </div>
+  </div>`;
+}
+
+function compCard(source, id) {
+  const c = source.strip.comp, sid = source.id, name = source.label;
+  const k = f => knobHtml({f: `strip.comp.${f}`, i: sid, value: c[f], name});
+  return `<div class="strip-card strip-card-dyn${c.enabled ? ' is-on' : ''}" data-strip-card="comp">
+    <div class="strip-card-head">
+      <strong>Compressor</strong>
+      <button type="button" class="toggle" data-act="strip-comp-en" data-v="${id}" ${pressed(c.enabled)}>${c.enabled ? 'On' : 'Off'}</button>
+    </div>
+    <div class="dyn-modes">${pills('strip-comp-det', id, `Compressor detector of ${name}`, DETECTOR_OPTIONS, c.detector)}</div>
+    <div class="dyn-body">
+      <div class="dyn-knobs">${k('thresholdDb')}${k('ratio')}${k('kneeDb')}${k('attackMs')}${k('releaseMs')}${k('makeupDb')}</div>
+      <div class="dyn-side">${xferHtml('comp', sid, c)}${grMeterHtml('comp', sid)}</div>
+    </div>
+  </div>`;
+}
+
+function eqCard(S, source, id) {
+  const e = source.strip.eq, sid = source.id, name = source.label;
+  const sel = Math.min(Math.max(Number(S.stripBand?.[sid] ?? 0) || 0, 0), e.bands.length - 1);
+  const b = e.bands[sel], ki = `${sid},${sel}`, pass = isPassBand(b);
+  const bandPills = e.bands.map((band, bi) => `<div class="seq-pill band-${bi}${band.enabled ? '' : ' is-off'}${bi === sel ? ' is-sel' : ''}">
+      <button type="button" class="seq-pill-en" data-act="strip-band-en" data-v="${esc(`${sid},${bi}`)}" ${pressed(band.enabled)} aria-label="Enable EQ band ${bi + 1} on ${esc(name)}"><i aria-hidden="true"></i></button>
+      <button type="button" class="seq-pill-pick" data-act="strip-band-pick" data-v="${esc(`${sid},${bi}`)}" ${pressed(bi === sel)} data-seq-pill="${bi}">${esc(bandPillText(band, bi))}</button>
+    </div>`).join('');
+  return `<div class="strip-card strip-card-eq${e.enabled ? ' is-on' : ''}" data-strip-card="eq">
+    <div class="strip-card-head">
+      <strong>4-Band EQ</strong>
+      <button type="button" class="toggle" data-act="strip-eq-en" data-v="${id}" ${pressed(e.enabled)}>${e.enabled ? 'On' : 'Off'}</button>
+    </div>
+    ${eqGraphHtml(sid, e, sel, S.rate || 48000)}
+    <div class="seq-pills" role="group" aria-label="EQ bands of ${esc(name)}">${bandPills}</div>
+    <div class="seq-band-ctl band-${sel}${b.enabled ? '' : ' is-off'}">
+      ${pills('strip-band-type', esc(ki), `Band ${sel + 1} type on ${name}`, BAND_TYPE_OPTIONS, b.type)}
+      <div class="dyn-knobs seq-knobs">
+        ${knobHtml({f: 'strip.eq.frequency', i: ki, value: b.frequency, name: `band ${sel + 1}`})}
+        ${knobHtml({f: 'strip.eq.gainDb', i: ki, value: pass ? 0 : b.gainDb, name: `band ${sel + 1}`, off: pass, badge: '12 dB/oct'})}
+        ${knobHtml({f: 'strip.eq.q', i: ki, value: b.q, name: `band ${sel + 1}`})}
+      </div>
+    </div>
+  </div>`;
+}
+
+function stripDrawer(S, source) {
   const st = source.strip;
   const id = esc(source.id);
   const name = esc(source.label);
-  const g = st.gate, e = st.eq, comp = st.comp;
   const isDante = source.from === 'dante';
   const tapOptions = isDante ? [['monitor', 'Monitor'], ['print', 'Print']] : [['monitor', 'Monitor']];
-
-  const bandRows = e.bands.map((band, bi) => {
-    const k = `${source.id},${bi}`;
-    const pass = band.type === 'highPass' || band.type === 'lowPass';
-    return `<div class="strip-eq-row${band.enabled ? '' : ' is-off'}">
-      <button type="button" class="toggle strip-band-en" data-act="strip-band-en" data-v="${esc(k)}" ${pressed(band.enabled)} aria-label="Enable EQ band ${bi + 1} on ${name}">B${bi + 1}</button>
-      <select data-f="strip.eq.type" data-i="${esc(k)}" aria-label="Band ${bi + 1} type on ${name}">${options(BAND_TYPE_OPTIONS, band.type)}</select>
-      ${numField({f: 'strip.eq.frequency', i: k, value: plainNum(band.frequency, 0), label: `Band ${bi + 1} frequency (Hz)`, unit: 'Hz'})}
-      ${pass
-        ? '<span class="muted strip-eq-flat">12 dB/oct</span>'
-        : numField({f: 'strip.eq.gainDb', i: k, value: dbText(band.gainDb), label: `Band ${bi + 1} gain (dB)`, unit: 'dB'})}
-      ${numField({f: 'strip.eq.q', i: k, value: plainNum(band.q, 2), label: `Band ${bi + 1} Q`, unit: 'Q'})}
-    </div>`;
-  }).join('');
 
   return `<div class="strip-drawer" data-strip-editor="${id}">
     <div class="strip-head">
@@ -59,46 +110,9 @@ function stripDrawer(source) {
       ? '<p class="banner note strip-print-note"><strong>Print tap:</strong> Processes Dante RX before both USB recording and Control Room monitoring. When bypassed (settled), skips float conversion completely so Dante→USB stays bit-exact.</p>'
       : '<p class="muted strip-note"><strong>Monitor tap:</strong> Processes this source ahead of Control Room mixing only. DAW recording and any overlapping unstriped sources stay dry. Parameter and bypass changes play live without restarting audio.</p>'}
     <div class="strip-grid">
-      <div class="strip-card${g.enabled ? ' is-on' : ''}">
-        <div class="strip-card-head">
-          <strong>Gate / Expander</strong>
-          <button type="button" class="toggle" data-act="strip-gate-en" data-v="${id}" ${pressed(g.enabled)}>${g.enabled ? 'On' : 'Off'}</button>
-        </div>
-        <div class="strip-fields">
-          <label class="strip-field"><span>Mode</span><select data-f="strip.gate.mode" data-i="${id}">${options(GATE_MODE_OPTIONS, g.mode)}</select></label>
-          <label class="strip-field"><span>Detector</span><select data-f="strip.gate.detector" data-i="${id}">${options(DETECTOR_OPTIONS, g.detector)}</select></label>
-          <label class="strip-field"><span>Threshold</span>${numField({f: 'strip.gate.thresholdDb', i: source.id, value: dbText(g.thresholdDb), label: 'Gate threshold (dB)', unit: 'dB'})}</label>
-          ${g.mode === 'expander' ? `<label class="strip-field"><span>Ratio</span>${numField({f: 'strip.gate.ratio', i: source.id, value: plainNum(g.ratio, 1), label: 'Expander ratio', unit: ':1'})}</label>` : ''}
-          <label class="strip-field"><span>Range</span>${numField({f: 'strip.gate.rangeDb', i: source.id, value: plainNum(g.rangeDb, 1), label: 'Gate max attenuation (dB)', unit: 'dB'})}</label>
-          <label class="strip-field"><span>Attack</span>${numField({f: 'strip.gate.attackMs', i: source.id, value: plainNum(g.attackMs, 1), label: 'Gate attack (ms)', unit: 'ms'})}</label>
-          <label class="strip-field"><span>Hold</span>${numField({f: 'strip.gate.holdMs', i: source.id, value: plainNum(g.holdMs, 0), label: 'Gate hold (ms)', unit: 'ms'})}</label>
-          <label class="strip-field"><span>Release</span>${numField({f: 'strip.gate.releaseMs', i: source.id, value: plainNum(g.releaseMs, 0), label: 'Gate release (ms)', unit: 'ms'})}</label>
-        </div>
-      </div>
-
-      <div class="strip-card strip-card-eq${e.enabled ? ' is-on' : ''}">
-        <div class="strip-card-head">
-          <strong>4-Band EQ</strong>
-          <button type="button" class="toggle" data-act="strip-eq-en" data-v="${id}" ${pressed(e.enabled)}>${e.enabled ? 'On' : 'Off'}</button>
-        </div>
-        <div class="strip-eq-list">${bandRows}</div>
-      </div>
-
-      <div class="strip-card${comp.enabled ? ' is-on' : ''}">
-        <div class="strip-card-head">
-          <strong>Compressor</strong>
-          <button type="button" class="toggle" data-act="strip-comp-en" data-v="${id}" ${pressed(comp.enabled)}>${comp.enabled ? 'On' : 'Off'}</button>
-        </div>
-        <div class="strip-fields">
-          <label class="strip-field"><span>Detector</span><select data-f="strip.comp.detector" data-i="${id}">${options(DETECTOR_OPTIONS, comp.detector)}</select></label>
-          <label class="strip-field"><span>Threshold</span>${numField({f: 'strip.comp.thresholdDb', i: source.id, value: dbText(comp.thresholdDb), label: 'Compressor threshold (dB)', unit: 'dB'})}</label>
-          <label class="strip-field"><span>Ratio</span>${numField({f: 'strip.comp.ratio', i: source.id, value: plainNum(comp.ratio, 1), label: 'Compressor ratio', unit: ':1'})}</label>
-          <label class="strip-field"><span>Knee</span>${numField({f: 'strip.comp.kneeDb', i: source.id, value: plainNum(comp.kneeDb, 1), label: 'Compressor soft knee (dB)', unit: 'dB'})}</label>
-          <label class="strip-field"><span>Attack</span>${numField({f: 'strip.comp.attackMs', i: source.id, value: plainNum(comp.attackMs, 1), label: 'Compressor attack (ms)', unit: 'ms'})}</label>
-          <label class="strip-field"><span>Release</span>${numField({f: 'strip.comp.releaseMs', i: source.id, value: plainNum(comp.releaseMs, 0), label: 'Compressor release (ms)', unit: 'ms'})}</label>
-          <label class="strip-field"><span>Makeup</span>${numField({f: 'strip.comp.makeupDb', i: source.id, value: dbText(comp.makeupDb), label: 'Compressor makeup gain (dB)', unit: 'dB'})}</label>
-        </div>
-      </div>
+      ${gateCard(source, id)}
+      ${eqCard(S, source, id)}
+      ${compCard(source, id)}
     </div>
   </div>`;
 }
@@ -145,7 +159,7 @@ function row(S, source, n) {
       ${stripControls}
       <span class="src-meter"><span class="mini-meter" id="srcm-${id}" aria-hidden="true"><i></i><b></b></span><span class="muted" id="srcp-${id}">${S.connected ? 'No signal' : ''}</span></span>
     </div>
-    ${isOpen ? stripDrawer(source) : ''}
+    ${isOpen ? stripDrawer(S, source) : ''}
   </div>`;
 }
 
@@ -202,8 +216,6 @@ export function sourcesView(S) {
         ${budget.overBudget ? '<span class="warn-text">Over real-time budget — remove or narrow strips before applying.</span>' : '<span class="muted">Worst-case active load (all strips un-bypassed)</span>'}
       </div>`
     : '';
-  // Guard unused import lint while keeping band types verified.
-  void STRIP_BAND_TYPES;
   return `<section class="panel src-panel" aria-label="Sources">
     <div class="row-head"><div><strong class="title">Sources</strong> <span class="muted">What the speakers and headphones can listen to: runs of channels from the computer (USB) or from Dante. Levels, names and strip parameters play live; routing or adding/removing strips needs a restart.</span></div>
       <div class="toolbar"><span class="muted">${sources.length} of ${SOURCE_LIMITS.sources}</span>

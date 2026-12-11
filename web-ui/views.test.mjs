@@ -598,8 +598,73 @@ test('Sources tab: input strip controls, expanded Gate/EQ/Comp drawer, GR bars, 
   assert.match(html, /class="strip-drawer"/);
   assert.match(html, /Processes Dante RX before both USB recording and Control Room monitoring/);
   assert.match(html, /data-f="strip\.gate\.thresholdDb" data-i="stage"/);
-  assert.match(html, /data-f="strip\.eq\.type" data-i="stage,0"/);
+  assert.match(html, /data-act="strip-band-type" data-v="stage,0,highPass" aria-pressed="true"/);
   assert.match(html, /12 dB\/oct/);
   assert.match(html, /data-f="strip\.comp\.ratio" data-i="stage"/);
   assert.match(html, /data-act="strip-remove" data-v="stage"/);
+});
+
+test('Sources tab: the strip drawer draws knobs, pill toggles, GR meters, transfer curves and the EQ graph, with no inline styles', () => {
+  const cfg = withSources();
+  addStripToSource(cfg, 'stage', 'monitor');
+  const st = cfg.sources[1].strip;
+  st.gate.enabled = true; st.eq.enabled = true; st.comp.enabled = true;
+  st.eq.bands[2].enabled = true; st.eq.bands[2].gainDb = 4;
+  const view = extra => sourcesView(state(cfg, {connected: true, sourcesEngine: true, stripsEngine: true, openStrip: 'stage', ...extra}));
+  const html = view({stripBand: {stage: 2}});
+  noInline(html, 'strip drawer');
+  // No drop-downs left in the strip cards: Mode and Detector are pill toggles.
+  const cards = html.slice(html.indexOf('class="strip-grid"'), html.indexOf('To the computer'));
+  assert.doesNotMatch(cards, /<select/);
+  assert.match(html, /data-act="strip-gate-mode" data-v="stage,expander" aria-pressed="true"/);
+  assert.match(html, /data-act="strip-gate-mode" data-v="stage,gate" aria-pressed="false"/);
+  assert.match(html, /data-act="strip-gate-det" data-v="stage,peak" aria-pressed="true"/);
+  assert.match(html, /data-act="strip-comp-det" data-v="stage,rms" aria-pressed="false"/);
+  // Rotary knobs: a slider dial (drag, wheel, keys) and a typed readout for each parameter.
+  for (const f of ['gate.thresholdDb', 'gate.ratio', 'gate.rangeDb', 'gate.attackMs', 'gate.holdMs', 'gate.releaseMs',
+    'comp.thresholdDb', 'comp.ratio', 'comp.kneeDb', 'comp.attackMs', 'comp.releaseMs', 'comp.makeupDb']) {
+    const esc = f.replace('.', '\\.');
+    assert.match(html, new RegExp(`role="slider" tabindex="0" data-sk="strip\\.${esc}" data-si="stage"`), f);
+    assert.match(html, new RegExp(`data-f="strip\\.${esc}" data-i="stage"`), f);
+  }
+  assert.match(html, /data-sk="strip\.gate\.thresholdDb"[^>]*aria-valuemin="-80" aria-valuemax="0" aria-valuenow="-40"/);
+  assert.match(html, /<path class="sk-arc" d="M[\d.]+,[\d.]+ A18,18 0 [01] 1 [\d.]+,[\d.]+"><\/path>/);
+  assert.match(html, /<line class="sk-ptr" x1="24" y1="24" x2="[\d.]+" y2="[\d.]+"><\/line>/);
+  // Gate mode hides the ratio knob.
+  st.gate.mode = 'gate';
+  assert.doesNotMatch(view({}), /data-sk="strip\.gate\.ratio"/);
+  st.gate.mode = 'expander';
+  // Vertical GR meters with their scales, and transfer curves.
+  assert.match(html, /class="grm grm-gate"/);
+  assert.match(html, /id="sgr-gate-stage"[^>]*height="0"/);
+  assert.match(html, /id="sgrn-gate-stage">0\.0</);
+  assert.match(html, /id="sgr-comp-stage"/);
+  for (const t of ['0', '-6', '-12', '-24', '-36']) assert.match(html.slice(html.indexOf('grm-gate'), html.indexOf('sgrn-gate')), new RegExp(`>${t}</text>`));
+  for (const t of ['0', '-3', '-6', '-12', '-20']) assert.match(html.slice(html.indexOf('grm-comp'), html.indexOf('sgrn-comp')), new RegExp(`>${t}</text>`));
+  assert.match(html, /<svg class="xf xf-gate" id="sxf-gate-stage"/);
+  assert.match(html, /<svg class="xf xf-comp" id="sxf-comp-stage"/);
+  assert.match(html, /data-xf="curve" d="M[\d.]+,[\d.]+ L/);
+  // The EQ graph: grid, curve, four draggable handles, the picked band's pills and knobs.
+  assert.match(html, /<div class="seq" id="seq-stage">/);
+  for (const f of ['50', '100', '200', '500', '1k', '2k', '5k', '10k']) assert.match(html, new RegExp(`class="seq-lbl"[^>]*>${f}</text>`));
+  for (const db of ['\\+12', '\\+6', '0', '-6', '-12']) assert.match(html, new RegExp(`class="seq-lbl seq-db"[^>]*>${db}</text>`));
+  assert.match(html, /data-seq-part="curve" d="M/);
+  assert.equal((html.match(/data-seq="stage" data-seq-h="\d"/g) || []).length, 4);
+  assert.match(html, /class="seq-h band-2 is-sel" data-seq="stage" data-seq-h="2" transform="translate\([\d.]+,[\d.]+\)"/);
+  assert.match(html, /data-act="strip-band-pick" data-v="stage,2" aria-pressed="true" data-seq-pill="2">B3 Bell 2\.5 kHz</);
+  assert.match(html, />B1 HPF 80 Hz</);
+  assert.match(html, />B4 HSh 8 kHz</);
+  assert.match(html, /data-act="strip-band-en" data-v="stage,2" aria-pressed="true"/);
+  assert.match(html, /data-act="strip-band-type" data-v="stage,2,bell" aria-pressed="true"/);
+  for (const t of ['HPF', 'Low Shelf', 'Bell', 'High Shelf', 'LPF']) assert.match(html, new RegExp(`data-act="strip-band-type"[^>]*>${t}</button>`));
+  assert.match(html, /data-sk="strip\.eq\.frequency" data-si="stage,2"/);
+  assert.match(html, /data-sk="strip\.eq\.gainDb" data-si="stage,2"/);
+  assert.match(html, /data-sk="strip\.eq\.q" data-si="stage,2"/);
+  // A pass band's gain knob is dimmed and inert, with the slope badge.
+  const hp = view({stripBand: {stage: 0}});
+  noInline(hp, 'strip drawer, high-pass band');
+  assert.doesNotMatch(hp, /data-sk="strip\.eq\.gainDb"/);
+  assert.match(hp, /class="sk is-off"[\s\S]*?<span class="sk-badge">12 dB\/oct<\/span>/);
+  // No picked band yet: the first.
+  assert.match(view({}), /data-act="strip-band-pick" data-v="stage,0" aria-pressed="true"/);
 });

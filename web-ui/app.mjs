@@ -24,7 +24,8 @@ import { delaysFromDistances, parseDistance } from './align.mjs';
 import { MeterHold, levelPercent, FLOOR_DB } from './meter-hold.mjs';
 import { countChanges, changeBar, sourceChanges } from './changes.mjs';
 import { addSource, removeSource, setSourceLayout, setSourceFrom, setSourceOffered, sourcePeakDb, sourceReadout, SOURCE_LIMITS, setUsbReturn, resetUsbReturn, setDanteRx, usbReturnOf } from './sources.mjs';
-import { defaultStrip, addStripToSource, removeStripFromSource, setStripTap, grFraction } from './strip.mjs';
+import { defaultStrip, addStripToSource, removeStripFromSource, setStripTap, grFraction, STRIP_LIMITS } from './strip.mjs';
+import { knobSpec, toFrac, fromFrac, knobText, knobDefault, knobGeometry, stripField, grHeight, grReadout, xferGeometry, eqGraphGeometry, eqFromGraph, bandPillText, isPassBand } from './strip-ui.mjs';
 import { sourcesView } from './view-sources.mjs';
 import { readPrefs, savePrefs } from './prefs.mjs';
 import { presetSlug, storeName, nameProblem, presetRows } from './presets.mjs';
@@ -65,6 +66,9 @@ let confirmResetAll = false, setDetail = null, chooser = null, exportState = nul
 // Processor > Speakers & headphones: the Add speaker set form while open.
 let addSet = null;
 let openStrip = null;
+// The picked EQ band of each input strip (source id -> 0..3), and a knob or EQ
+// handle being dragged or scrolled (one at a time; committed as one undo step).
+let stripBand = {}, stripDrag = null, stripWheel = null;
 let route = {row: null, col: null};
 let prefs = readPrefs();
 let logService = 'all', logQuery = '', logBusy = false;
@@ -791,7 +795,7 @@ function viewState() {
     sourcesEngine: health ? sourcesFlag() : null,
     stripsEngine: health ? stripsFlag() : null,
     usbReturnEngine: health ? usbReturnEngine(health) : null, deviceIo: deviceIo(health), danteRxProblem: danteRxProblem(config, health),
-    openStrip,
+    openStrip, stripBand,
     sourceChanges: sourceChanges(baseline, config, {engine: (!health || sourcesFlag()) && effectiveLive()?.state !== 'needs-apply', stripsEngine: !health || stripsFlag()}),
     chooserNotes: chooser?.mode === 'layout' ? chooserNotes(chooser.layoutId) : [],
     config, health, connected: Boolean(health), dante: health?.stack === 'dante', changes: changes(), rate: runningRate(health),
@@ -837,6 +841,8 @@ function focusKey(el) {
   if (d.ptab) return {ptab: d.ptab};
   if (d.act) return {act: d.act, v: d.v ?? '', i: d.i ?? ''};
   if (d.eqNode !== undefined) return {node: d.eqNode};
+  if (d.sk) return {sk: d.sk, si: d.si ?? ''};
+  if (d.seqH !== undefined) return {seq: d.seq, seqH: d.seqH};
   return el.id ? {id: el.id} : null;
 }
 function refocus(key) {
@@ -848,7 +854,10 @@ function refocus(key) {
     : key.m ? [...view.querySelectorAll('[data-m]')].find(node => node.dataset.m === key.m && (node.dataset.v ?? '') === key.v)
     : key.ptab ? [...view.querySelectorAll('[data-ptab]')].find(node => node.dataset.ptab === key.ptab)
     : key.act ? [...view.querySelectorAll('[data-act]')].find(node => node.dataset.act === key.act && (node.dataset.v ?? '') === key.v && (node.dataset.i ?? '') === key.i)
-    : key.node !== undefined ? view.querySelector(`[data-eq-node="${key.node}"]`) : document.getElementById(key.id);
+    : key.node !== undefined ? view.querySelector(`[data-eq-node="${key.node}"]`)
+    : key.sk ? [...view.querySelectorAll('[data-sk]')].find(node => node.dataset.sk === key.sk && node.dataset.si === key.si)
+    : key.seqH !== undefined ? [...view.querySelectorAll('[data-seq-h]')].find(node => node.dataset.seq === key.seq && node.dataset.seqH === key.seqH)
+    : document.getElementById(key.id);
   if (!el || el.disabled) return;
   el.focus({preventScroll: true});
   if (key.start !== null && key.start !== undefined && el.setSelectionRange) { try { el.setSelectionRange(key.start, key.end); } catch { /* not a text field */ } }
@@ -1530,7 +1539,9 @@ function buildSourcesMeterCache() {
       el: document.getElementById(`srcm-${source.id}`), textEl: document.getElementById(`srcp-${source.id}`),
       grGateEl: document.getElementById(`srcgrg-${source.id}`), grCompEl: document.getElementById(`srcgrc-${source.id}`),
       grTextEl: document.getElementById(`srcgrt-${source.id}`),
-      grGate: null, grComp: null, grText: null,
+      grGateV: document.getElementById(`sgr-gate-${source.id}`), grCompV: document.getElementById(`sgr-comp-${source.id}`),
+      grGateN: document.getElementById(`sgrn-gate-${source.id}`), grCompN: document.getElementById(`sgrn-comp-${source.id}`),
+      grGate: null, grComp: null, grText: null, grGateH: null, grCompH: null, grGateT: null, grCompT: null,
       text: null, over: null, level: null, hold: null, held: null, noData: null})),
   };
 }
@@ -1540,6 +1551,11 @@ function patchSourceGr(entry) {
   const reading = srcGr?.[entry.id];
   const gDb = reading ? reading.gateDb : 0;
   const cDb = reading ? reading.compDb : 0;
+  // The open drawer's vertical meters: bar height (top down) and the number.
+  for (const [kind, db, bar, num, hKey, tKey] of [['gate', gDb, entry.grGateV, entry.grGateN, 'grGateH', 'grGateT'], ['comp', cDb, entry.grCompV, entry.grCompN, 'grCompH', 'grCompT']]) {
+    if (bar) { const h = grHeight(kind, db); if (entry[hKey] !== h) { entry[hKey] = h; bar.setAttribute('height', h); } }
+    if (num) { const t = grReadout(db); if (entry[tKey] !== t) { entry[tKey] = t; num.textContent = t; } }
+  }
   const gFrac = grFraction(gDb);
   const cFrac = grFraction(cDb);
   if (entry.grGateEl && entry.grGate !== gFrac) {
@@ -1762,6 +1778,244 @@ document.addEventListener('dblclick', event => {
   edit(c => { c.outputs[eqOpen].bands[index] = resetBand(c.outputs[eqOpen].bands[index], index); return mirrorLinkedEq(c, eqOpen); });
 });
 
+// ---------------------------------------------------- input strip editor
+//
+// Knobs (data-sk / data-si) and EQ handles (data-seq / data-seq-h) in the
+// Sources tab's strip drawer. A drag or a run of wheel ticks writes the draft
+// directly (every value is clamped to the model's limits by strip-ui.mjs),
+// patches the drawer's SVG attributes in place, and goes live through
+// markDraft's debounced sender; letting go records one undo step and redraws.
+
+const stripRate = () => runningRate(health) || config.sampleRate || 48000;
+const stripSource = sid => config.sources.find(s => s.id === sid);
+const stripBandOf = sid => { const n = Number(stripBand[sid] ?? 0); return Number.isInteger(n) && n >= 0 && n < 4 ? n : 0; };
+
+/** Bring an open drawer's knobs, transfer curves and EQ graph up to the draft, without a redraw. */
+function patchStrip(sid) {
+  const source = stripSource(sid);
+  const drawer = [...document.querySelectorAll('[data-strip-editor]')].find(node => node.dataset.stripEditor === sid);
+  if (!drawer || !source?.strip) return;
+  for (const dial of drawer.querySelectorAll('[data-sk]')) {
+    const loc = stripField(config, dial.dataset.sk, dial.dataset.si), s = knobSpec(dial.dataset.sk);
+    if (!loc || !s) continue;
+    const v = loc.obj[loc.key], g = knobGeometry(s, v);
+    dial.querySelector('.sk-arc')?.setAttribute('d', g.arc);
+    const ptr = dial.querySelector('.sk-ptr'); ptr?.setAttribute('x2', g.x2); ptr?.setAttribute('y2', g.y2);
+    const dot = dial.querySelector('.sk-dot'); dot?.setAttribute('cx', g.dotX); dot?.setAttribute('cy', g.dotY);
+    dial.setAttribute('aria-valuenow', v); dial.setAttribute('aria-valuetext', `${knobText(s, v)} ${s.unit}`.trim());
+    const input = dial.closest('.sk')?.querySelector('input[data-f]');
+    if (input && document.activeElement !== input) input.value = knobText(s, v);
+  }
+  for (const kind of ['gate', 'comp']) {
+    const svg = document.getElementById(`sxf-${kind}-${sid}`);
+    if (!svg) continue;
+    const g = xferGeometry(kind, source.strip[kind]);
+    svg.querySelector('[data-xf="curve"]')?.setAttribute('d', g.curve);
+    const thr = svg.querySelector('[data-xf="thr"]'); thr?.setAttribute('x1', g.tx); thr?.setAttribute('x2', g.tx);
+  }
+  const seq = document.getElementById(`seq-${sid}`);
+  if (seq) {
+    const sel = stripBandOf(sid), eq = source.strip.eq, g = eqGraphGeometry(eq, sel, stripRate());
+    for (const part of ['fill', 'band', 'curve']) seq.querySelector(`[data-seq-part="${part}"]`)?.setAttribute('d', g[part]);
+    for (const h of seq.querySelectorAll('[data-seq-h]')) {
+      const bi = Number(h.dataset.seqH), b = eq.bands[bi];
+      h.setAttribute('transform', `translate(${g.handles[bi].x},${g.handles[bi].y})`);
+      h.classList.toggle('is-off', !b.enabled);
+      h.setAttribute('aria-label', `EQ band ${bi + 1}: ${bandPillText(b, bi)}${isPassBand(b) ? '' : `, ${b.gainDb.toFixed(1)} dB`}, Q ${b.q.toFixed(2)}${b.enabled ? '' : ', off'}`);
+    }
+    for (const pill of drawer.querySelectorAll('[data-seq-pill]')) { const bi = Number(pill.dataset.seqPill); pill.textContent = bandPillText(eq.bands[bi], bi); }
+  }
+}
+
+/** One knob's value into the draft (clamped, on the knob's step). Returns whether it moved. */
+function setStripKnob(f, i, value) {
+  const loc = stripField(config, f, i), s = knobSpec(f);
+  if (!loc || !s) return false;
+  const v = Math.min(s.max, Math.max(s.min, Number(value.toFixed(s.dp))));
+  if (loc.obj[loc.key] === v) return false;
+  loc.obj[loc.key] = v;
+  return true;
+}
+
+/** End a drag or wheel run: one undo step if anything moved, then a redraw. */
+function commitStrip(session, cancel = false) {
+  if (!session) return;
+  if (cancel) { config = session.before; markDraft(); requestRender(); return; }
+  // Nothing moved (a click): no redraw, so a double-click still lands on the same control.
+  if (JSON.stringify(session.before) === JSON.stringify(config)) return;
+  history.record(session.before); nudgeKey = null; markDraft();
+  requestRender();
+}
+function endStripDrag(cancel = false) {
+  if (!stripDrag) return;
+  const drag = stripDrag; stripDrag = null;
+  drag.el.classList.remove('dragging');
+  if (drag.el.isConnected && drag.el.hasPointerCapture?.(drag.pointerId)) drag.el.releasePointerCapture(drag.pointerId);
+  commitStrip(drag, cancel);
+}
+function endStripWheel() {
+  if (!stripWheel) return;
+  clearTimeout(stripWheel.timer);
+  const run = stripWheel; stripWheel = null;
+  commitStrip(run);
+}
+
+/** A point of the pointer in the EQ graph's own coordinates. */
+function seqPoint(svg, event) {
+  const m = svg.getScreenCTM?.();
+  if (!m) return null;
+  const p = new DOMPoint(event.clientX, event.clientY).matrixTransform(m.inverse());
+  return {x: p.x, y: p.y};
+}
+
+/** Move one EQ band to a place on the graph: frequency always, gain for a bell or shelf. */
+function moveStripBand(sid, bi, x, y) {
+  const band = stripSource(sid)?.strip?.eq.bands[bi];
+  if (!band) return false;
+  const {frequency, gainDb} = eqFromGraph(x, y);
+  const before = `${band.frequency}|${band.gainDb}|${band.enabled}`;
+  band.frequency = frequency;
+  if (!isPassBand(band)) band.gainDb = gainDb;
+  band.enabled = true;
+  return before !== `${band.frequency}|${band.gainDb}|${band.enabled}`;
+}
+
+/** Scale one band's Q by a wheel or key step. */
+function nudgeStripQ(sid, bi, factor) {
+  const band = stripSource(sid)?.strip?.eq.bands[bi];
+  if (!band) return false;
+  const [lo, hi] = STRIP_LIMITS.eq.q;
+  const q = Math.min(hi, Math.max(lo, Math.round(band.q * factor * 100) / 100));
+  if (q === band.q) return false;
+  band.q = q;
+  return true;
+}
+
+document.addEventListener('pointerdown', event => {
+  if (event.button !== 0 || stripDrag) return;
+  const dial = event.target.closest?.('[data-sk]');
+  const handle = dial ? null : event.target.closest?.('[data-seq-h]');
+  if (!dial && !handle) return;
+  event.preventDefault();
+  endStripWheel();
+  if (dial) {
+    const loc = stripField(config, dial.dataset.sk, dial.dataset.si), s = knobSpec(dial.dataset.sk);
+    if (!loc || !s) return;
+    dial.focus({preventScroll: true});
+    stripDrag = {kind: 'knob', el: dial, f: dial.dataset.sk, i: dial.dataset.si, sid: dial.dataset.si.split(',')[0], pointerId: event.pointerId,
+      before: clone(config), y: event.clientY, frac: toFrac(s, loc.obj[loc.key])};
+  } else {
+    const sid = handle.dataset.seq, bi = Number(handle.dataset.seqH);
+    handle.focus({preventScroll: true});
+    if (stripBandOf(sid) !== bi) { stripBand = {...stripBand, [sid]: bi}; patchStrip(sid); requestRender(); }
+    stripDrag = {kind: 'band', el: handle, sid, bi, svg: handle.ownerSVGElement, pointerId: event.pointerId, before: clone(config)};
+  }
+  stripDrag.el.setPointerCapture?.(event.pointerId); stripDrag.el.classList.add('dragging');
+});
+document.addEventListener('pointermove', event => {
+  const drag = stripDrag;
+  if (!drag || event.pointerId !== drag.pointerId) return;
+  let moved = false;
+  if (drag.kind === 'knob') {
+    // 200 px is the knob's whole travel; Shift: 1000 px, for fine moves.
+    drag.frac = Math.min(1, Math.max(0, drag.frac + (drag.y - event.clientY) / (event.shiftKey ? 1000 : 200)));
+    drag.y = event.clientY;
+    moved = setStripKnob(drag.f, drag.i, fromFrac(knobSpec(drag.f), drag.frac));
+  } else {
+    // A redraw while dragging (a health poll) replaces the graph: follow the new one.
+    if (!drag.svg?.isConnected) drag.svg = document.getElementById(`seq-${drag.sid}`)?.querySelector('.seq-svg') || drag.svg;
+    const p = seqPoint(drag.svg, event);
+    moved = p ? moveStripBand(drag.sid, drag.bi, p.x, p.y) : false;
+  }
+  if (!moved) return;
+  markDraft();
+  if (!drag.raf) drag.raf = requestAnimationFrame(() => { drag.raf = 0; patchStrip(drag.sid); });
+});
+document.addEventListener('pointerup', event => { if (stripDrag?.pointerId === event.pointerId) endStripDrag(); });
+document.addEventListener('pointercancel', event => { if (stripDrag?.pointerId === event.pointerId) endStripDrag(true); });
+window.addEventListener('blur', () => { endStripDrag(); endStripWheel(); });
+
+// The wheel: a knob steps 1/100 of its travel a notch (Shift: 1/500); over the
+// EQ graph it sets the Q of the band under it, or of the picked band.
+document.addEventListener('wheel', event => {
+  const dial = event.target.closest?.('[data-sk]');
+  const seq = dial ? null : event.target.closest?.('.seq-svg');
+  if ((!dial && !seq) || stripDrag) return;
+  event.preventDefault();
+  const sid = dial ? dial.dataset.si.split(',')[0] : seq.closest('.seq').id.slice(4);
+  if (!stripWheel || stripWheel.sid !== sid) { endStripWheel(); stripWheel = {sid, before: clone(config), timer: 0}; }
+  clearTimeout(stripWheel.timer);
+  stripWheel.timer = setTimeout(endStripWheel, 450);
+  const up = event.deltaY < 0 || (event.deltaY === 0 && event.deltaX < 0);
+  let moved;
+  if (dial) {
+    const loc = stripField(config, dial.dataset.sk, dial.dataset.si), s = knobSpec(dial.dataset.sk);
+    if (!loc || !s) return;
+    moved = setStripKnob(dial.dataset.sk, dial.dataset.si, fromFrac(s, toFrac(s, loc.obj[loc.key]) + (up ? 1 : -1) / (event.shiftKey ? 500 : 100)));
+  } else {
+    const handle = event.target.closest?.('[data-seq-h]');
+    moved = nudgeStripQ(sid, handle ? Number(handle.dataset.seqH) : stripBandOf(sid), up ? 1.06 : 1 / 1.06);
+  }
+  if (moved) { markDraft(); patchStrip(sid); }
+}, {passive: false});
+
+// Double-click: a knob goes back to its default; an EQ handle switches its band on or off.
+document.addEventListener('dblclick', event => {
+  const dial = event.target.closest?.('[data-sk]');
+  if (dial) {
+    event.preventDefault(); endStripDrag(true);
+    const {sk: f, si: i} = dial.dataset, def = knobDefault(f, i);
+    edit(c => { const loc = stripField(c, f, i); if (loc) loc.obj[loc.key] = def; });
+    return;
+  }
+  const handle = event.target.closest?.('[data-seq-h]');
+  if (!handle) return;
+  event.preventDefault(); endStripDrag(true);
+  const sid = handle.dataset.seq, bi = Number(handle.dataset.seqH);
+  stripBand = {...stripBand, [sid]: bi};
+  edit(c => { const b = c.sources.find(s => s.id === sid)?.strip?.eq.bands[bi]; if (b) b.enabled = !b.enabled; });
+});
+
+// The keyboard: a knob takes the arrows (1/100 of its travel; Page keys 1/10;
+// Home and End its ends); an EQ handle takes Left and Right for frequency, Up
+// and Down for gain, with Cmd or Ctrl for Q. A run of keys on one control is
+// one undo step.
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && stripDrag) { event.preventDefault(); endStripDrag(true); return; }
+  const dial = event.target.closest?.('[data-sk]');
+  const handle = dial ? null : event.target.closest?.('[data-seq-h]');
+  if (!dial && !handle) return;
+  if (handle && (event.key === 'Enter' || event.key === ' ')) {
+    event.preventDefault(); stripBand = {...stripBand, [handle.dataset.seq]: Number(handle.dataset.seqH)}; render(); return;
+  }
+  const steps = {ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1, PageUp: 10, PageDown: -10};
+  if (!(event.key in steps) && !(dial && (event.key === 'Home' || event.key === 'End'))) return;
+  event.preventDefault();
+  const before = clone(config);
+  let moved = false, sid, key;
+  if (dial) {
+    const {sk: f, si: i} = dial.dataset, loc = stripField(config, f, i), s = knobSpec(f);
+    if (!loc || !s) return;
+    sid = i.split(',')[0]; key = `sk:${f}:${i}`;
+    const frac = event.key === 'Home' ? 0 : event.key === 'End' ? 1 : toFrac(s, loc.obj[loc.key]) + steps[event.key] / (event.shiftKey ? 500 : 100);
+    let next = fromFrac(s, frac);
+    // A step too small to move the rounded value still moves it by one step.
+    if (next === loc.obj[loc.key] && event.key !== 'Home' && event.key !== 'End') next = loc.obj[loc.key] + Math.sign(steps[event.key]) * 10 ** -s.dp;
+    moved = setStripKnob(f, i, next);
+  } else {
+    sid = handle.dataset.seq; const bi = Number(handle.dataset.seqH); key = `seq:${sid}:${bi}`;
+    const band = stripSource(sid)?.strip?.eq.bands[bi];
+    if (!band) return;
+    const n = steps[event.key];
+    if (event.metaKey || event.ctrlKey) moved = nudgeStripQ(sid, bi, n > 0 ? 1.06 : 1 / 1.06);
+    else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') moved = setStripKnob('strip.eq.frequency', `${sid},${bi}`, Math.round(band.frequency * 2 ** (n / 24)));
+    else if (!isPassBand(band)) moved = setStripKnob('strip.eq.gainDb', `${sid},${bi}`, band.gainDb + n * 0.5);
+  }
+  if (!moved) return;
+  if (nudgeKey !== key) { history.record(before); nudgeKey = key; }
+  markDraft(); patchStrip(sid); renderBar();
+});
+
 $('#eq-dialog').addEventListener('cancel', event => { event.preventDefault(); if (eqDrag) return; eqOpen = null; eqImport = null; render(); });
 $('#eq-dialog').addEventListener('pointerdown', event => { if (event.target === event.currentTarget) { eqOpen = null; eqImport = null; requestRender(); } });
 
@@ -1954,6 +2208,11 @@ function act(name, v, i) {
     case 'strip-eq-en': edit(d => { const s = d.sources.find(x => x.id === v); if (s?.strip) s.strip.eq.enabled = !s.strip.eq.enabled; }); return;
     case 'strip-band-en': { const [sid, bi] = v.split(','); edit(d => { const s = d.sources.find(x => x.id === sid); if (s?.strip) s.strip.eq.bands[Number(bi)].enabled = !s.strip.eq.bands[Number(bi)].enabled; }); return; }
     case 'strip-comp-en': edit(d => { const s = d.sources.find(x => x.id === v); if (s?.strip) s.strip.comp.enabled = !s.strip.comp.enabled; }); return;
+    case 'strip-gate-mode': { const [sid, mode] = v.split(','); edit(d => { const s = d.sources.find(x => x.id === sid); if (s?.strip) s.strip.gate.mode = mode; }); return; }
+    case 'strip-gate-det': { const [sid, det] = v.split(','); edit(d => { const s = d.sources.find(x => x.id === sid); if (s?.strip) s.strip.gate.detector = det; }); return; }
+    case 'strip-comp-det': { const [sid, det] = v.split(','); edit(d => { const s = d.sources.find(x => x.id === sid); if (s?.strip) s.strip.comp.detector = det; }); return; }
+    case 'strip-band-pick': { const [sid, bi] = v.split(','); stripBand = {...stripBand, [sid]: Number(bi)}; render(); return; }
+    case 'strip-band-type': { const [sid, bi, type] = v.split(','); stripBand = {...stripBand, [sid]: Number(bi)}; edit(d => { const s = d.sources.find(x => x.id === sid); if (s?.strip) s.strip.eq.bands[Number(bi)].type = type; }); return; }
     // Bass management
     case 'bass-toggle': edit(d => { d.bassEnabled = !d.bassEnabled; }); return;
     case 'bass-hp': edit(d => { d.inputs[Number(v)].crossover = !d.inputs[Number(v)].crossover; }); return;
