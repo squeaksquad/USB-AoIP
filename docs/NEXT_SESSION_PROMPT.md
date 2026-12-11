@@ -97,13 +97,20 @@ mockup has nothing left unbuilt that this section knows of.
    first: `stage-owner-txtalk.sh` reads the point of record.
 4. 44.1 and 88.2 kHz are not measured with this owner.
 5. The from-scratch installer has still not run on hardware: `docs/install/TO-VERIFY.md`.
-6. Asked on 2026-12-11, not started: USB 32 x 32. What was said: at 44.1 / 48 kHz 32 channels
-   of 24-bit fit the gadget's high-speed packet at 125 us (7 x 96 = 672 bytes); at 88.2 / 96
-   they do not (13 x 96 = 1248 against the 1024-byte packet), so 2x rates need either a
-   narrower device there or high-bandwidth isochronous endpoints in `f_uac2` and the
-   controller. That arithmetic was from memory of `f_uac2`, not checked against the kernel
-   source: check it first. It is a new gadget name with its own rollback (the protected
-   baseline), an owner USB half wider than 16, and the full battery.
+6. USB 32 x 32, asked on 2026-12-11: the arithmetic is checked against the 6.18.34 source
+   (handoff, FOUND 2026-12-11, "USB 32 x 32"), nothing built. At 44.1 / 48 kHz 32 channels
+   of 24-bit fit the high-speed packet at 125 us (7 x 96 = 672 bytes), but the installed
+   `f_uac2` refuses a mask over 27 channels and names only 16, so it needs a module patch
+   first (mask `0xFFFFFFFF`, 32 name strings). At 88.2 / 96 they do not fit (1152 / 1248
+   against 1024; 28 / 26 channels at most) and `f_uac2` / `u_audio` have no high-bandwidth
+   isochronous; `dwc2` has it in code, unproven here, and whether the core runs descriptor
+   DMA (which refuses it on OUT) is not checked: `hw_params` in debugfs, as root. Never list
+   a 2x rate on a wide gadget with the automatic interval: the kernel writes `bInterval = 0`.
+   Next: the hand-run 48 kHz experiment in that entry (candidate module with a 16-channel
+   control build, a setup script under a new gadget name with rates `48000,44100` and the
+   interval fixed at 1, the USB-only `alsaloop` at 32 channels, the noise probe at 32
+   frames). After it: an owner USB half wider than 16 (`kChannels`), the full battery, and
+   the 2x decision (high-bandwidth patch or a narrower device there).
 
 ## Pickup — 2026-11-24: phase 3 and the idle-phase owner are ACCEPTED, folded into the tree and merged to `main` (history; the Pi's state in it is superseded by the 2026-12-11 section, its rules still hold).
 
