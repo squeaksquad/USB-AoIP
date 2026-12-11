@@ -127,6 +127,8 @@ jobs:
         run: bash install/dev-unit/test-owner-sources.sh
       - name: The development unit's owner-strips update, against a stand-in root
         run: bash install/dev-unit/test-owner-strips.sh
+      - name: The development unit's owner-txtalk update (201667ed), against a stand-in root
+        run: bash install/dev-unit/test-owner-txtalk.sh
 
   # The installer's own build step on arm64, as on the Pi: Statime and the
   # patched Inferno plugin at the pinned revisions, the owner, the DSP runner.

@@ -62,7 +62,7 @@ Pi `status` will find the hash it expects.
 
 | Installed path | On the Pi (sha256) | New installer |
 |---|---|---|
-| `/usr/local/libexec/usb16x16-dante/usb16x16-dante-owner` | 201667ed (ACCEPTED 2026-12-11, Dante TX routing + Talkback, monitor v3), built from `main.cpp` bea0188c with `bridge_core.cpp` and `input_strip.cpp` (`dante/owner/point-of-record/`); 22f73f2f (Phase A + B + D2) earlier that day, bb3cd6ca from 2026-11-24, bc486911 from 2026-11-18, c84e6a36 before | Built on the machine; hash recorded. See question 2 below |
+| `/usr/local/libexec/usb16x16-dante/usb16x16-dante-owner` | 201667ed (ACCEPTED 2026-12-11, Dante TX routing + Talkback, monitor v3), built from `main.cpp` bea0188c with `bridge_core.cpp` and `input_strip.cpp` (`dante/owner/point-of-record/`), put on by a one-off script; `install/dev-unit/install-owner-txtalk.sh` is its hash-pinned installer and reads the Pi as installed (status only, kept copies `*.pre-tx-talkback`); 22f73f2f (Phase A + B + D2) earlier that day, bb3cd6ca from 2026-11-24, bc486911 from 2026-11-18, c84e6a36 before | Built on the machine; hash recorded. See question 2 below |
 | `/usr/local/libexec/usb16x16-dante/statime` | e1952224 | Built from `SOURCES.lock`; hash recorded |
 | `/usr/local/lib/usb16x16-dante/alsa-plugins/libasound_module_pcm_inferno.so` | c6b012ae (patches 0001-0005) | Built from `SOURCES.lock` with the five patches; hash recorded |
 | `/usr/local/libexec/usb16x16-dante/usb16x16-dante-start` | dc0db95a (Milestone D2, the Inferno widths; 203c6fa5 before 2026-12-11, df6a1b0b before 2026-11-20) | Same bytes |
