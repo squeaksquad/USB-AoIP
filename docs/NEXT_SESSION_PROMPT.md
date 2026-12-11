@@ -34,7 +34,78 @@
 > in the open lists below is closed except the access point's own cure.
 > Next: `docs/install/TO-VERIFY.md` items 1-7 and 23 on the development unit.
 
-## Current pickup — 2026-11-24: phase 3 and the idle-phase owner are ACCEPTED, folded into the tree and merged to `main`. Start here.
+## Current pickup — 2026-12-11: Dante TX 32 with the outputs matrix and Control Room Talkback are ACCEPTED at 48 and 96 kHz and promoted. Start here.
+
+You are picking up the USB-AoIP project on `main`. Read `CLAUDE.md`, then this section, then
+the handoff's entries of 2026-12-11:
+
+    grep -n '^\*\*\(FOUND\|DECIDED\|MEASURED\|ACCEPTED\|DONE\|IMPLEMENTED\|INSTALLED\|PROMOTED\).*2026-12-11' PROJECT_HANDOFF.md
+
+Read by entry, never the whole file. The handoff wins where anything disagrees. The binding
+rules, how to measure and the test list are in the 2026-11-21 section below; the 2026-11-22
+section's "learned today" rules also hold.
+
+**Pushed.** Everything is on `main` and pushed, CI green on f2035349 (all 7 jobs). The evidence
+repository is pushed to 57f036a. The work of this day went straight to `main` on the
+operator's word; do not push or merge anything new without it.
+
+**What is on the Pi (read it back before relying on it).**
+- The accepted set (ACCEPTED 2026-12-11, 48 and 96 kHz): owner 201667ed (Control Room sources,
+  input strips, USB return selector, `usb16x16 dante-tx v1`, `usb16x16 talkback v1`, monitor
+  v3), runner e7e9fcb6, start wrapper dc0db95a, web 1.16.0 (7b0e548d) and applier 1.16.0
+  (1c7f2017), Inferno config d0412fb9 with `RX_CHANNELS "32"` and `TX_CHANNELS "32"`.
+  Kept copies: `*.pre-tx-talkback` (owner 22f73f2f, runner e3e5900f), `*.pre-tx32`.
+- Left at 48 kHz on the preset "Immersive with UDH" (`dante-immersive-with-udh.dsp`), start
+  check `ok`, the Dante outputs map at its default 1-16, talkback off. The Pulse's
+  subscriptions to TX 1-16 survived the flip to 32; TX 17-32 are listed and unsubscribed.
+- Figures: 48 kHz 368 / `daw_timeline` 520; 96 kHz 667 / `daw_timeline` 903; the same as
+  22f73f2f, direct and on the preset.
+- The owner went on by a one-off script (`~/build-dante-tx-talkback/deploy-root.sh`). Its
+  hash-pinned set was written afterwards (`install/dev-unit/install-owner-txtalk.sh`, staged
+  unbuilt at `~/usb-aoip-owner-txtalk`); only its `status` has run on the Pi.
+- Rollback order from this state: `install-dante-tx32.sh rollback`, `install-access.sh
+  rollback`, `install-owner-txtalk.sh rollback`. Not exercised.
+
+**The repository.** `dante/owner/point-of-record/` is 201667ed's sources (PROMOTED
+2026-12-11; rebuilt byte for byte on the Pi from those files alone). `install.conf` has
+`DANTE_TX_CHANNELS` beside `DANTE_RX_CHANNELS` (16 or 32, each guarded on its mark in the
+point of record). `docs/web/MOCKUP-DANTE-TX-AND-TALKBACK.md`'s two features are built; the
+mockup has nothing left unbuilt that this section knows of.
+
+**How the batteries were run this day (worked; reuse).**
+- Direct runs need owner.conf without the preset: with sudo, keep it as
+  `owner.conf.battery-keep`, write `METERS=1` (and `RATE=96000` at 96), restart
+  `usb16x16-dante`, wait for the start check to read `ok` (about a minute), measure, put the
+  file back, restart. The applier is not involved, so the page still names the preset.
+- Rate moves: `~/Development/Dante Switcher/.build/arm64-apple-macosx/debug/dante-sync sync
+  --rate 96000 --interface en7 --allow-band-up` (the Dante network is on `en7`; going up a
+  band is refused without the flag), and `--rate 48000` back. It needs to run outside the
+  sandbox.
+- The loop is still eight wide: `USB16X16_LOOP_CHANNELS=8` on soaks, `--loop-channels 8` on
+  `bitexact`.
+- Ask before any test signal: the operator works in Pro Tools on this device between runs.
+
+**Open, in the order it is likely to matter.**
+1. `dante/measure-candidate.sh` counts lines matching `xrun|underrun`; with a Dante source in
+   the preset the owner prints `NETRING ... net_ring_underruns=0 ...` once a minute, so every
+   preset run reports `xrun lines +N` where N is the minutes. Narrow the grep.
+2. One unexplained reading: the first preset impulse run at 96 kHz counted 2 / 2 CoreAudio
+   discontinuities with all 800 impulses at 667 (handoff, MEASURED 16:29-17:07 UTC). Accepted
+   by the operator; watch for it on the next 96 kHz preset runs.
+3. `install-owner-txtalk.sh install` and `rollback` have never run on the Pi. When a later
+   owner is promoted, freeze 201667ed's sources into `install/dev-unit/owner-txtalk-src/`
+   first: `stage-owner-txtalk.sh` reads the point of record.
+4. 44.1 and 88.2 kHz are not measured with this owner.
+5. The from-scratch installer has still not run on hardware: `docs/install/TO-VERIFY.md`.
+6. Asked on 2026-12-11, not started: USB 32 x 32. What was said: at 44.1 / 48 kHz 32 channels
+   of 24-bit fit the gadget's high-speed packet at 125 us (7 x 96 = 672 bytes); at 88.2 / 96
+   they do not (13 x 96 = 1248 against the 1024-byte packet), so 2x rates need either a
+   narrower device there or high-bandwidth isochronous endpoints in `f_uac2` and the
+   controller. That arithmetic was from memory of `f_uac2`, not checked against the kernel
+   source: check it first. It is a new gadget name with its own rollback (the protected
+   baseline), an owner USB half wider than 16, and the full battery.
+
+## Pickup — 2026-11-24: phase 3 and the idle-phase owner are ACCEPTED, folded into the tree and merged to `main` (history; the Pi's state in it is superseded by the 2026-12-11 section, its rules still hold).
 
 You are picking up the USB-AoIP project on `main`. Read `CLAUDE.md`,
 then this section, then the handoff's entries of 2026-11-24:
