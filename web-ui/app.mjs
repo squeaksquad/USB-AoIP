@@ -876,6 +876,10 @@ function render() {
   document.body.classList.toggle('big', prefs.big);
   for (const button of document.querySelectorAll('[data-tab]')) { if (button.dataset.tab === tab) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current'); }
   const view = $('#view');
+  const sx = window.scrollX, sy = window.scrollY;
+  const sameTab = view.dataset.tab === tab;
+  const anchorEl = sameTab ? view.querySelector('[data-strip-editor]') : null;
+  const anchorTop = anchorEl ? anchorEl.getBoundingClientRect().top : null;
   if (tab === 'control') renderControl();
   else { view.dataset.tab = tab; view.innerHTML = tab === 'status' ? statusView(S) : tab === 'system' ? systemView(S) : processorView(S); }
   // The EQ editor opens over the page, large, as a pop-up.
@@ -897,6 +901,12 @@ function render() {
   if (eqOpen === null) eqReturnFocus = null;
   refocus(nextKey);
   renderChrome();
+  if (sameTab) {
+    const nextAnchor = anchorTop !== null ? view.querySelector('[data-strip-editor]') : null;
+    const dy = nextAnchor ? (nextAnchor.getBoundingClientRect().top + window.scrollY) - (anchorTop + sy) : 0;
+    const targetY = Math.max(0, sy + dy);
+    if (window.scrollX !== sx || Math.abs(window.scrollY - targetY) >= 1) window.scrollTo(sx, targetY);
+  }
   drawMeters(true);
 }
 
@@ -1382,7 +1392,11 @@ document.addEventListener('pointerdown', event => {
   const c = cardOf(node.dataset.knob);
   if (!c) return;
   event.preventDefault();
-  node.focus({preventScroll: true});
+  if (event.pointerType === 'touch') {
+    if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur?.();
+  } else {
+    node.focus({preventScroll: true});
+  }
   const cardEl = document.getElementById(`cr-card-${c.key}`);
   knobDrag = {
     key: c.key, x0: event.clientX, y0: event.clientY, v0: c.level, level: c.level, moved: false,
@@ -1762,7 +1776,11 @@ document.addEventListener('pointerdown', event => {
   // Nothing is redrawn while the drag runs: the handle being held must stay.
   // The band's own controls catch up when the pointer is let go.
   if (picked !== band) { band = picked; drawEq(); }
-  node.focus({preventScroll: true});
+  if (event.pointerType === 'touch') {
+    if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur?.();
+  } else {
+    node.focus({preventScroll: true});
+  }
   if (!config.outputs[eqOpen].bands[band].enabled) { requestRender(); return; }
   eqDrag = {node, pointerId: event.pointerId, before: clone(config), x: event.clientX, y: event.clientY};
   node.setPointerCapture(event.pointerId); node.classList.add('dragging');
@@ -1910,12 +1928,20 @@ document.addEventListener('pointerdown', event => {
   if (dial) {
     const loc = stripField(config, dial.dataset.sk, dial.dataset.si), s = knobSpec(dial.dataset.sk);
     if (!loc || !s) return;
-    dial.focus({preventScroll: true});
+    if (event.pointerType === 'touch') {
+      if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur?.();
+    } else {
+      dial.focus({preventScroll: true});
+    }
     stripDrag = {kind: 'knob', el: dial, f: dial.dataset.sk, i: dial.dataset.si, sid: dial.dataset.si.split(',')[0], pointerId: event.pointerId,
       before: clone(config), y: event.clientY, frac: toFrac(s, loc.obj[loc.key])};
   } else {
     const sid = handle.dataset.seq, bi = Number(handle.dataset.seqH);
-    handle.focus({preventScroll: true});
+    if (event.pointerType === 'touch') {
+      if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur?.();
+    } else {
+      handle.focus({preventScroll: true});
+    }
     if (stripBandOf(sid) !== bi) { stripBand = {...stripBand, [sid]: bi}; patchStrip(sid); requestRender(); }
     stripDrag = {kind: 'band', el: handle, sid, bi, svg: handle.ownerSVGElement, pointerId: event.pointerId, before: clone(config)};
   }
