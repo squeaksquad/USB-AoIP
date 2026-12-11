@@ -255,7 +255,7 @@ test('group chips: the standard groups the labels make, Subs, then custom; none 
   const outs = ['L', 'R', 'C', 'Sub', 'Ls', 'Rs', 'Lrs', 'Rrs', 'Ltf', 'Rtf', 'Ltr', 'Rtr'].map((l, n) => out(n, l, n === 3 ? 'sub' : 'speaker'));
   const chips = groupChips(outs, [{id: 'g1', name: 'Tops', outs: [8, 9, 99]}]);
   assert.deepEqual(chips.map(c => c.name), ['Fronts', 'Centre', 'Surrounds', 'Rears', 'Heights', 'Left', 'Right', 'Subs', 'Tops']);
-  assert.deepEqual(chips.find(c => c.name === 'Fronts').outs, [0, 1, 2]);
+  assert.deepEqual(chips.find(c => c.name === 'Fronts').outs, [0, 1]);
   assert.deepEqual(chips.find(c => c.name === 'Left').outs, [0, 4, 6, 8, 10]);
   assert.deepEqual(chips.at(-1), {name: 'Tops', outs: [8, 9], custom: 'g1'});
   assert.deepEqual(groupChips([out(0, 'L'), out(1, 'R')]).map(c => c.name), ['Left', 'Right'], 'Fronts would be the whole set');

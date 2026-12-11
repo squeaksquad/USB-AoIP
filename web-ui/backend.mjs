@@ -1235,8 +1235,9 @@ export const TAP_MAX_CHANNELS = 32;
 const tapBank = tap => Array.isArray(tap?.peakDb) && tap.peakDb.length >= 1 && tap.peakDb.length <= TAP_MAX_CHANNELS
   ? tap.peakDb.map((peak, i) => ({peak, rms: tap.rmsDb?.[i] ?? null, clipped: tap.clipped?.[i] ?? 0}))
   : null;
-// A Status row draws sixteen meters: a wider tap shows its first sixteen, a
-// narrower one reads as no signal on the channels it lacks.
+// A Status row draws sixteen meters (From the network: see wideBank): a wider
+// tap shows its first sixteen, a narrower one reads as no signal on the
+// channels it lacks.
 const statusBank = tap => {
   const bank = tapBank(tap);
   return bank && Array.from({length: 16}, (_, i) => bank[i] ?? {peak: null, rms: null, clipped: 0});
@@ -1262,12 +1263,20 @@ export function sourceGrMap(meters) {
  *  only while a preset with a monitor section runs. Not a Status row. */
 export const preFaderBank = meters => statusBank(meters?.taps?.['monitor-in']);
 
+// The From the network row is as wide as the Dante receive side: sixteen
+// meters for a 16-channel tap (or a narrower one), 32 for a 32-channel owner.
+const wideBank = tap => {
+  const bank = tapBank(tap);
+  return bank && Array.from({length: bank.length > 16 ? TAP_MAX_CHANNELS : 16}, (_, i) => bank[i] ?? {peak: null, rms: null, clipped: 0});
+};
+
+/** Each row also says how many meters it draws (`channels`): 16, or 32 for a wide Dante receive side. */
 export function meterRows(meters) {
   const taps = meters?.taps || {};
-  const bank = statusBank;
+  const row = (id, title, note, bank) => ({id, title, note, bank, channels: bank ? bank.length : 16});
   return [
-    {id: 'computer', title: 'From the computer', note: 'USB, before the processing', bank: bank(taps['usb-capture'])},
-    {id: 'to-network', title: 'To the network', note: 'After the processing: what the outputs carry', bank: bank(taps['dante-playback'] ?? taps['ravenna-playback'])},
-    {id: 'from-network', title: 'From the network', note: 'On its way to the computer, unchanged', bank: bank(taps['dante-capture'] ?? taps['ravenna-capture'])},
+    row('computer', 'From the computer', 'USB, before the processing', statusBank(taps['usb-capture'])),
+    row('to-network', 'To the network', 'After the processing: what the outputs carry', statusBank(taps['dante-playback'] ?? taps['ravenna-playback'])),
+    row('from-network', 'From the network', 'On its way to the computer, unchanged', wideBank(taps['dante-capture'] ?? taps['ravenna-capture'])),
   ];
 }

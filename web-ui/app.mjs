@@ -10,7 +10,7 @@ import { resetBand } from './reset-band.mjs';
 import { getBus, applyBusLayout, setHeadphoneMode, setHeadphonePair, setHeadphoneMatrix, createHeadphoneBus, removeBus, setBusEqLink, setBusOutputs, speakerGroupSourceIds, addSpeakerSet, speakerSetSize, subShareChoices } from './buses.mjs';
 import { resetEq, setEqBypass, mirrorLinkedEq, exportEq, importEq } from './eq-tools.mjs';
 import { polarityNote } from './crossover-notes.mjs';
-import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, deviceModeLabel, formatRate, deviceName, fetchLogs, systemFacts, browserStore, piStore, POLL_MS, requestProfile, fetchApplyStatus, applyFinished, applyLine, applyStepLabel, profileChoices, APPLY_POLL_MS, compileDraft, compileOtherRates, runningRate, monitorEngine, presetSummary, requestPreset, removePreset, userPresets, fetchMeters, METER_POLL_MS, liveState, requestLive, requestCommit, awaitReceipt, requestShutdown, requestReboot, requestRestartAudio, requestRestartClock, requestPtpTimestamps, requestBundle, requestPassword, fetchSupportBundle, stackTerms, statusCards, meterRows, preFaderBank, fetchMonitor, postMonitor, requestMonitorLimits, requestMonitorReference, sourcesEngine, sourcesProblem, stripsEngine, stripsProblem, sourceBanks, sourceGrMap, usbReturnEngine, deviceIo, deviceUsbReturn, requestUsbReturn, danteRxProblem } from './backend.mjs';
+import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, deviceModeLabel, formatRate, deviceName, fetchLogs, systemFacts, browserStore, piStore, POLL_MS, requestProfile, fetchApplyStatus, applyFinished, applyLine, applyStepLabel, profileChoices, APPLY_POLL_MS, compileDraft, compileOtherRates, runningRate, monitorEngine, presetSummary, requestPreset, removePreset, userPresets, fetchMeters, METER_POLL_MS, liveState, requestLive, requestCommit, awaitReceipt, requestShutdown, requestReboot, requestRestartAudio, requestRestartClock, requestPtpTimestamps, requestBundle, requestPassword, fetchSupportBundle, stackTerms, statusCards, meterRows, TAP_MAX_CHANNELS, preFaderBank, fetchMonitor, postMonitor, requestMonitorLimits, requestMonitorReference, sourcesEngine, sourcesProblem, stripsEngine, stripsProblem, sourceBanks, sourceGrMap, usbReturnEngine, deviceIo, deviceUsbReturn, requestUsbReturn, danteRxProblem } from './backend.mjs';
 import { confirmDialog, passwordProblem, actionNote, bundlePath, BUNDLE_FILE } from './actions.mjs';
 import { reduceMonitor, Overlay, patchKeys, monitorValues, MonitorSender, setPatch, patchKey, soloPress, mutePress, setLabels, controlRoom, safetyNotes, clampLevel, clampTrim, clampMax,
   monitorOffered, monitorKind, readGroups, saveGroups, addGroup, removeGroup, peakText, dbWords, ledRing, knobAngle, stateLine,
@@ -84,7 +84,7 @@ let access = null;
 let role = 'operator';
 // The engine's meter taps: the last window, when it was read, and a hold per row.
 let meterBody = null, meterAt = 0, meterBusy = false, meterShown = null;
-const holds = {computer: new MeterHold(), 'to-network': new MeterHold(), 'from-network': new MeterHold()};
+const holds = {computer: new MeterHold(), 'to-network': new MeterHold(), 'from-network': new MeterHold(TAP_MAX_CHANNELS)};
 // The owner's monitor-in tap (before the level knob), for the Control Room's
 // overview only: not a Status row, so not in `holds`.
 const preHold = new MeterHold();
@@ -1260,6 +1260,8 @@ function controlClick(spec, event) {
   const outs = text => String(text).split(',').map(Number).filter(Number.isInteger);
   switch (op) {
     case 'keys': crKeys = !crKeys; break;
+    // The monitor role never draws the button; the check here keeps it so.
+    case 'edit-sources': if (!operatorRole(role)) return; tab = 'processor'; ptab = 'sources'; render(); return;
     case 'ref-toggle': crRefOpen = {...crRefOpen, [a]: !crRefOpen[a]}; break;
     case 'step': setLevel(c, c.level + Number(b) * BUTTON_STEP_DB); return;
     case 'to-ref': setLevel(c, c.ref); return;
@@ -1521,7 +1523,7 @@ function buildStatusMeterCache() {
       none: document.getElementById(`sm-${id}-none`),
       hasBank: null,
       noneText: null,
-      items: Array.from({length: CHANNELS}, (_, i) => ({
+      items: Array.from({length: TAP_MAX_CHANNELS}, (_, i) => ({
         el: document.getElementById(`sm-${id}-${i}`),
         clipEl: document.getElementById(`sm-${id}-c${i}`),
         level: null, hold: null, held: null, noData: null, clipped: null,
@@ -1636,7 +1638,14 @@ async function pollMeters() {
     if (body) {
       const now = performance.now();
       meterBody = body; meterAt = now;
-      meterShown = Object.fromEntries(meterRows(body).map(row => [row.id, row.bank ? holds[row.id].update(row.bank, now) : null]));
+      const rows = meterRows(body);
+      meterShown = Object.fromEntries(rows.map(row => [row.id, row.bank ? holds[row.id].update(row.bank, now).slice(0, row.bank.length) : null]));
+      // The Status row for the network side widens to 32 (or back to 16) with the tap: redraw it.
+      if (tab === 'status') {
+        const drawn = document.getElementById('sm-from-network-bars')?.dataset.channels;
+        const want = rows.find(row => row.id === 'from-network');
+        if (drawn && want.bank && Number(drawn) !== want.channels) render();
+      }
       const sides = sourceBanks(body);
       srcShown = {usb: sides.usb ? srcHolds.usb.update(sides.usb, now).slice(0, sides.usb.length) : null,
         dante: sides.dante ? srcHolds.dante.update(sides.dante, now).slice(0, sides.dante.length) : null};

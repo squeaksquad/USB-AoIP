@@ -1168,14 +1168,20 @@ test('a preset with sources of its own on an engine without them: said in words 
   assert.match(problem, /takes only the computer's sixteen channels/);
 });
 
-test('meter taps of any width from 1 to 32: Status draws sixteen, the sources read the whole tap', () => {
+test('meter taps of any width from 1 to 32: Status draws 16 (32 from a wide network side), the sources read the whole tap', () => {
   const tap = (n, v = -20) => ({peakDb: Array.from({length: n}, (_, i) => v - i), rmsDb: new Array(n).fill(v - 10), clipped: new Array(n).fill(0)});
   assert.equal(TAP_MAX_CHANNELS, 32);
-  // A 32-wide Dante side: Status shows its first sixteen, and nothing throws.
+  // A 32-wide Dante side: From the network shows all 32, the other rows stay 16.
   const wide = {taps: {'usb-capture': tap(16), 'dante-playback': tap(16), 'dante-capture': tap(32)}};
   const rows = meterRows(wide);
-  assert.deepEqual(rows.map(r => r.bank.length), [16, 16, 16]);
+  assert.deepEqual(rows.map(r => r.bank.length), [16, 16, 32]);
+  assert.deepEqual(rows.map(r => r.channels), [16, 16, 32]);
   assert.equal(rows[2].bank[15].peak, -35);
+  assert.equal(rows[2].bank[31].peak, -51);
+  // A 16-wide Dante side (or none) stays sixteen.
+  assert.deepEqual(meterRows({taps: {'dante-capture': tap(16)}}).map(r => r.channels), [16, 16, 16]);
+  assert.deepEqual(meterRows({taps: {'dante-capture': tap(18)}})[2].bank.slice(17, 19).map(c => c.peak), [-37, null]);
+  assert.ok(meterRows(null).every(r => r.channels === 16));
   const sides = sourceBanks(wide);
   assert.deepEqual([sides.usb.length, sides.dante.length], [16, 32]);
   assert.equal(sides.dante[31].peak, -51);

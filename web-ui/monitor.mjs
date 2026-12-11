@@ -415,7 +415,7 @@ export function stateLine({playing = true, mute = false, dim = false, level, dim
 export const ROOM = {L: [24, 10], C: [50, 9], R: [76, 10], Lw: [9, 30], Rw: [91, 30], Ls: [9, 60.5], Rs: [91, 60.5], Lrs: [22, 92], Rrs: [78, 92], Cs: [50, 92],
   Ltf: [35, 45], Rtf: [65, 45], Ltm: [35, 60.5], Rtm: [65, 60.5], Ltr: [35, 76], Rtr: [65, 76]};
 // The speaker groups the Control Room offers, by the label's first word.
-export const GROUPS = [['Fronts', /^(L|R|C)$/], ['Centre', /^C$/], ['Wides', /^[LR]w$/], ['Surrounds', /^[LR]s$/], ['Rears', /^([LR]rs|Cs)$/],
+export const GROUPS = [['Fronts', /^(L|R)$/], ['Centre', /^C$/], ['Wides', /^[LR]w$/], ['Surrounds', /^[LR]s$/], ['Rears', /^([LR]rs|Cs)$/],
   ['Heights', /^[LR]t[fmr]$/], ['Left', /^L/], ['Right', /^R/]];
 const token = label => String(label).trim().split(/\s+/)[0];
 

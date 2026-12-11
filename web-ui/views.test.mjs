@@ -10,7 +10,7 @@ import { LAYOUTS, blankConfig, applyLayout } from './workflows.mjs';
 import { statusCards, meterRows, systemFacts } from './backend.mjs';
 import { presetRows } from './presets.mjs';
 import { statusView } from './view-status.mjs';
-import { outputsView, eqView, thumbPoints } from './view-outputs.mjs';
+import { outputsView, eqView, thumbPoints, thumbPath } from './view-outputs.mjs';
 import { routingView, crosspoint } from './view-routing.mjs';
 import { setsView } from './view-sets.mjs';
 import { bassView } from './view-bass.mjs';
@@ -667,4 +667,42 @@ test('Sources tab: the strip drawer draws knobs, pill toggles, GR meters, transf
   assert.match(hp, /class="sk is-off"[\s\S]*?<span class="sk-badge">12 dB\/oct<\/span>/);
   // No picked band yet: the first.
   assert.match(view({}), /data-act="strip-band-pick" data-v="stage,0" aria-pressed="true"/);
+});
+
+test('Status: From the network draws 32 meters when the Dante receive side is 32 wide, 16 otherwise', () => {
+  const tap = n => ({peakDb: new Array(n).fill(-20), rmsDb: new Array(n).fill(-30), clipped: new Array(n).fill(0)});
+  const wide = statusView(state(createConfig(), {rows: meterRows({taps: {'usb-capture': tap(16), 'dante-playback': tap(16), 'dante-capture': tap(32)}})}));
+  noInline(wide, 'status with 32 network channels');
+  assert.match(wide, /id="sm-from-network-bars" data-channels="32" hidden>/);
+  assert.match(wide, /<div class="bars wide">/);
+  assert.match(wide, /id="sm-from-network-31"/);
+  assert.doesNotMatch(wide, /id="sm-computer-16"/, 'the other rows stay sixteen');
+  assert.equal((wide.match(/class="bar-cell"/g) || []).length, 16 + 16 + 32);
+  const plain = statusView(state());
+  assert.doesNotMatch(plain, /bars wide|id="sm-from-network-16"/);
+  assert.match(plain, /id="sm-from-network-bars" data-channels="16" hidden>/);
+});
+
+test('Outputs: a card per set with its accent, two columns of rows, and an EQ sparkline path that opens the editor', () => {
+  const html = outputsView(state(phones()));
+  noInline(html, 'outputs');
+  assert.match(html, /class="panel out-panel kind-speakers"/);
+  assert.match(html, /class="panel out-panel kind-headphones"/);
+  assert.match(html, /<span class="tag out-tag">Speakers<\/span>/);
+  assert.match(html, /<div class="out-cols two">/, 'a speaker set of more than four outputs splits in two columns');
+  assert.doesNotMatch(html, /<polyline/);
+  const shaped = createConfig(); shaped.outputs[0].bands[0] = {...shaped.outputs[0].bands[0], enabled: true, gainDb: 6};
+  const row0 = outputsView(state(shaped)).split('data-row="0"')[1].split('data-row="1"')[0];
+  assert.match(row0, /class="eq-thumb shaped" data-act="eq-open" data-i="0"/);
+  assert.match(row0, /<path d="M0,[0-9.]+( L[0-9]+,[0-9.]+){28}"><\/path>/);
+  assert.match(thumbPath(createConfig().outputs[0], false), /^M0,11\.0 L2,11\.0/);
+});
+
+test('Control Room: Edit sources goes to Processor for an operator and is never drawn for the monitor role', () => {
+  const operator = crHtml(monitorV2());
+  assert.match(operator, /class="cr-edit-sources" data-cr="edit-sources"/);
+  assert.match(operator, /not offered there \(Edit sources\)\./);
+  const monitorRole = crHtml(monitorV2(), {canStore: false});
+  noInline(monitorRole, 'control room, monitor role');
+  assert.doesNotMatch(monitorRole, /edit-sources|Edit sources/);
 });

@@ -1,5 +1,6 @@
-// Processor > Outputs: one row per output (name, level, delay, polarity, EQ,
-// on or off), grouped by speaker set and headphones, with align by distance
+// Processor > Outputs: one row per output (name, meter, level, delay,
+// polarity, an EQ sparkline that opens the editor, on or off), in a card per
+// speaker set and headphones, two columns when wide, with align by distance
 // and the EQ editor, which opens over the page. Saved in the preset.
 import { eqTrigTable, bandCurve } from './model.mjs';
 import { MAX_DELAY_MS } from './align.mjs';
@@ -23,6 +24,11 @@ export function thumbPoints(output, bypassAll, rate = 48000) {
   }).join(' ');
 }
 
+/** The same curve as an SVG path (`M x,y L x,y …`) for the row's sparkline. */
+export function thumbPath(output, bypassAll, rate = 48000) {
+  return thumbPoints(output, bypassAll, rate).split(' ').map((pt, n) => `${n ? 'L' : 'M'}${pt}`).join(' ');
+}
+
 function row(S, i) {
   const o = S.config.outputs[i], name = `output ${i + 1}, ${o.label}`;
   const shaped = !S.config.eqBypass && o.eqEnabled && o.bands.some(b => b.enabled && b.gainDb !== 0);
@@ -34,16 +40,23 @@ function row(S, i) {
     ${numField({f: 'out.delayMs', i, value: msText(o.delayMs), label: `Delay of ${name}, in milliseconds`, unit: 'ms'})}
     <button type="button" class="toggle pol" data-act="pol" data-i="${i}" ${pressed(o.invert)} aria-label="Reverse the polarity of ${esc(name)}" title="Polarity">Ø</button>
     <button type="button" class="eq-thumb ${shaped ? 'shaped' : ''}" data-act="eq-open" data-i="${i}" ${pressed(S.eqOpen === i)} aria-label="EQ of ${esc(name)}${shaped ? '' : ', flat'}">
-      <svg aria-hidden="true" width="56" height="22" viewBox="0 0 56 22" preserveAspectRatio="none"><line x1="0" y1="11" x2="56" y2="11"></line><polyline points="${thumbPoints(o, Boolean(S.config.eqBypass), S.rate)}"></polyline></svg></button>
+      <svg aria-hidden="true" width="56" height="22" viewBox="0 0 56 22" preserveAspectRatio="none"><line x1="0" y1="11" x2="56" y2="11"></line><path d="${thumbPath(o, Boolean(S.config.eqBypass), S.rate)}"></path></svg></button>
     <button type="button" class="toggle onoff" data-act="onoff" data-i="${i}" ${pressed(!o.mute)} aria-label="${esc(name)} is ${o.mute ? 'off' : 'on'}">${o.mute ? 'Off' : 'On'}</button>
   </div>`;
 }
 
-function panel(S, tag, title, note, ids) {
-  return `<section class="panel out-panel" aria-label="${esc(title)}">
-    <div class="row-head"><span><span class="tag">${esc(tag)}</span> <strong>${esc(title)}</strong></span><span class="muted">${esc(note)}</span></div>
-    <div class="out-rows"><div class="out-row out-head" aria-hidden="true"><span>Out</span><span>Name</span><span></span><span>Level</span><span>Delay</span><span>Ø</span><span>EQ</span><span></span></div>
-    ${ids.map(i => row(S, i)).join('')}</div></section>`;
+const HEAD = '<div class="out-row out-head" aria-hidden="true"><span>Out</span><span>Name</span><span></span><span>Level</span><span>Delay</span><span>Ø</span><span>EQ</span><span></span></div>';
+
+// A bus is a card with an accent stripe (teal speakers, purple headphones):
+// its rows in two columns when the card is wide enough (style.css), filled
+// down the first column and then the second, as the outputs are numbered.
+function panel(S, kind, tag, title, note, ids) {
+  const half = ids.length > 4 ? Math.ceil(ids.length / 2) : ids.length;
+  const cols = half < ids.length ? [ids.slice(0, half), ids.slice(half)] : [ids];
+  return `<section class="panel out-panel kind-${esc(kind)}" aria-label="${esc(title)}">
+    <div class="row-head"><span class="out-panel-title"><span class="tag out-tag">${esc(tag)}</span> <strong>${esc(title)}</strong> <span class="muted">${esc(note)}</span></span></div>
+    <div class="out-cols${cols.length > 1 ? ' two' : ''}">${cols.map(col => `<div class="out-rows">${HEAD}
+    ${col.map(i => row(S, i)).join('')}</div>`).join('')}</div></section>`;
 }
 
 function alignPanel(S) {
@@ -110,12 +123,12 @@ export function outputsView(S) {
   const panels = c.buses.filter(bus => bus.outputIds.length).map(bus => {
     const ids = [...bus.outputIds].sort((a, b) => bus.kind === 'headphones' ? 0 : a - b);
     const subs = ids.filter(i => c.outputs[i].role === 'sub').length;
-    return panel(S, bus.kind === 'headphones' ? 'Headphones' : 'Speaker set', bus.label,
+    return panel(S, bus.kind === 'headphones' ? 'headphones' : 'speakers', bus.kind === 'headphones' ? 'Headphones' : 'Speakers', bus.label,
       bus.kind === 'headphones' ? 'Left and right' : `${ids.length - subs} speaker${ids.length - subs === 1 ? '' : 's'}${subs ? `, ${subs} subwoofer${subs === 1 ? '' : 's'}` : ''}${bus.subShare === 'main' ? ', shares the main sub' : bus.subShare === 'none' ? ', full range' : ''}`, ids);
   }).join('');
   const spare = c.outputs.map((o, i) => ({o, i})).filter(({o}) => o.busId === null);
-  const sparePanel = spare.length ? `<section class="panel out-panel" aria-label="Outputs not in use">
-    <div class="row-head"><span><span class="tag">Spare</span> <strong>Not in use</strong></span><span class="muted">Silent. Give one a job under Routing: click its name there.</span></div>
+  const sparePanel = spare.length ? `<section class="panel out-panel kind-spare" aria-label="Outputs not in use">
+    <div class="row-head"><span class="out-panel-title"><span class="tag out-tag">Spare</span> <strong>Not in use</strong></span><span class="muted">Silent. Give one a job under Routing: click its name there.</span></div>
     <p class="spare-list">${spare.map(({o, i}) => `<span>${pad(i)} ${esc(o.label)}</span>`).join('')}</p></section>` : '';
   return `<div class="outputs-layout"><section class="outputs-main" aria-label="Outputs">
     <div class="row-head"><div><strong class="title">Outputs</strong> <span class="muted">Level, delay, polarity, EQ, and on or off. Saved in the preset.</span></div>

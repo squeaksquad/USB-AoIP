@@ -99,11 +99,13 @@ function sourcesGrid(C) {
         <button type="button" class="step" ${cr('cue-step', mix.set, `${r.src},1`)} aria-label="Raise ${esc(r.label)} in ${esc(mix.label)} by 0.5 dB">+</button></div>`).join('')}</div>`).join('');
   return `<section class="cr-sources" id="cr-sources" aria-label="Sources">
     <div class="row-head"><div class="cr-room-title"><strong>Sources</strong><span class="muted">what each set of speakers and headphones listens to</span></div>
-      ${S.netActive ? '<span class="cr-net" role="status" title="A Dante source is playing. It keeps playing when the computer stops sending audio."><i class="dot on" aria-hidden="true"></i>Dante source live, with or without the computer</span>' : ''}</div>
+      <div class="toolbar">${S.netActive ? '<span class="cr-net" role="status" title="A Dante source is playing. It keeps playing when the computer stops sending audio."><i class="dot on" aria-hidden="true"></i>Dante source live, with or without the computer</span>' : ''}
+        ${C.canStore ? `<button type="button" class="cr-edit-sources" ${cr('edit-sources')} title="Processor, Sources: which sources the preset has and who they are offered to">Edit sources</button>` : ''}</div></div>
     <div class="cr-src-scroll"><div class="cr-src-grid cols-${S.columns.length}" role="table" aria-label="Sources and where they play">
       <div class="cr-src-row cr-src-head" role="row"><div role="columnheader" class="muted">Source</div><div role="columnheader" class="muted">Trim</div>${head}</div>
       ${rows}</div></div>
     ${cues}
+    <p class="muted cr-src-hint">Click to switch what a column hears. A dash means the source is not offered there${C.canStore ? ' (Edit sources)' : ''}.</p>
   </section>`;
 }
 

@@ -1,4 +1,5 @@
-// Status: five cards and three rows of sixteen meters. The bars are drawn
+// Status: five cards and three rows of meters, sixteen each (From the network
+// is 32 wide when the Dante receive side is). The bars are drawn
 // here once, empty; the page fills them from the engine's taps ten times a
 // second (app.mjs, drawMeters). Nothing on this tab changes the device.
 import { esc, pad } from './ui.mjs';
@@ -12,8 +13,8 @@ export function statusView(S) {
     <span class="muted">${esc(c.detail)}</span>${c.stateText ? `<span class="card-state">${esc(c.stateText)}</span>` : ''}</div>`).join('');
   const scale = `<div class="meter-scale" aria-hidden="true">${SCALE_MARKS.map(m => `<span data-mark="${m}">${m}</span>`).join('')}</div>`;
   const rows = S.rows.map(row => `<div class="panel meter-row" data-meter-row="${esc(row.id)}">
-    <div class="row-head"><strong>${esc(row.title)}</strong><span class="muted">${esc(row.note)}</span></div>
-    <div class="meter-bank" id="sm-${esc(row.id)}-bars" hidden>${scale}<div class="bars">${Array.from({length: 16}, (_, i) => `<div class="bar-cell">
+    <div class="row-head"><strong>${esc(row.title)}</strong><span class="muted">${esc(row.note)}${row.channels === 32 ? ' · 32 channels' : ''}</span></div>
+    <div class="meter-bank" id="sm-${esc(row.id)}-bars" data-channels="${row.channels === 32 ? 32 : 16}" hidden>${scale}<div class="bars${row.channels === 32 ? ' wide' : ''}">${Array.from({length: row.channels === 32 ? 32 : 16}, (_, i) => `<div class="bar-cell">
       <span class="clip-light" id="sm-${esc(row.id)}-c${i}"></span>
       <span class="bar" id="sm-${esc(row.id)}-${i}"><i></i><b></b></span>
       <span class="bar-num">${pad(i)}</span></div>`).join('')}</div></div>
