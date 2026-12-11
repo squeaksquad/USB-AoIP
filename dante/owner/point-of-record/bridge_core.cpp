@@ -1906,6 +1906,148 @@ void MonitorGains::process(float* const interleaved, const std::size_t frames) n
     update_rest();
 }
 
+bool TalkbackMix::publish(const Targets& targets, std::string& reason) noexcept {
+    for (std::size_t channel = 0; channel < kChannels; ++channel) {
+        const double g = targets.gain[channel];
+        if (!std::isfinite(g) || g < 0.0 || g > kMaxGain) {
+            reason = "invalid talkback gain on channel " + std::to_string(channel);
+            return false;
+        }
+    }
+    const std::uint64_t published = published_.load(std::memory_order_relaxed);
+    if (seen_.load(std::memory_order_acquire) != published) {
+        reason = "previous update not yet taken";
+        return false;
+    }
+    const unsigned active = active_.load(std::memory_order_relaxed);
+    sets_[1 - active] = targets;
+    active_.store(1 - active, std::memory_order_release);
+    published_.store(published + 1, std::memory_order_release);
+    reason.clear();
+    return true;
+}
+
+void TalkbackMix::start_mic_ramp(const std::array<double, kChannels>& dest, std::uint32_t frames) noexcept {
+    const std::uint32_t length = std::max<std::uint32_t>(frames, 1);
+    for (std::size_t ch = 0; ch < kChannels; ++ch) {
+        target_[ch] = dest[ch];
+        if (gain_[ch] == dest[ch]) {
+            remaining_[ch] = 0;
+            step_[ch] = 0.0;
+        } else {
+            step_[ch] = (dest[ch] - gain_[ch]) / static_cast<double>(length);
+            remaining_[ch] = length;
+        }
+    }
+    update_rest();
+}
+
+void TalkbackMix::take() noexcept {
+    const std::uint64_t published = published_.load(std::memory_order_acquire);
+    const unsigned active = active_.load(std::memory_order_acquire);
+    if (active != taken_) {
+        const Targets& set = sets_[active];
+        const std::uint32_t frames = std::max<std::uint32_t>(set.ramp_frames, 1);
+        wanted_mic_ = set.mic_channel;
+        wanted_gain_ = set.gain;
+        switch_ramp_ = frames;
+        bool any_audible = false;
+        bool any_wanted = false;
+        for (std::size_t ch = 0; ch < kChannels; ++ch) {
+            if (gain_[ch] > 0.0) any_audible = true;
+            if (set.gain[ch] > 0.0) any_wanted = true;
+        }
+        if (wanted_mic_ != active_mic_ && any_audible && any_wanted) {
+            // Fade current mic out cleanly before swapping to the new mic channel.
+            pending_mic_switch_ = true;
+            std::array<double, kChannels> zero{};
+            start_mic_ramp(zero, frames);
+        } else {
+            pending_mic_switch_ = false;
+            if (!any_audible) active_mic_ = wanted_mic_;
+            start_mic_ramp(set.gain, frames);
+        }
+        taken_ = active;
+    }
+    if (published != last_seen_) {
+        last_seen_ = published;
+        seen_.store(published, std::memory_order_release);
+    }
+}
+
+void TalkbackMix::update_rest() noexcept {
+    bool rest = !pending_mic_switch_;
+    bool ramping = false;
+    for (std::size_t ch = 0; ch < kChannels; ++ch) {
+        rest = rest && remaining_[ch] == 0 && gain_[ch] == 0.0;
+        ramping = ramping || remaining_[ch] > 0;
+    }
+    rest_silent_ = rest;
+    ramping_ = ramping;
+    if (rest && active_mic_ != wanted_mic_) active_mic_ = wanted_mic_;
+}
+
+void TalkbackMix::reset() noexcept {
+    pending_mic_switch_ = false;
+    active_mic_ = wanted_mic_;
+    gain_.fill(0.0);
+    target_.fill(0.0);
+    wanted_gain_.fill(0.0);
+    step_.fill(0.0);
+    remaining_.fill(0);
+    rest_silent_ = true;
+    ramping_ = false;
+}
+
+void TalkbackMix::process(float* const out, const std::int32_t* const net_ring, const std::size_t net_channels,
+                          const std::size_t frames) noexcept {
+    take();
+    if (rest_silent_ || frames == 0 || out == nullptr) return;
+    if (!ramping_ && !pending_mic_switch_) {
+        std::array<double, kChannels> gain{};
+        std::array<std::uint8_t, kChannels> active_ch{};
+        for (std::size_t ch = 0; ch < kChannels; ++ch) {
+            gain[ch] = gain_[ch];
+            active_ch[ch] = gain[ch] != 0.0 ? 1 : 0;
+        }
+        if (net_ring == nullptr || active_mic_ >= net_channels) return;
+        for (std::size_t frame = 0; frame < frames; ++frame) {
+            const float mic = s32_to_float(net_ring[frame * net_channels + active_mic_]);
+            if (mic == 0.0F) continue;
+            float* const row = out + frame * kChannels;
+            const double md = static_cast<double>(mic);
+            for (std::size_t ch = 0; ch < kChannels; ++ch) {
+                if (active_ch[ch] != 0) row[ch] = static_cast<float>(static_cast<double>(row[ch]) + md * gain[ch]);
+            }
+        }
+        return;
+    }
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+        const float mic = (net_ring != nullptr && active_mic_ < net_channels)
+                              ? s32_to_float(net_ring[frame * net_channels + active_mic_])
+                              : 0.0F;
+        const double md = static_cast<double>(mic);
+        float* const row = out + frame * kChannels;
+        bool still_ramping = false;
+        for (std::size_t ch = 0; ch < kChannels; ++ch) {
+            if (remaining_[ch] > 0) {
+                gain_[ch] += step_[ch];
+                if (--remaining_[ch] == 0) gain_[ch] = target_[ch];
+            }
+            still_ramping = still_ramping || remaining_[ch] > 0;
+            if (gain_[ch] != 0.0 && mic != 0.0F) {
+                row[ch] = static_cast<float>(static_cast<double>(row[ch]) + md * gain_[ch]);
+            }
+        }
+        if (!still_ramping && pending_mic_switch_) {
+            pending_mic_switch_ = false;
+            active_mic_ = wanted_mic_;
+            start_mic_ramp(wanted_gain_, switch_ramp_);
+        }
+    }
+    update_rest();
+}
+
 // ---------------------------------------------------------------- SHA-256
 //
 // FIPS 180-4, straight from the standard. Used only for the DSP shape key and

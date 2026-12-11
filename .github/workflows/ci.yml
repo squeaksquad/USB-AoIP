@@ -84,6 +84,7 @@ jobs:
             dante/owner/point-of-record/input_strip.cpp -lasound -lpthread
           "$RUNNER_TEMP/owner-build/usb16x16-dante-owner-por" --help 2>&1 | grep -q -- --idle-phase
           "$RUNNER_TEMP/owner-build/usb16x16-dante-owner-por" --help 2>&1 | grep -q -- --dante-rx-channels
+          "$RUNNER_TEMP/owner-build/usb16x16-dante-owner-por" --help 2>&1 | grep -q -- --dante-tx-file
       # bb3cd6ca's main.cpp (the point of record until 2026-12-11, frozen in
       # install/dev-unit/owner-idlephase-src/) carries idle-phase.patch. The development unit's
       # monitor and idle-phase bundles rebuild the owners installed before it from the source before

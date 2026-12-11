@@ -230,9 +230,9 @@ line=$(USB16X16_DANTE_CONF="$tmp/rx32-owner.conf" USB16X16_DANTE_TRANSPORT=/none
        bash "$new/usr/local/libexec/usb16x16-dante/usb16x16-dante-start" --print | tr '\n' ' ')
 [[ $line != *dante-rx-channels* ]] || bad "rx32 off: the wrapper adds a width at 16: $line"
 # 'install' refuses 32 while the point of record's owner has no USB return selector; 'render' does not.
-# Since 2026-12-11 the point of record (owner 22f73f2f) carries it, so 'install' takes 32; the guard stays.
+# Since 2026-12-11 the point of record (owner 22f73f2f, then 201667ed) carries it, so 'install' takes 32; the guard stays.
 grep -q 'por_has_usb_return' "$repo/install/install.sh" || bad "rx32: install.sh does not check the point of record for the selector"
-grep -rqF 'usb16x16 usb-return v1' "$repo/dante/owner/point-of-record/" || bad "rx32: the point of record's owner (22f73f2f) lacks the USB return selector"
+grep -rqF 'usb16x16 usb-return v1' "$repo/dante/owner/point-of-record/" || bad "rx32: the point of record's owner (201667ed) lacks the USB return selector"
 [ $fail = $before ] && ok "Dante receive width: 16 renders the accepted config; 32 changes only its RX_CHANNELS line, and the wrapper passes it on"
 
 # --- 4. bad values are refused

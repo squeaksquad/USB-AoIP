@@ -101,6 +101,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <initializer_list>
 #include <optional>
 #include <string>
@@ -125,6 +126,8 @@ constexpr std::size_t kNoteMax = 64;
 constexpr std::size_t kLabelMax = 64;
 constexpr std::size_t kReasonMax = 128;
 constexpr std::size_t npos = static_cast<std::size_t>(-1);
+// Capability marker for Talkback (MONITOR v=3), present in binaries built with Talkback.
+inline constexpr char kTalkbackMark[] = "usb16x16 talkback v1";
 // The fold the compiler gives every speakers set of a preset with several
 // (one row, gain zero: the set's view silent). Reserved: never in the
 // status's folds, never taken from the state file; resolve() engages it on a
@@ -134,6 +137,8 @@ constexpr std::string_view kOffFold{"off"};
 // dB in tenths. Every number in the files has exactly one decimal, so the sums
 // resolve() makes are exact and print back as they were read.
 using Tenths = int;
+constexpr Tenths kTalkMinDb = -240;
+constexpr Tenths kTalkMaxDb = 120;
 
 struct SetState {
     std::string id;
@@ -174,6 +179,11 @@ struct State {
     std::vector<Sel> sels;        // version 2 only
     std::array<bool, kChannels> solo{};
     std::array<bool, kChannels> out_mute{};
+    // Version 3: talkback (runtime-only talk_on, persistent mic index and trim).
+    bool talk_on{false};
+    std::size_t talk_in{0};
+    Tenths talk_db{0};
+    bool has_talk{false};
     bool operator==(const State&) const = default;
 
     [[nodiscard]] const SetState* find(std::string_view id) const noexcept {
@@ -292,6 +302,10 @@ struct Status {
     std::vector<StatusOut> outs;
     std::array<bool, kChannels> solo{};
     std::array<bool, kChannels> out_mute{};
+    // Version 3: talkback.
+    bool talk_on{false};
+    std::size_t talk_in{0};
+    Tenths talk_db{0};
     bool operator==(const Status&) const = default;
 };
 
@@ -501,11 +515,12 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
             scan.digits(1, 1, version);
             scan.lit(" seq=");
             scan.digits(1, 18, state.seq);
-            if (!scan.done() || (version != 1 && version != 2)) return reason = detail::line_reason(at, "header"), std::nullopt;
+            if (!scan.done() || (version != 1 && version != 2 && version != 3)) return reason = detail::line_reason(at, "header"), std::nullopt;
             state.version = static_cast<unsigned>(version);
             ++at;
         }
-        const bool v2 = state.version == 2;
+        const bool v2 = state.version >= 2;
+        const bool v3 = state.version >= 3;
         {
             detail::Scan scan(next());
             scan.lit("active=");
@@ -614,6 +629,20 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
             if (!scan.done()) return reason = detail::line_reason(at, "mute"), std::nullopt;
             ++at;
         }
+        if (v3) {
+            detail::Scan scan(next());
+            std::uint64_t ch = 0;
+            scan.lit("talk on=");
+            scan.flag(state.talk_on);
+            scan.lit(" in=");
+            scan.digits(1, 2, ch);
+            scan.lit(" db=");
+            scan.db(state.talk_db, kTalkMinDb, kTalkMaxDb);
+            if (!scan.done() || ch >= kMaxDanteRx) return reason = detail::line_reason(at, "talk"), std::nullopt;
+            state.talk_in = static_cast<std::size_t>(ch);
+            state.has_talk = true;
+            ++at;
+        }
         if (next() != "end") return reason = detail::line_reason(at, "end"), std::nullopt;
         if (++at != lines.size()) return reason = "lines after end", std::nullopt;
         return state;
@@ -624,8 +653,9 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
 }
 
 [[nodiscard]] inline std::string render_state(const State& state) {
-    const bool v2 = state.version == 2;
-    std::string out = std::string("MONITOR-STATE v=") + (v2 ? "2" : "1") + " seq=" + std::to_string(state.seq) +
+    const bool v3 = state.version >= 3;
+    const bool v2 = state.version >= 2;
+    std::string out = std::string("MONITOR-STATE v=") + (v3 ? "3" : v2 ? "2" : "1") + " seq=" + std::to_string(state.seq) +
                       "\nactive=" + state.active + "\ndim_db=";
     detail::append_db(out, state.dim_db);
     out += std::string("\nsubs=") + (state.subs ? "on" : "off") + "\n";
@@ -654,6 +684,10 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
     detail::append_flags(out, state.solo);
     out += "\nmute=";
     detail::append_flags(out, state.out_mute);
+    if (v3) {
+        out += std::string("\ntalk on=") + (state.talk_on ? "1" : "0") + " in=" + std::to_string(state.talk_in) + " db=";
+        detail::append_db(out, state.talk_db);
+    }
     return out + "\nend\n";
 }
 
@@ -752,8 +786,9 @@ inline void append_db_or_inf(std::string& out, const std::optional<Tenths>& valu
 }  // namespace detail
 
 [[nodiscard]] inline std::string render_status(const Status& status) {
-    const bool v2 = status.version == 2;
-    std::string out = std::string("MONITOR v=") + (v2 ? "2" : "1") + " gen=" + std::to_string(status.gen) +
+    const bool v3 = status.version >= 3;
+    const bool v2 = status.version >= 2;
+    std::string out = std::string("MONITOR v=") + (v3 ? "3" : v2 ? "2" : "1") + " gen=" + std::to_string(status.gen) +
                       " seq=" + (status.seq ? std::to_string(*status.seq) : std::string("none")) +
                       " state=" + mode_name(status.mode) + " reason=\"" + status.reason +
                       "\" t_us=" + std::to_string(status.t_us) + "\nactive=" + status.active + "\ndim_db=";
@@ -800,6 +835,10 @@ inline void append_db_or_inf(std::string& out, const std::optional<Tenths>& valu
     detail::append_flags(out, status.solo);
     out += " mute=";
     detail::append_flags(out, status.out_mute);
+    if (v3) {
+        out += std::string("\ntalk on=") + (status.talk_on ? "1" : "0") + " in=" + std::to_string(status.talk_in) + " db=";
+        detail::append_db(out, status.talk_db);
+    }
     return out + "\nend\n";
 }
 
@@ -834,12 +873,13 @@ inline void append_db_or_inf(std::string& out, const std::optional<Tenths>& valu
             scan.quoted(kReasonMax, status.reason);
             scan.lit(" t_us=");
             scan.digits(1, 20, status.t_us);
-            if (!scan.done() || (version != 1 && version != 2)) return reason = detail::line_reason(at, "header"), std::nullopt;
+            if (!scan.done() || (version != 1 && version != 2 && version != 3)) return reason = detail::line_reason(at, "header"), std::nullopt;
             status.mode = static_cast<Mode>(mode);
             status.version = static_cast<unsigned>(version);
             ++at;
         }
-        const bool v2 = status.version == 2;
+        const bool v2 = status.version >= 2;
+        const bool v3 = status.version >= 3;
         {
             detail::Scan scan(next());
             scan.lit("active=");
@@ -1043,6 +1083,19 @@ inline void append_db_or_inf(std::string& out, const std::optional<Tenths>& valu
             if (!scan.done()) return reason = detail::line_reason(at, "solo"), std::nullopt;
             ++at;
         }
+        if (v3) {
+            detail::Scan scan(next());
+            std::uint64_t ch = 0;
+            scan.lit("talk on=");
+            scan.flag(status.talk_on);
+            scan.lit(" in=");
+            scan.digits(1, 2, ch);
+            scan.lit(" db=");
+            scan.db(status.talk_db, kTalkMinDb, kTalkMaxDb);
+            if (!scan.done() || ch >= kMaxDanteRx) return reason = detail::line_reason(at, "talk"), std::nullopt;
+            status.talk_in = static_cast<std::size_t>(ch);
+            ++at;
+        }
         if (next() != "end") return reason = detail::line_reason(at, "end"), std::nullopt;
         if (++at != lines.size()) return reason = "lines after end", std::nullopt;
         return status;
@@ -1058,7 +1111,8 @@ enum class Read { ok, absent, invalid };
 
 // The reading rule: no link followed, never blocking on a FIFO, a regular
 // file of at most `cap` bytes (cap + 1 are read to tell).
-[[nodiscard]] inline Read read_file(const std::string& path, std::size_t cap, std::string& text, std::string& reason) noexcept {
+[[nodiscard]] inline Read read_file(const std::string& path, std::size_t cap, std::string& text, std::string& reason,
+                                  timespec* out_mtime = nullptr) noexcept {
     try {
         const int descriptor = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         if (descriptor < 0) {
@@ -1071,6 +1125,13 @@ enum class Read { ok, absent, invalid };
             ::close(descriptor);
             reason = "not a regular file";
             return Read::invalid;
+        }
+        if (out_mtime != nullptr) {
+#ifdef __APPLE__
+            *out_mtime = info.st_mtimespec;
+#else
+            *out_mtime = info.st_mtim;
+#endif
         }
         text.assign(cap + 1, '\0');
         std::size_t total = 0;
@@ -1174,6 +1235,10 @@ struct Resolved {
     std::array<std::array<double, kMaxSources>, kMaxMonitorSets> src_gain{};
     std::vector<Tenths> src_trim;
     bool net{false};
+    // Version 3: talkback.
+    bool talk_on{false};
+    std::size_t talk_in{0};
+    Tenths talk_db{0};
     bool operator==(const Resolved&) const = default;
 };
 
@@ -1200,13 +1265,20 @@ struct Resolved {
     return topology.version == 2 && !topology.sources.empty();
 }
 
+[[nodiscard]] inline bool has_headphones(const MonitorTopology& topology) noexcept {
+    for (const MonitorTopology::Set& set : topology.sets) {
+        if (set.kind == MonitorTopology::Kind::headphones) return true;
+    }
+    return false;
+}
+
 // A state as version 2 against `topology` (MONITOR-FILES.md, "Versions 1 and
-// 2 side by side"): a version 2 state as it is; a version 1 state with sum=0
+// 2 side by side"): a version 2 or 3 state as it is; a version 1 state with sum=0
 // on every set line, follow=1 on the preset's headphones (0 elsewhere), one
 // src line per source of the preset at trim 0.0, and `usb` selected on every
 // set line at cue 0.0 when the preset has a source `usb`.
 [[nodiscard]] inline State as_v2(const MonitorTopology& topology, const State& state) {
-    if (state.version == 2) return state;
+    if (state.version >= 2) return state;
     State out = state;
     out.version = 2;
     for (SetState& set : out.sets) {
@@ -1300,13 +1372,19 @@ inline void resolve_sources(const MonitorTopology& topology, const State& state,
 
 }  // namespace detail
 
-[[nodiscard]] inline Resolved resolve(const MonitorTopology& topology, const State& state, const Limits& limits) {
+[[nodiscard]] inline Resolved resolve(const MonitorTopology& topology, const State& state, const Limits& limits,
+                                       const std::size_t rx_channels = kChannels) {
     Resolved out;
     out.active = effective_active(topology, state);
     out.dim_db = state.dim_db;
     out.subs = state.subs;
     out.solo = state.solo;
     out.out_mute = state.out_mute;
+    const bool has_hp = has_headphones(topology);
+    const std::size_t max_in = rx_channels > 0 ? std::min(rx_channels, kMaxDanteRx) - 1 : 0;
+    out.talk_in = std::min(state.has_talk ? state.talk_in : max_in, max_in);
+    out.talk_db = std::clamp(state.talk_db, kTalkMinDb, kTalkMaxDb);
+    out.talk_on = has_hp && state.talk_on && rx_channels > 0;
     out.gain.fill(1.0);
     out.scope.fill(npos);
     out.sets.resize(topology.sets.size());
@@ -1325,7 +1403,9 @@ inline void resolve_sources(const MonitorTopology& topology, const State& state,
             r.level = limits.reference(set.id);
         }
         r.total = std::min({r.level + r.trim, limits.max_db, 0});
-        if (r.dim) r.total += state.dim_db;
+        // Talkback dims speakers by dim_db without stacking on manual Dim; headphones are never dimmed.
+        const bool talk_dim = out.talk_on && set.kind == MonitorTopology::Kind::speakers;
+        if (r.dim || talk_dim) r.total += state.dim_db;
         const bool selected = set.kind == MonitorTopology::Kind::headphones || out.active == npos || out.active == s;
         r.playing = !r.mute && selected;
         // A speakers set that is not selected reads silence where the preset
@@ -1377,7 +1457,8 @@ inline void resolve_sources(const MonitorTopology& topology, const State& state,
                                                                     bool limits_changed, unsigned rate) noexcept {
     std::array<std::uint32_t, kChannels> ramps{};
     const bool global = limits_changed || before.active != after.active || before.dim_db != after.dim_db ||
-                        before.subs != after.subs || before.sets.size() != after.sets.size();
+                        before.subs != after.subs || before.sets.size() != after.sets.size() ||
+                        before.talk_on != after.talk_on;
     for (std::size_t n = 0; n < kChannels; ++n) {
         bool fast = global || before.scope[n] != after.scope[n] || before.solo[n] != after.solo[n] ||
                     before.out_mute[n] != after.out_mute[n];
@@ -1395,7 +1476,8 @@ inline void resolve_sources(const MonitorTopology& topology, const State& state,
 // The state the owner starts from when there is no valid state file (see the
 // header). `remembered` is the remembered copy, already validated.
 [[nodiscard]] inline State start_state(const MonitorTopology& topology, const Limits& limits,
-                                       const std::optional<State>& remembered) {
+                                       const std::optional<State>& remembered,
+                                       const std::size_t rx_channels = kChannels) {
     State state;
     if (remembered) {
         state = has_sources(topology) ? as_v2(topology, *remembered) : *remembered;
@@ -1415,6 +1497,18 @@ inline void resolve_sources(const MonitorTopology& topology, const State& state,
         }
     }
     state.solo.fill(false);
+    // Hot-mic safety: never start with talkback open, while preserving saved mic and trim.
+    state.talk_on = false;
+    const std::size_t max_in = rx_channels > 0 ? std::min(rx_channels, kMaxDanteRx) - 1 : 0;
+    if (remembered && remembered->has_talk) {
+        state.talk_in = std::min(remembered->talk_in, max_in);
+        state.talk_db = std::clamp(remembered->talk_db, kTalkMinDb, kTalkMaxDb);
+        state.has_talk = true;
+    } else {
+        state.talk_in = max_in;
+        state.talk_db = 0;
+        state.has_talk = has_headphones(topology);
+    }
     state.seq = 0;
     for (const MonitorTopology::Set& set : topology.sets) {
         SetState* line = nullptr;
@@ -1424,11 +1518,11 @@ inline void resolve_sources(const MonitorTopology& topology, const State& state,
         if (line == nullptr) {
             if (state.sets.size() >= kMaxSets) continue;
             SetState added{set.id, limits.start_level(), 0, false, false, "full"};
-            added.follow = state.version == 2 && set.kind == MonitorTopology::Kind::headphones;
+            added.follow = state.version >= 2 && set.kind == MonitorTopology::Kind::headphones;
             state.sets.push_back(std::move(added));
             line = &state.sets.back();
-            // Version 2: a set met for the first time has its first offered source selected.
-            const std::size_t first = state.version == 2 ? first_offered(topology, topology.set_index(set.id)) : npos;
+            // Version 2+: a set met for the first time has its first offered source selected.
+            const std::size_t first = state.version >= 2 ? first_offered(topology, topology.set_index(set.id)) : npos;
             if (first != npos) {
                 const std::string& id = topology.sources[first].id;
                 if (state.src_index(id) == npos && state.srcs.size() < kMaxSrcLines) state.srcs.push_back(SrcState{id, 0});
@@ -1459,8 +1553,17 @@ public:
     };
 
     // `gains` must have no other publisher. `rate` sets the ramp lengths.
-    MonitorControl(DspStage& stage, MonitorGains& gains, Paths paths, unsigned rate)
-        : stage_(stage), gains_(gains), paths_(std::move(paths)), rate_(rate), idle_(!stage.has_monitor()) {
+    MonitorControl(DspStage& stage, MonitorGains& gains, Paths paths, unsigned rate,
+                   TalkbackMix* talkback = nullptr, std::size_t rx_channels = kChannels,
+                   timespec process_started = {})
+        : stage_(stage),
+          gains_(gains),
+          talkback_(talkback),
+          paths_(std::move(paths)),
+          rate_(rate),
+          rx_channels_(rx_channels > 0 ? std::min(rx_channels, kMaxDanteRx) : kChannels),
+          process_started_(process_started),
+          idle_(!stage.has_monitor()) {
         published_.gain.fill(1.0);
         published_.ramp_frames.fill(1);
         idle_reason_ = stage.loaded() ? "the running preset has no monitor section" : "no DSP preset";
@@ -1490,8 +1593,16 @@ public:
         if (changed(paths_.state, state_watch_)) {
             status_dirty_ = true;
             std::string text;
-            const Read result = read_file(paths_.state, kStateCap, text, invalid);
-            if (result == Read::ok) valid = parse_state(text, invalid);
+            timespec state_mtime{};
+            const Read result = read_file(paths_.state, kStateCap, text, invalid, &state_mtime);
+            if (result == Read::ok) {
+                valid = parse_state(text, invalid);
+                if (valid && first_ && process_started_.tv_sec != 0 &&
+                    (state_mtime.tv_sec < process_started_.tv_sec ||
+                     (state_mtime.tv_sec == process_started_.tv_sec && state_mtime.tv_nsec < process_started_.tv_nsec))) {
+                    valid->talk_on = false;
+                }
+            }
             else if (result == Read::absent) invalid.clear();
             if (valid) invalid.clear();
             else if (!invalid.empty()) ++refused_;
@@ -1505,7 +1616,7 @@ public:
             reason_.clear();
             dirty = true;
         } else if (first_) {
-            current_ = start_state(stage_.monitor(), limits_, remembered());
+            current_ = start_state(stage_.monitor(), limits_, remembered(), rx_channels_);
             mode_ = Mode::start;
             reason_ = invalid.empty() ? std::string() : "state file refused: " + invalid;
             dirty = true;
@@ -1518,13 +1629,18 @@ public:
             }
         }
         first_ = false;
-        if (dirty) plan(resolve(stage_.monitor(), current_, limits_), limits_changed);
+        if (dirty) plan(resolve(stage_.monitor(), current_, limits_, rx_channels_), limits_changed);
         step(now_ns);
-        // The Dante sources went quiet: active until the stage has ramped them down.
+        // Dante sources went quiet: status `net` stays active for kNetHoldNs.
+        if (src_hold_until_ && now_ns >= *src_hold_until_) {
+            src_hold_until_.reset();
+            dante_src_active_.store(false, std::memory_order_release);
+            status_dirty_ = true;
+        }
+        // Any network user (Dante sources or Talkback) went quiet: loop stays on wide path for kNetHoldNs.
         if (net_hold_until_ && now_ns >= *net_hold_until_) {
             net_hold_until_.reset();
             net_active_.store(false, std::memory_order_release);
-            status_dirty_ = true;
         }
         write_status();
     }
@@ -1539,6 +1655,7 @@ public:
     // the owner's prime. Control thread only.
     [[nodiscard]] const SourceGains& source_gains() const noexcept { return src_published_; }
     [[nodiscard]] std::uint64_t source_publishes() const noexcept { return src_publishes_; }
+    [[nodiscard]] std::uint64_t talk_publishes() const noexcept { return talk_publishes_; }
 
     [[nodiscard]] bool idle() const noexcept { return idle_; }
     [[nodiscard]] Mode mode() const noexcept { return mode_; }
@@ -1594,6 +1711,22 @@ private:
         return parse_state(text, reason);
     }
 
+    void update_net_state(const bool dante_sources_on, const bool talk_on) {
+        if (dante_sources_on) {
+            src_hold_until_.reset();
+            if (!dante_src_active_.load(std::memory_order_relaxed)) status_dirty_ = true;
+            dante_src_active_.store(true, std::memory_order_release);
+        } else if (dante_src_active_.load(std::memory_order_relaxed) && !src_hold_until_) {
+            src_hold_until_ = now_ns_ + kNetHoldNs;
+        }
+        if (dante_sources_on || talk_on) {
+            net_hold_until_.reset();
+            net_active_.store(true, std::memory_order_release);
+        } else if (net_active_.load(std::memory_order_relaxed) && !net_hold_until_) {
+            net_hold_until_ = now_ns_ + kNetHoldNs;
+        }
+    }
+
     // The source gains of a resolution, to the stage when they changed: one
     // publish ramped over 10 ms (two pairs crossfading together never pass
     // the larger target), and on the first poll, before the loop exists, at
@@ -1618,13 +1751,45 @@ private:
         ++src_publishes_;
         src_have_ = true;
         src_published_ = targets;
-        if (next.net) {
-            net_hold_until_.reset();
-            if (!net_active_.load(std::memory_order_relaxed)) status_dirty_ = true;
-            net_active_.store(true, std::memory_order_release);
-        } else if (net_active_.load(std::memory_order_relaxed) && !net_hold_until_) {
-            net_hold_until_ = now_ns_ + kNetHoldNs;
+    }
+
+    void publish_talkback(const Resolved& next) {
+        if (talkback_ == nullptr || !stage_.has_sources()) return;
+        const MonitorTopology& topology = stage_.monitor();
+        TalkbackMix::Targets targets;
+        targets.mic_channel = next.talk_in;
+        const bool switching_mic = talk_have_ && (targets.mic_channel != talk_published_.mic_channel);
+        const bool toggling = !talk_have_ || (next.talk_on != talk_on_published_);
+        targets.ramp_frames =
+            (toggling || switching_mic) ? monitor_ramp_frames_fast(rate_) : monitor_ramp_frames_level(rate_);
+        const double gain = next.talk_on ? std::pow(10.0, static_cast<double>(next.talk_db) / 200.0) : 0.0;
+        for (const MonitorTopology::Out& o : topology.outs) {
+            const bool hp = std::any_of(o.sets.begin(), o.sets.end(), [&](const std::size_t s) {
+                return topology.sets[s].kind == MonitorTopology::Kind::headphones;
+            });
+            if (hp && o.index < kChannels) targets.gain[o.index] = gain;
         }
+        if (talk_have_ && targets.mic_channel == talk_published_.mic_channel && targets.gain == talk_published_.gain) {
+            talk_want_.reset();
+            return;
+        }
+        talk_want_ = targets;
+        talk_wanted_on_ = next.talk_on;
+        try_publish_talkback();
+    }
+
+    void try_publish_talkback() {
+        if (!talk_want_ || talkback_ == nullptr) return;
+        std::string reason;
+        if (!talkback_->publish(*talk_want_, reason)) {
+            if (reason != "previous update not yet taken") ++publish_refusals_;
+            return;
+        }
+        ++talk_publishes_;
+        talk_have_ = true;
+        talk_published_ = *talk_want_;
+        talk_on_published_ = talk_wanted_on_;
+        talk_want_.reset();
     }
 
     // A new resolution: the folds at once, and what to publish next.
@@ -1632,6 +1797,8 @@ private:
         // With the first step of a switch: the old set to `off`, the new one to its fold.
         for (std::size_t s = 0; s < next.sets.size(); ++s) stage_.set_fold(s, next.sets[s].engaged);
         publish_sources(next);
+        publish_talkback(next);
+        update_net_state(stage_.has_sources() && next.net, talkback_ != nullptr && stage_.has_sources() && next.talk_on);
         const bool switched = have_final_ && next.active != final_resolved_.active;
         const bool switching = switched || waiting_ || want_inter_;
         MonitorGains::Targets target;
@@ -1670,6 +1837,7 @@ private:
     }
 
     void step(std::int64_t now_ns) {
+        try_publish_talkback();
         if (waiting_ && !want_) {
             if (gains_.generation() >= waiting_for_) {
                 if (!taken_at_) taken_at_ = now_ns;
@@ -1707,9 +1875,11 @@ private:
 
     Status build_status() const {
         Status status;
-        // Version 2 for a stage with sources; byte for byte version 1 otherwise.
-        status.version = stage_.has_sources() ? 2 : 1;
-        status.net = net_active_.load(std::memory_order_relaxed);
+        const bool sources = stage_.has_sources();
+        const bool hp = stage_.has_monitor() && has_headphones(stage_.monitor());
+        // Version 3 when Talkback is attached and preset has a monitor 2 section with headphones; else 2 or 1.
+        status.version = (talkback_ != nullptr && sources && hp) ? 3 : (sources ? 2 : 1);
+        status.net = dante_src_active_.load(std::memory_order_relaxed);
         status.mode = idle_ ? Mode::idle : mode_;
         status.reason = quotable(idle_ ? idle_reason_ : reason_, kReasonMax);
         status.seq = seq_;
@@ -1722,6 +1892,9 @@ private:
         status.subs = current_.subs;
         status.solo = current_.solo;
         status.out_mute = current_.out_mute;
+        status.talk_on = r.talk_on;
+        status.talk_in = r.talk_in;
+        status.talk_db = r.talk_db;
         for (std::size_t s = 0; s < topology.sets.size() && s < kMaxSets; ++s) {
             const MonitorTopology::Set& set = topology.sets[s];
             const ResolvedSet& rs = r.sets[s];
@@ -1742,7 +1915,7 @@ private:
             line.sum_db = rs.sum_db;
             status.sets.push_back(std::move(line));
         }
-        if (status.version == 2) {
+        if (status.version >= 2 && sources) {
             for (std::size_t i = 0; i < topology.sources.size() && i < r.src_trim.size(); ++i) {
                 const MonitorTopology::Source& src = topology.sources[i];
                 StatusSrc line;
@@ -1816,8 +1989,11 @@ private:
 
     DspStage& stage_;
     MonitorGains& gains_;
+    TalkbackMix* talkback_{nullptr};
     Paths paths_;
     unsigned rate_;
+    std::size_t rx_channels_{kChannels};
+    timespec process_started_{};
     bool idle_;
     std::string idle_reason_;
     std::int64_t now_ns_{0};
@@ -1861,6 +2037,14 @@ private:
     SourceGains src_published_{};
     bool src_have_{false};
     std::uint64_t src_publishes_{0};
+    TalkbackMix::Targets talk_published_{};
+    std::optional<TalkbackMix::Targets> talk_want_;
+    bool talk_have_{false};
+    bool talk_on_published_{false};
+    bool talk_wanted_on_{false};
+    std::uint64_t talk_publishes_{0};
+    std::atomic<bool> dante_src_active_{false};
+    std::optional<std::int64_t> src_hold_until_;
     std::atomic<bool> net_active_{false};
     std::optional<std::int64_t> net_hold_until_;
 };

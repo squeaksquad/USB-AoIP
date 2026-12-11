@@ -494,7 +494,7 @@ cmd_build() {
   as_builder git -C "$build_dir/statime" reset --quiet --hard "$(pin statime_rev)"
 
   # Its headers, the bridge core and the input strips are the copies kept beside
-  # it, the files the accepted owner (22f73f2f, 2026-12-11) was built from: the
+  # it, the files the accepted owner (201667ed, 2026-12-11) was built from: the
   # development line (dante/owner, dsp-core) may move on without changing what
   # is installed.
   say "building the owner (the point-of-record source)"

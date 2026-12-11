@@ -89,7 +89,7 @@ same run (TLS, item 16, and the no-address retry, item 17, were not).
 10. The built artifacts run: Statime locks to the leader, the device appears
     in Dante Controller under `DEVICE_NAME` with its own device ID, the host
     sees the gadget with the derived serial. The binaries will not hash to
-    the development unit's (owner 22f73f2f since 2026-12-11, bb3cd6ca from 2026-11-20, c84e6a36 before; c6b012ae, e1952224): compare behaviour,
+    the development unit's (owner 201667ed since 2026-12-11, 22f73f2f earlier that day, bb3cd6ca from 2026-11-20, c84e6a36 before; c6b012ae, e1952224): compare behaviour,
     and record the new hashes from the manifest.
 11. Two units on one host at once: distinct serials, both usable.
 12. The web page as the dedicated `usb-aoip-web` user: it reads the journal
@@ -150,13 +150,16 @@ stack, never run on a Pi.
     applier's unit (`ProtectKernelModules=yes`) can run `modinfo` at all: a
     support bundle's `hashes.usb_f_uac2_error` says what it got.
 23. The owner the installer builds (2026-12-11, **VERIFIED on `audio-dev`**): `install.sh build` compiles
-    `dante/owner/point-of-record/` (now the accepted 22f73f2f's sources,
-    main.cpp cecf0fdd, with `bridge_core.cpp` and `input_strip.cpp`) with
-    one `-I`, where `build-owner-strips.sh` used two (`-I dante/owner -I
-    dsp-core/include`) and gave 22f73f2f. Verified both in a Debian trixie
-    aarch64 container (GCC 14.2) and directly on `audio-dev`'s own compiler
-    (2026-12-11): both produce `22f73f2fdc99cc5f0efe3fe6d8e03a19c0e0bb1c65c58376b79460eea74add67`
-    byte for byte, identical to the live installed owner.
+    `dante/owner/point-of-record/` (since the second promotion of 2026-12-11
+    the accepted 201667ed's sources, main.cpp bea0188c with its twelve
+    headers, `bridge_core.cpp` and `input_strip.cpp`) with one `-I`, where
+    the Pi build in `~/build-dante-tx-talkback` used two (`-I dante/owner
+    -I dsp-core/include`) and gave 201667ed. Copied alone to a scratch
+    directory on `audio-dev` and built there with its GCC 14.2.0 and the
+    installer's line: `201667ed6314a8588f4173bec25721832ffcc076868c926e02fa392daca97145`
+    byte for byte, identical to the installed owner. (22f73f2f's sources,
+    the point of record before, gave `22f73f2fdc99cc5f0efe3fe6d8e03a19c0e0bb1c65c58376b79460eea74add67`
+    the same way, in a Debian trixie aarch64 container and on `audio-dev`.)
 
 ## Acceptance
 
