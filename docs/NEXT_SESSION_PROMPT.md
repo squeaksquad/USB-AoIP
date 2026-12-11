@@ -128,12 +128,15 @@ mockup has nothing left unbuilt that this section knows of.
    device under the same name. FOUND 2026-12-11 19:31 UTC: at 96 kHz the 32-channel
    high-bandwidth gadget is NOT sound with the owner (an 8-frame gap early in every host
    open, the level 622-653 from open to open against the installed 667, one open in ten
-   with about 1,600 zero runs a second); the host-to-device stream alone is whole. Start
-   there: the handoff entry lists the untested causes and the three controls (16 channels
-   on the high-bandwidth modules at 96; 32 at 96 with `req_number` 8; ten opens at 48).
-   After it: 44.1 and 88.2, a preset, the service gadget and module installer with
-   rollback, the full battery. The far loop is eight wide: a 32-channel soak through
-   Dante judges eight channels.
+   with about 1,600 zero runs a second). The three controls (MEASURED 20:10 UTC) put it on
+   32 channels at 96: 32 at 48 is anchored (368 on ten opens), 16 channels on the
+   high-bandwidth modules at 96 read the installed 668, and `req_number` 8 anchors the
+   level at 680 but leaves impulses 8 frames early at the start and end of runs. Not
+   located. Start with the owner's diagnostics on that case (`--open-phase`,
+   `--impulse-trace`, `--gap-trace`) and the start-offset kernel instrument rebased on
+   the high-bandwidth modules. After it: 44.1 and 88.2, a preset, the service gadget and
+   module installer with rollback, the full battery. The far loop is eight wide: a
+   32-channel soak through Dante judges eight channels.
 
 ## Pickup — 2026-11-24: phase 3 and the idle-phase owner are ACCEPTED, folded into the tree and merged to `main` (history; the Pi's state in it is superseded by the 2026-12-11 section, its rules still hold).
 
