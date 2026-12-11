@@ -21,17 +21,28 @@
 // Every allocation of the test binary is counted, so a test can say that a
 // call made none (the audio thread's contract).
 std::atomic<std::uint64_t> allocations{0};
+// A pointer stored here escapes, so the compiler cannot elide the allocation.
+void* volatile allocation_escape = nullptr;
 
-void* operator new(const std::size_t size) {
+// GCC 15 inlines std::free into std::allocator::deallocate when these
+// replacements are visible and then flags -Wmismatched-new-delete; keeping
+// them out of line prevents that.
+#if defined(__GNUC__)
+#define NOINLINE __attribute__((noinline))
+#else
+#define NOINLINE
+#endif
+
+NOINLINE void* operator new(const std::size_t size) {
     allocations.fetch_add(1, std::memory_order_relaxed);
     if (void* const memory = std::malloc(size == 0 ? 1 : size)) return memory;
     throw std::bad_alloc();
 }
-void* operator new[](const std::size_t size) { return operator new(size); }
-void operator delete(void* const memory) noexcept { std::free(memory); }
-void operator delete[](void* const memory) noexcept { std::free(memory); }
-void operator delete(void* const memory, std::size_t) noexcept { std::free(memory); }
-void operator delete[](void* const memory, std::size_t) noexcept { std::free(memory); }
+NOINLINE void* operator new[](const std::size_t size) { return operator new(size); }
+NOINLINE void operator delete(void* const memory) noexcept { std::free(memory); }
+NOINLINE void operator delete[](void* const memory) noexcept { std::free(memory); }
+NOINLINE void operator delete(void* const memory, std::size_t) noexcept { std::free(memory); }
+NOINLINE void operator delete[](void* const memory, std::size_t) noexcept { std::free(memory); }
 
 namespace {
 
@@ -2696,6 +2707,7 @@ void test_sources_process_does_not_allocate() {
     }
     check(allocations.load() == before, "process(), set_source_gains(), snap_source_gains() and fade_in_domain() allocate nothing");
     std::vector<float> probe(16);
+    allocation_escape = probe.data();  // or an out-of-line new may be elided
     check(allocations.load() == before + 1, "the counter does see an allocation");
 }
 
