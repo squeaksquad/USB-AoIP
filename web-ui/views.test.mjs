@@ -125,7 +125,10 @@ test('Routing: the three kinds of crosspoint come from the preset model', () => 
   assert.equal(crosspoint(config, 15, 2).text, '-3.0');
   const html = routingView(state(config));
   assert.equal((html.match(/data-act="route-cell"/g) || []).length, 256);
-  assert.doesNotMatch(html, /Dante outputs|To the computer/, 'the network patches wait for the engine');
+  assert.doesNotMatch(html, /Dante outputs/, 'the network outputs wait for the engine');
+  assert.match(html, /To the computer \(USB return\)/, 'the USB return is patched in Routing');
+  assert.doesNotMatch(html, /reaches the computer unchanged/);
+  assert.match(html, /what the computer receives from the network is patched below/);
 });
 
 test('Bass management: no subwoofer, nothing to manage; with one, a row per source', () => {

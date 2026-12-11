@@ -2,7 +2,8 @@
 // the sixteen channels from the computer, rows the device's sixteen outputs.
 // Three kinds of crosspoint, as the preset model has them: a speaker's feed
 // (one per speaker), bass sent to a subwoofer (a level), and a headphone mix.
-import { esc, pad, pressed, numField, options, dbText } from './ui.mjs';
+import { esc, pad, pressed, numField, options, dbText, disabledAttr } from './ui.mjs';
+import { usbReturnOf, isIdentityReturn, USB_RETURN_CHANNELS } from './sources.mjs';
 
 /** What sits at (output row, computer column): {kind, on, text, level}. */
 export function crosspoint(config, row, col) {
@@ -64,5 +65,41 @@ export function routingView(S) {
       <span class="key x-feed">Speaker feed</span> <span class="key x-bass">bass to a subwoofer</span> <span class="key x-mix">headphone mix</span>. A number is that send's level in dB.</span></div></div>
     <div class="route-detail" id="route-detail">${detail(S)}</div>
     <div class="table-scroll dense"><table class="route-grid"><thead>${head}</thead><tbody>${body}</tbody></table></div>
-    <p class="muted">Where the outputs go on the network, and what the computer receives from it, is set in ${S.dante ? 'Dante Controller' : 'the network\'s own controller'}: what comes from the network reaches the computer unchanged.</p></section>`;
+    <p class="muted">Where the outputs go on the network is set in ${S.dante ? 'Dante Controller' : 'the network\'s own controller'}; what the computer receives from the network is patched below.</p></section>
+  ${usbReturnSection(S)}`;
+}
+
+/**
+ * To the computer (USB return): which Dante receive channel each of the
+ * computer's sixteen USB inputs records, as a crosspoint matrix. One column
+ * per Dante receive channel (16 or 32), one row per USB input; a row has at
+ * most one crosspoint on, a column may feed several rows. S.usbReturnEngine:
+ * whether the device takes a map now (null when not connected).
+ * S.danteRxProblem: why this preset's Dante width does not fit the device.
+ * S.deviceIo: the device's widths from health, or null.
+ */
+export function usbReturnSection(S) {
+  const c = S.config, map = usbReturnOf(c.io), width = c.io.danteRx;
+  const identity = isIdentityReturn(map), cols = Array.from({length: width}, (_, n) => n);
+  const split = col => (width > 16 && col === 16 ? ' class="bank-split"' : '');
+  const head = `<tr><th scope="col" class="corner">USB ↓ · Dante →</th>${cols.map(col => `<th scope="col"${split(col)}><span class="usb-ret-col">${col + 1}</span></th>`).join('')}</tr>`;
+  const body = Array.from({length: USB_RETURN_CHANNELS}, (_, row) => {
+    const v = map[row], patched = Number.isInteger(v) && v < width;
+    return `<tr><th scope="row" class="usb-ret-head"><span class="usb-ret-name">${pad(row)} USB ${row + 1}</span><span class="usb-ret-tag${patched ? '' : ' off'}">${patched ? `D${v + 1}` : 'Off'}</span></th>${cols.map(col => {
+      const on = patched && v === col;
+      return `<td${split(col)}><button type="button" class="x x-feed${on ? ' on' : ''}" data-act="usb-return-cell" data-v="${row},${col}" ${pressed(on)} aria-label="USB ${row + 1} from Dante ${col + 1}${on ? ', connected' : ', off'}">${on ? '●' : ''}</button></td>`;
+    }).join('')}</tr>`;
+  }).join('');
+  const device = S.deviceIo ? ` This device receives ${S.deviceIo.danteRx}.` : '';
+  const engine = S.usbReturnEngine === false
+    ? '<p class="banner warn usb-ret-engine" role="status"><strong>Warning:</strong> This device does not take a USB return map now (it needs the Dante engine with the selector, and Apply). The computer gets Dante 1–16 until it does; the map is kept in the preset.</p>' : '';
+  const problem = S.danteRxProblem ? `<p class="banner warn usb-ret-width" role="status"><strong>Warning:</strong> ${esc(S.danteRxProblem)}</p>` : '';
+  return `<section class="panel usb-ret-panel" aria-label="To the computer (USB return)">
+    <div class="row-head"><div><strong class="title">To the computer (USB return)</strong> <span class="muted">Columns are the Dante receive channels (1–${width}), rows the computer's sixteen USB inputs. Click a crosspoint to patch it, click it again to switch that input off. Changes play at once; no restart.</span></div>
+      <div class="toolbar"><label class="inline">Dante receive <select data-f="io.danteRx" aria-label="Dante receive channels of this preset">${options([['16', '16 channels'], ['32', '32 channels']], String(width))}</select></label>
+        <button type="button" data-act="usb-return-reset" ${disabledAttr(identity)} title="${identity ? 'USB 1–16 already carry Dante 1–16' : 'USB 1–16 carry Dante 1–16 again'}">Reset to 1–16</button></div></div>
+    <p class="muted usb-ret-note">Preset made for ${width} Dante receive channels.${device} Changes apply immediately to the device and persist across audio restarts.</p>
+    ${engine}${problem}
+    <div class="table-scroll dense"><table class="route-grid usb-ret-matrix${width > 16 ? ' wide' : ''}"><thead>${head}</thead><tbody>${body}</tbody></table></div>
+  </section>`;
 }

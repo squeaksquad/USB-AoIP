@@ -472,12 +472,23 @@ dialog::backdrop { background: rgba(5, 8, 9, .7); }
 
 /* Processor > Sources: a row per source of the preset. */
 .src-rows { display: flex; flex-direction: column; gap: 10px; }
-/* To the computer (USB return): sixteen rows, as many columns as fit. */
-.usb-ret-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(11.5rem, 1fr)); gap: 6px 14px; }
-.usb-ret-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.usb-ret-usb { min-width: 3.6em; font-variant-numeric: tabular-nums; }
-.usb-ret-arrow { color: var(--muted, inherit); }
-.usb-ret-row select { flex: 0 0 auto; width: auto; min-width: 6.5rem; height: 30px; min-height: 30px; line-height: 28px; font-size: 13px; }
+/* To the computer (USB return): a crosspoint matrix like Routing's, Dante
+   receive across (16 or 32), the computer's sixteen USB inputs down. The row
+   heads stay put when a phone scrolls the matrix sideways. */
+.usb-ret-matrix th[scope="col"] { color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; text-align: center; padding-bottom: 3px; }
+.usb-ret-matrix th[scope="row"], .usb-ret-matrix .corner { position: sticky; left: 0; z-index: 2; background: var(--panel); }
+.usb-ret-head { padding: 0 10px 0 4px; text-align: left; font-weight: 400; white-space: nowrap; }
+.usb-ret-name { display: inline-block; min-width: 4.6em; font-variant-numeric: tabular-nums; }
+.usb-ret-tag { display: inline-block; min-width: 3em; margin-left: 6px; padding: 1px 5px; border: 1px solid var(--line); border-radius: 4px; color: var(--feed); font-size: 11px; font-weight: 600; text-align: center; font-variant-numeric: tabular-nums; }
+.usb-ret-tag.off { color: var(--muted); font-weight: 400; }
+.usb-ret-matrix tbody tr:hover th { background: var(--raised); }
+.usb-ret-matrix tbody tr:hover td .x:not(.on) { border-color: var(--line-strong); }
+.usb-ret-matrix.wide .x, body.big .usb-ret-matrix.wide .x { min-width: 26px; width: 26px; height: 24px; min-height: 0; font-size: 11px; }
+.usb-ret-matrix.wide th[scope="col"] { min-width: 26px; font-size: 11px; }
+.usb-ret-matrix .bank-split { border-left: 1px solid var(--line-strong); padding-left: 4px; }
+body.big .usb-ret-matrix .x { min-height: 0; }
+.usb-ret-matrix .x[aria-pressed="true"] { outline: none; }
+.usb-ret-matrix .x:focus-visible { outline: 2px solid var(--text); outline-offset: -1px; }
 .usb-ret-note { margin: 4px 0 8px; }
 /* A source is one flat card (.src-card). Its children are ordered and broken
    into rows here: two on a desktop, three on a landscape phone or tablet, four
@@ -762,10 +773,8 @@ body.big .cr-cue { grid-template-columns: minmax(0, 1fr) 36px 76px 36px; }
   .set-row .toolbar { grid-column: 1 / -1; justify-content: flex-start; }
   .row-head.split { flex-wrap: wrap; }
   .src-budget-label { white-space: normal; }
-  .usb-ret-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px; }
-  .usb-ret-row { gap: 4px; }
-  .usb-ret-row select { flex: 1 1 auto; width: 100%; min-width: 0; padding: 0 20px 0 7px; background-position: right 6px center; }
-  .usb-ret-usb { min-width: 3.7em; font-size: 13px; white-space: nowrap; }
+  .usb-ret-head { padding-right: 6px; }
+  .usb-ret-name { min-width: 0; }
   .bars.wide { grid-template-columns: repeat(32, minmax(14px, 1fr)); gap: 3px; overflow-x: auto; padding-bottom: 4px; }
   .facts { grid-template-columns: minmax(0, 1fr); }
   .facts > div { grid-template-columns: 130px minmax(0, 1fr); }

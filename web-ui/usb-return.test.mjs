@@ -8,6 +8,7 @@ import { createConfig, parsePreset, validateConfig } from './model.mjs';
 import { countChanges, usbReturnChanges } from './changes.mjs';
 import { usbReturnEngine, deviceIo, deviceUsbReturn, requestUsbReturn, danteRxProblem, requestPreset } from './backend.mjs';
 import { sourcesView } from './view-sources.mjs';
+import { routingView } from './view-routing.mjs';
 import { compile, fileDevices } from '../dsp-compiler/compile.mjs';
 import { toYaml } from '../dsp-compiler/yaml.mjs';
 import { bridgeArtifact } from '../dsp-compiler/bridge-artifact.mjs';
@@ -121,34 +122,57 @@ test('backend: a preset request carries the map only when given', async () => {
   assert.deepEqual(bodies[1].usbReturn, identityReturn());
 });
 
-const view = (config, extra = {}) => sourcesView({config, connected: true, sourcesEngine: true, stripsEngine: true, openStrip: null, sourceChanges: null, ...extra});
+const base = {connected: true, sourcesEngine: true, stripsEngine: true, openStrip: null, sourceChanges: null, route: {row: null, col: null}};
+const view = (config, extra = {}) => routingView({config, ...base, ...extra});
+const sources = (config, extra = {}) => sourcesView({config, ...base, ...extra});
 function noInline(html, what) {
   assert.doesNotMatch(html, /\sstyle=/, `${what}: no inline style`);
   assert.doesNotMatch(html, /\son[a-z]+=/, `${what}: no inline handler`);
 }
+const section = html => html.slice(html.indexOf('class="panel usb-ret-panel"'));
+const cells = html => (section(html).match(/data-act="usb-return-cell"/g) || []).length;
 
-test('view: sixteen rows USB n ← Off / Dante 1..N, the width, Reset, no inline styles', () => {
+test('routing view: 16 x 32 matrix, one crosspoint per row, the bank split, Reset, no inline styles', () => {
   const c = wide(); setUsbReturn(c, 0, 31); setUsbReturn(c, 1, null);
   const html = view(c, {usbReturnEngine: true, deviceIo: {usb: 16, danteRx: 32, danteTx: 16}, danteRxProblem: ''});
   noInline(html, 'usb return');
-  assert.match(html, /To the computer \(USB return\)/);
-  assert.equal((html.match(/data-f="usb\.return"/g) || []).length, 16);
-  assert.match(html, /USB 1<\/span>[\s\S]*?<option value="31" selected>Dante 32<\/option>/);
-  assert.match(html, /data-i="1"[^>]*>[\s\S]*?<option value="" selected>Off<\/option>/);
-  assert.equal((html.match(/<option value="\d+"[^>]*>Dante \d+<\/option>/g) || []).length, 16 * 32);
-  assert.match(html, /data-f="io\.danteRx"[\s\S]*?<option value="32" selected>/);
-  assert.match(html, /data-act="usb-return-reset" (?!disabled)/);
+  const s = section(html);
+  assert.match(s, /To the computer \(USB return\)/);
+  assert.match(s, /class="route-grid usb-ret-matrix wide"/);
+  assert.match(s, /USB ↓ · Dante →/);
+  assert.equal(cells(html), 16 * 32);
+  assert.equal((s.match(/class="x x-feed on"/g) || []).length, 15, 'USB 2 is off');
+  assert.match(s, /data-v="0,31" aria-pressed="true" aria-label="USB 1 from Dante 32, connected">●/);
+  assert.match(s, /data-v="1,1" aria-pressed="false" aria-label="USB 2 from Dante 2, off">/);
+  assert.match(s, /USB 1<\/span><span class="usb-ret-tag">D32<\/span>/);
+  assert.match(s, /USB 2<\/span><span class="usb-ret-tag off">Off<\/span>/);
+  assert.equal((s.match(/class="bank-split"/g) || []).length, 17, 'header and sixteen rows split before Dante 17');
+  assert.match(s, /data-f="io\.danteRx"[\s\S]*?<option value="32" selected>/);
+  assert.match(s, /data-act="usb-return-reset" (?!disabled)/);
   assert.doesNotMatch(html, /usb-ret-engine|usb-ret-width/);
 });
 
-test('view: identity disables Reset; the engine and width warnings', () => {
-  const c = createConfig();
-  const html = view(c, {usbReturnEngine: false, deviceIo: null, danteRxProblem: 'Wide is made for 32 & more'});
+test('routing view: 16 wide identity disables Reset, no split; the engine and width warnings', () => {
+  const html = view(createConfig(), {usbReturnEngine: false, deviceIo: null, danteRxProblem: 'Wide is made for 32 & more'});
   noInline(html, 'usb return warnings');
-  assert.match(html, /data-act="usb-return-reset" disabled/);
-  assert.equal((html.match(/<option value="\d+"[^>]*>Dante \d+<\/option>/g) || []).length, 16 * 16);
-  assert.match(html, /class="banner warn usb-ret-engine"/);
-  assert.match(html, /class="banner warn usb-ret-width"[^>]*><strong>Warning:<\/strong> Wide is made for 32 &amp; more/);
+  const s = section(html);
+  assert.match(s, /class="route-grid usb-ret-matrix"/);
+  assert.equal(cells(html), 16 * 16);
+  assert.equal((s.match(/class="x x-feed on"/g) || []).length, 16);
+  assert.doesNotMatch(s, /bank-split/);
+  assert.match(s, /data-act="usb-return-reset" disabled/);
+  assert.match(s, /class="banner warn usb-ret-engine"/);
+  assert.match(s, /class="banner warn usb-ret-width"[^>]*><strong>Warning:<\/strong> Wide is made for 32 &amp; more/);
+});
+
+test('sources view: no USB return section; the Dante receive width and its warning stay', () => {
+  const c = wide();
+  const html = sources(c, {danteRxProblem: 'Too wide'});
+  noInline(html, 'sources');
+  assert.doesNotMatch(html, /usb-ret-panel|usb-return-cell|data-f="usb\.return"|To the computer/);
+  assert.match(html, /data-f="io\.danteRx"[\s\S]*?<option value="32" selected>/);
+  assert.match(html, /class="banner warn usb-ret-width"[^>]*><strong>Warning:<\/strong> Too wide/);
+  assert.doesNotMatch(sources(createConfig()), /usb-ret-width/);
 });
 
 test('compiler: the USB return changes nothing it emits', () => {

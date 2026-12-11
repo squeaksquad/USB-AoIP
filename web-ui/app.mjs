@@ -880,8 +880,11 @@ function render() {
   const sameTab = view.dataset.tab === tab;
   const anchorEl = sameTab ? view.querySelector('[data-strip-editor]') : null;
   const anchorTop = anchorEl ? anchorEl.getBoundingClientRect().top : null;
+  // Wide matrices scroll sideways on a phone: keep each one where it was.
+  const sideways = sameTab ? [...view.querySelectorAll('.table-scroll')].map(el => el.scrollLeft) : [];
   if (tab === 'control') renderControl();
   else { view.dataset.tab = tab; view.innerHTML = tab === 'status' ? statusView(S) : tab === 'system' ? systemView(S) : processorView(S); }
+  if (sideways.some(x => x > 0)) view.querySelectorAll('.table-scroll').forEach((el, n) => { if (sideways[n]) el.scrollLeft = sideways[n]; });
   // The EQ editor opens over the page, large, as a pop-up.
   const eqDialog = $('#eq-dialog');
   const wasEqOpen = eqDialog.open;
@@ -2230,6 +2233,7 @@ function act(name, v, i) {
     case 'src-add': edit(d => { addSource(d, {from: v === 'dante' ? 'dante' : 'usb', layout: '2.0'}); }); return;
     case 'src-remove': if (openStrip === v) openStrip = null; edit(d => removeSource(d, v)); return;
     case 'usb-return-reset': edit(d => resetUsbReturn(d)); return;
+    case 'usb-return-cell': { const [row, col] = v.split(',').map(Number); const current = usbReturnOf(c.io)[row]; edit(d => setUsbReturn(d, row, current === col ? null : col)); return; }
     case 'src-offer': { const [id, busId] = v.split(','); edit(d => { const s = d.sources.find(x => x.id === id); return setSourceOffered(d, id, busId, !(s.offered === null || s.offered.includes(busId))); }); return; }
     case 'src-offer-all': edit(d => { d.sources.find(s => s.id === v).offered = null; }); return;
     case 'src-level-step': { const [id, direction] = v.split(','); const s = c.sources.find(x => x.id === id); if (s) setField('src.levelDb', id, String(Math.max(SOURCE_LIMITS.levelDb[0], Math.min(SOURCE_LIMITS.levelDb[1], Math.round((s.levelDb + Number(direction) * 0.5) * 10) / 10)))); return; }
