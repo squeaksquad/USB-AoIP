@@ -516,10 +516,10 @@ void test_print_strips_bank_b_and_bit_exact_bypass() {
     auto rebyp = usb16x16::DspStage::load(art_byp, 48000);
     check(dsp->print_strips().publish_params({rebyp.strip_params()[0]}, reason), "print bank re-bypass");
     for (int b = 0; b < 10; ++b) {
-        block = block_orig;
+        std::copy(block_orig.begin(), block_orig.end(), block.begin());
         dsp->process_print(block.data(), 16, 48);
     }
-    block = block_orig;
+    std::copy(block_orig.begin(), block_orig.end(), block.begin());
     check(!dsp->process_print(block.data(), 16, 48), "after 10 ms fade-out Bank B returns to hard bypass");
     check(block == block_orig, "after fade-out Bank B leaves buffer bit-exact");
 }
