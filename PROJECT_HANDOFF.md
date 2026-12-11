@@ -19165,3 +19165,14 @@ in `docs/NEXT_SESSION_PROMPT.md` (2026-11-24 section). Not in
 - After the restart: `MONITOR following ... mark="usb16x16 talkback v1"`, `monitor.status` is `v=3` with `talk on=0 in=31 db=0.0`; `DANTETX first state=default map=0..15 playback=16`, `dante-tx.status` reads `usb16x16 dante-tx v1`; the preset "Immersive with UDH" loaded (shape ba81cf72); health says `control.danteTx.available` and `control.monitor.talkback` true. Inferno config and `owner.conf` untouched: TX is 16 wide until `install/dev-unit/install-dante-tx32.sh` is run.
 - Owed before ACCEPTED (an owner build is an audio-path change): four loaded 800-impulse runs and the ten-minute sixteen-channel soak at 48, the page checks `install-access.sh` prints, talkback and the TX matrix by ear and in Dante Controller, then TX 32 by `install-dante-tx32.sh`.
 - Rollback: stop `usb16x16-dante`, copy the two `*.pre-tx-talkback` files back, start it; then `install-access.sh rollback`. That order (owner first) is untested.
+
+**MEASURED 2026-12-11 13:19-13:53 UTC (session, 48 kHz battery on owner `201667ed` as installed above, 32 frames, far loop eight wide): PASS on every check, same figures as 22f73f2f (368 / `daw_timeline` 520). Acceptance is the operator's word; talkback and the TX matrix by ear, and TX 32, are still owed.**
+
+- Direct (owner.conf set to `METERS=1` for the runs, the preset form kept as `owner.conf.battery-keep` and put back after; start check `ok`):
+  - `txtalk48-direct-noise-ch2-32f-20261211T131908Z`: zeros 0.0%, zero runs of 4 or more: 0.
+  - `txtalk48-direct-r{1..4}-roundtrip-32f-20261211T{131949,132324,132659,133034}Z` (`USB16X16_OTHER_LOAD=0.1`): all four 368 x800, spread 0, score 1.000, `daw_timeline` 520 (10.833 ms, `io_offset` 152 steady), discontinuities 0 / 0, endpoint lines +0 / +0 / +0.
+  - `txtalk48-direct-soak-600s-32f-20261211T133409Z` (`USB16X16_LOOP_CHANNELS=8`, all 16 loaded): PASS, longest zero run 1, peak 0.1000, discontinuities 0 / 0, endpoint lines +0 / +0 / +0.
+- Preset "Immersive with UDH" (restored, shape ba81cf72, start check `ok` rate 6012):
+  - `txtalk48-udh-noise-ch2-32f-20261211T134514Z`: zero runs 0.
+  - `txtalk48-udh-r{1,2}-roundtrip-32f-20261211T{134554,134929}Z`: both 368 x800, spread 0, score 1.000, `daw_timeline` 520, discontinuities 0 / 0.
+  - The wrapper printed `xrun lines +1 / +3 / +4` on these three: not xruns. `measure-candidate.sh` counts lines matching `xrun|underrun`, and with a Dante source in the preset the owner prints a `NETRING ... net_ring_underruns=0 net_ring_overruns=0 net_ring_late=0` line once a minute; every one read 0. The count is the number of minutes. The grep wants narrowing (not done here).
