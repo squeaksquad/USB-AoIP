@@ -143,10 +143,17 @@ mockup has nothing left unbuilt that this section knows of.
    the depths' sum plus 220.4 on every open, the first prime is anchored (sum 436), and
    1 to 3 s into each open the host's outgoing stream is interrupted: the lead loses 24
    frames and the level steps 8, or the direction starves and primes a second time at
-   an unchosen depth (5 opens of 11). Next: find what interrupts the stream (the gadget's
-   OUT request lengths across that second, the owner's gap and prime traces, an open with
-   the pitches left at nominal); `hb16` at 96 and 32 / 48 tied were not run, so 48 kHz
-   is still not re-measured on the 2 x 672 module. After it: 44.1 and 88.2, a preset, the service gadget and
+   an unchosen depth (5 opens of 11). FOUND 22:05 UTC with `--flow-trace` (owner
+   diagnostic, candidate f1cc589d): the fault is two things. The host's outgoing stream
+   stalls two microframes once, 0.7-1.7 s into each open, with the pitches at nominal
+   too (not located: the Mac or the gadget). And the owner's `starved` rule
+   (`depth < capture.period + kResyncMargin` on one empty wake, `service_tx`) takes that
+   wake for a stopped host whenever the lead before the commit is under 112 at 96 kHz,
+   which it is after an ordinary prime: idle, capture restart, a second prime, and the
+   level off 630. The installed 16-channel set has that geometry at 96 too. Next: (a) the
+   `starved` rule not firing on one empty wake, behind an option, then 32 / 96 again;
+   (b) locate the stall (OUT request lengths as root, or a Linux host); (c) `hb16` at 96
+   and 32 / 48 tied, not run, so 48 kHz is still not re-measured on 2 x 672. After it: 44.1 and 88.2, a preset, the service gadget and
    module installer with rollback, the full battery. The far loop is eight wide: a
    32-channel soak through Dante judges eight channels.
 

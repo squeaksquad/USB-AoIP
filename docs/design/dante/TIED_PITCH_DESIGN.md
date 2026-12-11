@@ -144,3 +144,8 @@ What the tied run did show:
   pitch back to nominal when the host starts it, and tied, the wanted value
   need not change across that, so the steward is told to write both controls
   again whenever a direction starts to flow (`pitch_epoch`).
+
+Later the same day (handoff, FOUND 22:05-22:20 UTC): the interruption is a
+two-microframe stall of the host's outgoing stream, there with the pitches at
+nominal too, and the second prime is the owner's `starved` rule firing on the
+one empty wake it makes. Neither is the servo's.
