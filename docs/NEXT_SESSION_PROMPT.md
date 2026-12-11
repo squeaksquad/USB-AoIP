@@ -150,10 +150,16 @@ mockup has nothing left unbuilt that this section knows of.
    (`depth < capture.period + kResyncMargin` on one empty wake, `service_tx`) takes that
    wake for a stopped host whenever the lead before the commit is under 112 at 96 kHz,
    which it is after an ordinary prime: idle, capture restart, a second prime, and the
-   level off 630. The installed 16-channel set has that geometry at 96 too. Next: (a) the
-   `starved` rule not firing on one empty wake, behind an option, then 32 / 96 again;
-   (b) locate the stall (OUT request lengths as root, or a Linux host); (c) `hb16` at 96
-   and 32 / 48 tied, not run, so 48 kHz is still not re-measured on 2 x 672. After it: 44.1 and 88.2, a preset, the service gadget and
+   level off 630. The installed 16-channel set has that geometry at 96 too. IMPLEMENTED
+   and MEASURED 23:26 UTC: `--starve-floor N` (`starve.hpp`; stopped only under N frames
+   of lead, else the next wait ends when the lead reaches N; candidate eba27765). With
+   `--tie-pitch --starve-floor 41` at 32 / 96: ten opens, ten primes, 632 on nine and 728
+   on one, 800 loaded impulses 632 x798. Still open: (a) the stall itself (first impulses
+   8 low in seven opens of ten; locate it with the OUT request lengths as root, or a
+   Linux host); (b) one open in ten a gadget period late (728), the prime's; (c) `hb16`
+   at 96 and 32 / 48 with these options, not run, so 48 kHz is still not re-measured on
+   2 x 672; (d) the option without `--tie-pitch`, to say which of the two is needed.
+   After it: 44.1 and 88.2, a preset, the service gadget and
    module installer with rollback, the full battery. The far loop is eight wide: a
    32-channel soak through Dante judges eight channels.
 

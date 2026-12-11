@@ -132,6 +132,21 @@
 // neither does. Each depth rests at its target plus half of (sum - target
 // sum). docs/design/dante/TIED_PITCH_DESIGN.md.
 //
+// With --starve-floor N (experiment, off by default) a flowing host that sends
+// nothing on a wake counts as stopped only when the Inferno playback depth is
+// under N frames, not under one gadget period plus the resync margin. At 96
+// kHz the depth before a commit is about 70 after an ordinary prime against
+// 96 + 16 = 112, so one block a little late went idle and the open primed a
+// second time at a depth nobody chose (handoff, FOUND 2026-12-11 22:05-22:20
+// UTC: the host's two-microframe stall 1 s into each open, the block 233 us
+// after the empty wake). At N or over the direction stays in flow, the wake
+// counts toward kIdleWakes as before, and the next wait for the gadget capture
+// ends when the Dante clock has brought the depth down to N (at least 50 us,
+// at most the 1 ms tick; starve.hpp), so a late block is committed as usual
+// and a stopped host is still caught before the transmit thread's read-ahead
+// runs out. Under N it is today's path (idle, the capture drain). Only that
+// one wait is shortened; every other wait is the tick.
+//
 // With --impulse-trace (diagnostic, off by default) the loop finds impulse
 // onsets on channel 1 (above a quarter of half scale, as the host-driver
 // spike sends them) in both directions: each one the host sends, with its
@@ -210,8 +225,8 @@
 //       -o usb16x16-dante-owner main.cpp ../../phase4-bridge/src/bridge_core.cpp -lasound -lpthread
 // (one line)
 // (the headers beside it; servo_test.cpp, dsp_path_test.cpp, dsp_live_test.cpp,
-// meter_tap_test.cpp, monitor_ctl_test.cpp, net_mix_test.cpp, rate_check_test.cpp, chan_holes_test.cpp and
-// usb_return_test.cpp are their
+// meter_tap_test.cpp, monitor_ctl_test.cpp, net_mix_test.cpp, rate_check_test.cpp, chan_holes_test.cpp,
+// starve_test.cpp and usb_return_test.cpp are their
 // tests and build anywhere; monitor_sim.cpp runs the monitor control and the stage without ALSA)
 
 #include <alsa/asoundlib.h>
@@ -228,6 +243,7 @@
 #include "rate_check.hpp"
 #include "seq_check.hpp"
 #include "servo.hpp"
+#include "starve.hpp"
 
 #include <dirent.h>
 #include <poll.h>
@@ -384,6 +400,8 @@ struct Options {
     long idle_phase_us{-1};
     // Experiment (2026-12-11): one PitchPi on both pitch controls (TIED_PITCH_DESIGN.md).
     bool tie_pitch{false};
+    // Experiment (2026-12-11): an empty wake is starved only under this Inferno depth (starve.hpp). 0 is off.
+    long starve_floor{0};
     // Touch this many kilobytes of the loop thread's stack before it turns real-time, so the
     // loop never grows its stack (a page fault that can sleep). Experiment of 2026-10-13; on by
     // default (64 KiB) since 2026-12-10, the optimization plan's phase 4. 0 is off.
@@ -409,7 +427,7 @@ struct Options {
                "                     [--dante-tx-file PATH] [--dante-tx-status PATH] [--no-dante-tx]\n"
                "                     [--dante-rx-channels 16] [--dante-tx-channels 16]\n"
                "                     [--gap-trace MICROSECONDS] [--event-trace] [--seq-check N] [--chan-holes N] [--open-phase] [--impulse-trace] [--prime-drop D]\n"
-               "                     [--flow-trace] [--capture-drain] [--tie-pitch]\n"
+               "                     [--flow-trace] [--capture-drain] [--tie-pitch] [--starve-floor FRAMES]\n"
                "                     [--stack-prefault KILOBYTES]\n"
                "                     [--no-mlock] [--no-rt]\n"
                "  --no-usb    network half only: silence out, capture discarded, the gadget never opened\n"
@@ -475,6 +493,9 @@ struct Options {
                "                host's blocks last arrived on, whatever the wakes in between spent working\n"
                "  --tie-pitch   experiment: one servo drives Capture Pitch and Playback Pitch to the same value,\n"
                "                so the sum of the two depths stays where the primes left it\n"
+               "  --starve-floor  experiment: a host that sends nothing counts as stopped only under this Inferno\n"
+               "                depth (32..1024 frames; 0 or absent: under one gadget period + 16); over it the next\n"
+               "                wait ends when the clock brings the depth down to it\n"
                "  --stack-prefault   touch this much of the loop's stack (KiB) before it turns real-time;\n"
                "                     default 64, 0 is off\n"
                "  --no-mlock, --no-rt   for an unprivileged trial only\n",
@@ -545,6 +566,13 @@ Options parse_options(int argc, char** argv) {
         else if (a == "--idle-phase") {
             o.idle_phase_us = static_cast<long>(parse_number(v, "--idle-phase"));
             if (o.idle_phase_us > 999) usage();
+        }
+        else if (a == "--starve-floor") {
+            o.starve_floor = static_cast<long>(parse_number(v, "--starve-floor"));
+            if (o.starve_floor != 0 && (o.starve_floor < usb16x16::owner::kStarveFloorMin ||
+                                        o.starve_floor > usb16x16::owner::kStarveFloorMax)) {
+                usage("--starve-floor must be 0 (off) or 32 to 1024");
+            }
         }
         else if (a == "--gap-trace") o.gap_trace_us = static_cast<unsigned>(parse_number(v, "--gap-trace"));
         else if (a == "--stack-prefault") o.stack_prefault_kb = static_cast<unsigned>(parse_number(v, "--stack-prefault"));
@@ -724,11 +752,15 @@ enum class FlowKind : int {
     pull_late,          // a pull more than 1.5 periods after the last
     pull_early,         // a pull less than 0.5 periods after the last
     pull_big,           // a pull of more than 1.5 periods
+    // Out, appended so the names above keep their values.
+    wait_short,         // --starve-floor: an empty wake over the floor, the direction stays in flow
 };
 constexpr const char* kFlowKindNames[] = {
     "armed", "prime", "reprime_resync", "reprime_low", "reprime_high", "idle_starved", "idle_wakes", "idle_fault",
     "idle_detach", "block_frames", "block_late", "block_early", "flowing", "stop_idle", "stop_slack", "stop_fault",
-    "stop_detach", "pull_late", "pull_early", "pull_big"};
+    "stop_detach", "pull_late", "pull_early", "pull_big", "wait_short"};
+static_assert(std::size(kFlowKindNames) == static_cast<std::size_t>(FlowKind::wait_short) + 1,
+              "every FlowKind has a name");
 struct FlowEntry {
     std::atomic<std::int64_t> kind{0};
     std::atomic<std::int64_t> at_ns{0};        // the wake's loop time (now_ns)
@@ -2116,6 +2148,13 @@ struct UsbHalf {
     long prime_drop{-1};
     // --capture-drain: the capture PCM is restarted when the outgoing direction goes idle.
     bool capture_drain{false};
+    // --starve-floor: the floor (0 off), the owner's rate, this wake's loop time (set in service()
+    // only when on), and the end of the next wait for the gadget capture after a ride-through
+    // (0: the tick). The loop takes the deadline at each wait, so it shortens that one wait only.
+    std::int64_t starve_floor{0};
+    unsigned starve_rate{48000};
+    std::int64_t starve_now{0};
+    std::int64_t tx_wait_deadline{0};
     // PRIMETRACE: the wakes from the first block to the prime (us, frames, depth, clock, IN taken).
     int trace_n{0};
     std::int64_t trace_t0{0}, trace_c0{0}, trace_k0{0};
@@ -2713,8 +2752,14 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
         // depth a wake higher): it counts as stopped now, so the lead is kept
         // up with silence from this wake on. Waiting out kIdleWakes here let
         // the clock pass the pointer on every wake, 98 resyncs in 100 ms.
-        const bool starved = usb.tx == TxState::flow &&
-                             depth < static_cast<std::int64_t>(handles.capture.period + kResyncMargin);
+        // --starve-floor: in flow, the depth against the floor decides instead (starve.hpp).
+        const bool floor_rule = usb.starve_floor != 0 && usb.tx == TxState::flow;
+        const usb16x16::owner::StarveDecision floor_decision =
+            floor_rule ? usb16x16::owner::starve_decide(depth, usb.starve_floor, usb.starve_rate, kTickNs)
+                       : usb16x16::owner::StarveDecision{};
+        const bool starved = floor_rule ? floor_decision.starved
+                                        : usb.tx == TxState::flow &&
+                                              depth < static_cast<std::int64_t>(handles.capture.period + kResyncMargin);
         if (starved || (usb.tx != TxState::idle && ++usb.tx_idle_wakes >= kIdleWakes)) {
             if (usb.flow_trace) {
                 flow_out(usb, t, starved ? FlowKind::idle_starved : FlowKind::idle_wakes, 0, depth,
@@ -2729,6 +2774,10 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
                 if (rc == 0) rc = snd_pcm_start(handles.capture.handle);
                 if (rc < 0) detach_usb(usb, rc, t);
             }
+        } else if (floor_rule) {
+            // Still in flow: look again no later than the clock takes the depth to the floor.
+            usb.tx_wait_deadline = usb.starve_now + floor_decision.timeout_ns;
+            if (usb.flow_trace) flow_out(usb, t, FlowKind::wait_short, 0, depth, flow_since(usb, usb.flow_out_block));
         }
         return true;
     }
@@ -3102,6 +3151,7 @@ void run_servos(UsbHalf& usb, const Options& o, std::int64_t now, Telemetry& t) 
 bool service(NetHalf& net, UsbHalf& usb, UsbHandles& handles, const Options& o, std::int64_t now, Telemetry& t,
              std::int64_t* marks) noexcept {
     if (usb.flow_trace) usb.flow_now = now;
+    if (usb.starve_floor != 0) usb.starve_now = now;
     // The gadget arrives and leaves through the owner word.
     const bool loop_owns = t.usb_owner.load(std::memory_order_acquire) == static_cast<int>(UsbOwner::loop);
     if (loop_owns && !usb.attached) {
@@ -3265,9 +3315,11 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, on_signal);
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
 
+    char starve_floor_text[32] = "";
+    if (options.starve_floor != 0) std::snprintf(starve_floor_text, sizeof starve_floor_text, " starve_floor=%ld", options.starve_floor);
     std::printf("START usb16x16-dante-owner mode=%s pcm=%s rate=%u period=%lu buffer=%lu tx_lead=%lu guard=%lu priority=%d "
                 "mlock=%d rt=%d seconds=%u usb=%s usb_period=%lu usb_buffer=%lu rx_queue=%lu rx_slack=%lu kp=%g ki=%g "
-                "seed_ppm=%g seed_from_file=%d prime_drop=%ld capture_drain=%d idle_phase_us=%ld%s%s%s\n",
+                "seed_ppm=%g seed_from_file=%d prime_drop=%ld capture_drain=%d idle_phase_us=%ld%s%s%s%s\n",
                 options.no_usb ? "no-usb" : "usb", options.pcm.c_str(), options.rate, static_cast<unsigned long>(options.period),
                 static_cast<unsigned long>(options.buffer), static_cast<unsigned long>(options.tx_lead),
                 static_cast<unsigned long>(options.guard), options.priority, options.mlock ? 1 : 0,
@@ -3281,7 +3333,9 @@ int main(int argc, char** argv) {
                 // Likewise the tied pitch, only when it is on.
                 options.tie_pitch ? " tie_pitch=1" : "",
                 // And the flow trace.
-                options.flow_trace ? " flow_trace=1" : "");
+                options.flow_trace ? " flow_trace=1" : "",
+                // And the starve floor.
+                starve_floor_text);
 
     // 0. The preset, before anything is opened: an owner asked for DSP that ran
     // without it would be measured as if it had filtered.
@@ -3339,6 +3393,8 @@ int main(int argc, char** argv) {
     usb.flow_rate = options.rate;
     usb.prime_drop = options.prime_drop;
     usb.capture_drain = options.capture_drain;
+    usb.starve_floor = options.starve_floor;
+    usb.starve_rate = options.rate;
     TelemetryContext telemetry_context{&telemetry, options.log_every, options.no_usb, options.event_trace,
                                        options.flow_trace};
     StewardContext steward_context{&options, &telemetry, &handles};
@@ -3536,9 +3592,17 @@ int main(int argc, char** argv) {
         int woke = 0;
         const std::int64_t wait_began = tracing ? now_ns() : 0;
         std::int64_t now = 0;
+        // --starve-floor: set by the last wake only if it rode through an empty wake; taken here,
+        // so only the wait that follows it is shortened.
+        const std::int64_t wait_deadline = usb.tx_wait_deadline;
+        usb.tx_wait_deadline = 0;
         // While a host is sending, its frames time the loop; otherwise a 1 ms grid does.
         if (usb.attached && usb.tx != TxState::idle && usb.tx_holdoff == 0) {
             timespec timeout{0, static_cast<long>(kTickNs)};
+            if (wait_deadline != 0) {
+                // Measured from the wake the depth was found on, so the service's own time is in it.
+                timeout.tv_nsec = static_cast<long>(std::clamp<std::int64_t>(wait_deadline - now_ns(), 0, kTickNs));
+            }
             woke = ppoll(handles.capture_poll, static_cast<nfds_t>(handles.capture_poll_count), &timeout, nullptr) > 0 ? 1 : 2;
             const std::int64_t returned = now_ns();
             if (woke == 1) block_wake = returned;
