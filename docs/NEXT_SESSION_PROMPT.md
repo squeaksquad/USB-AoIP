@@ -98,7 +98,7 @@ mockup has nothing left unbuilt that this section knows of.
 4. 44.1 and 88.2 kHz are not measured with this owner.
 5. The from-scratch installer has still not run on hardware: `docs/install/TO-VERIFY.md`.
 6. USB 32 x 32, asked on 2026-12-11: the arithmetic is checked against the 6.18.34 source
-   (handoff, FOUND 2026-12-11, "USB 32 x 32"), nothing built. At 44.1 / 48 kHz 32 channels
+   (handoff, FOUND 2026-12-11, "USB 32 x 32"). At 44.1 / 48 kHz 32 channels
    of 24-bit fit the high-speed packet at 125 us (7 x 96 = 672 bytes), but the installed
    `f_uac2` refuses a mask over 27 channels and names only 16, so it needs a module patch
    first (mask `0xFFFFFFFF`, 32 name strings). At 88.2 / 96 they do not fit (1152 / 1248
@@ -106,14 +106,15 @@ mockup has nothing left unbuilt that this section knows of.
    isochronous; `dwc2` has it in code, unproven here, and whether the core runs descriptor
    DMA (which refuses it on OUT) is not checked: `hw_params` in debugfs, as root. Never list
    a 2x rate on a wide gadget with the automatic interval: the kernel writes `bInterval = 0`.
-   Built the same day, never run (handoff, IMPLEMENTED 2026-12-11, `history/experiments/usb32/`):
-   candidate usb_f_uac2 26735a99 (control build reproduces the installed pair, u_audio
-   unchanged) and `setup-usb-aoip-32 start|rollback|status`, staged on the Pi in
-   `~/usb-16x16-work/gadget-channels32/`. Next: run it (`sudo`, with `usb16x16-dante`
-   stopped), read the device on the Mac as `USB-AoIP 32` (32 in / 32 out, names 1-32,
-   672-byte packets), loop it with a 32-channel `alsaloop`, noise probe at 32 frames,
-   `rollback`. After it: an owner USB half wider than 16 (`kChannels`), the full battery, and
-   the 2x decision (high-bandwidth patch or a narrower device there).
+   Built and run the same day (handoff, IMPLEMENTED and MEASURED 2026-12-11;
+   `history/experiments/usb32/`): candidate usb_f_uac2 26735a99 and
+   `setup-usb-aoip-32 start|rollback|status` (on the Pi also root-owned in
+   `/usr/local/sbin` with a NOPASSWD rule, so a session runs it). At 48 kHz the Mac
+   sees `USB-AoIP 32` 32 x 32 with names 1-32; through a 32-channel `alsaloop` channels
+   1 and 32 read 978 x100 at 32 frames and the noise probe has no zeros. Rolled back.
+   Next: an owner USB half wider than 16 (`kChannels`), the harness's 16-wide soak and
+   bitexact paths, a service gadget with its installer, the full battery, and the 2x
+   decision (high-bandwidth patch or a narrower device there).
 
 ## Pickup — 2026-11-24: phase 3 and the idle-phase owner are ACCEPTED, folded into the tree and merged to `main` (history; the Pi's state in it is superseded by the 2026-12-11 section, its rules still hold).
 
