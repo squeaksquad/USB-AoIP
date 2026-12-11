@@ -19196,3 +19196,5 @@ in `docs/NEXT_SESSION_PROMPT.md` (2026-11-24 section). Not in
 - Direct: `tx32-48-direct-soak-600s-32f-20261211T161502Z` (`USB16X16_LOOP_CHANNELS=8`, all 16 loaded): PASS, longest zero run 1, peak 0.1000, discontinuities 0 / 0, endpoint lines +0 / +0 / +0. (`tx32-48-direct-soak-600s-32f-20261211T152904Z-api` is the soak killed at its start, no result.)
 - Left running: the preset form of owner.conf restored, "Immersive with UDH", start check `ok` rate 6012 at 16:26 UTC.
 - Not measured: 96 kHz with this owner; `install-dante-tx32.sh` refuses at 96, and a rate move to 96 with TX 32 is untried.
+
+**ACCEPTED 2026-12-11 (operator's word, after the 48 kHz batteries above at TX 16 and TX 32 and their own check of talkback and the Dante outputs matrix): owner `201667ed` with runner `e7e9fcb6`, access bundle web 1.16.0 (`7b0e548d`) / applier 1.16.0 (`1c7f2017`), and `TX_CHANNELS "32"` (Inferno config `d0412fb9`) are the Dante point of record on `audio-dev` at 48 kHz: 368 / `daw_timeline` 520. 96 kHz with this owner is not yet measured. `dante/owner/point-of-record/` and the installer's pins are still 22f73f2f's: promotion is a separate step.**
