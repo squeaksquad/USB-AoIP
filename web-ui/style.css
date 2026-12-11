@@ -464,9 +464,12 @@ dialog::backdrop { background: rgba(5, 8, 9, .7); }
 .usb-ret-note { margin: 4px 0 8px; }
 .src-row { display: flex; flex-direction: column; gap: 6px; padding: 10px 4px; border-top: 1px solid var(--line); }
 .src-main { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
-.src-main .num { color: var(--muted); font-variant-numeric: tabular-nums; }
-.src-main .name { flex: 1 1 150px; min-width: 120px; max-width: 240px; background: transparent; border-color: transparent; font-weight: 600; }
-.src-main .name:hover, .src-main .name:focus { border-color: var(--line-strong); background: var(--bg); }
+.src-main .num { width: 22px; flex: 0 0 22px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.src-main .name { flex: 0 1 190px; width: 190px; min-width: 130px; height: 32px; background: var(--bg); border-color: var(--line-strong); font-weight: 600; }
+.src-main .name:hover, .src-main .name:focus { border-color: var(--accent); background: var(--bg); }
+.src-main select[data-f="src.from"] { min-width: 82px; }
+.src-main select[data-f="src.layout"] { min-width: 126px; }
+.src-main select[data-f="src.first"] { min-width: 84px; }
 .src-level { flex: 0 0 auto; }
 .src-level > span:first-child { flex: 0 0 auto; }
 .src-level .unit-field input { width: 58px; }
