@@ -118,6 +118,15 @@ MONITOR_OPEN=0
 #     until the point of record has one.
 DANTE_RX_CHANNELS=16
 
+# --- Dante transmit width ---------------------------------------------------
+# 16: the Dante transmit side has 16 channels, the computer's 16 playback
+#     channels ("From the computer") one to one. 32: 32 transmit channels;
+#     the page's Dante outputs matrix routes the computer's playback (and the
+#     Control Room's outputs) onto them, 1-16 one to one until it is changed.
+#     32 needs an owner with the Dante TX matrix (`usb16x16 dante-tx v1`);
+#     install refuses it until the point of record has one.
+DANTE_TX_CHANNELS=16
+
 # --- Kernel --------------------------------------------------------------
 # The kernel release the gadget modules are built for and the unit is held
 # on. The patches in kernel/ apply to 6.18.34 through 6.18.49; every

@@ -61,7 +61,7 @@ KEEPALIVE_TARGETS DEVICE_NAME USB_MANUFACTURER USB_SERIAL USB_VID USB_PID USB_UD
 DANTE_RATES DANTE_DEVICE_ID DANTE_STATE_ID KERNEL_PIN"
 # Keys added after the first release of this file: absent from an older
 # install.conf they take these values, which are the behaviour it had.
-optional_keys="WEB_BIND= WEB_TLS=off WEB_TLS_CERT= WEB_TLS_KEY= PTP_TIMESTAMPS=software PTP_SANDBOX=0 PTP_STATE=0 MONITOR_OPEN=0 DANTE_RX_CHANNELS=16"
+optional_keys="WEB_BIND= WEB_TLS=off WEB_TLS_CERT= WEB_TLS_KEY= PTP_TIMESTAMPS=software PTP_SANDBOX=0 PTP_STATE=0 MONITOR_OPEN=0 DANTE_RX_CHANNELS=16 DANTE_TX_CHANNELS=16"
 optional_names=$(for k in $optional_keys; do printf '%s ' "${k%%=*}"; done)
 clock_dir=/run/usb16x16-statime
 clock_state_file=/run/usb16x16-clock/port-state
@@ -92,7 +92,7 @@ check_key() {
     WEB_TLS_CERT|WEB_TLS_KEY) [[ -z $v || ( $v =~ ^/[A-Za-z0-9/_.-]+$ && $v != *..* ) ]] ;;
     PTP_TIMESTAMPS)    [[ $v =~ ^(software|auto|hardware)$ ]] ;;
     PTP_SANDBOX|PTP_STATE|MONITOR_OPEN) [[ $v =~ ^[01]$ ]] ;;
-    DANTE_RX_CHANNELS) [[ $v =~ ^(16|32)$ ]] ;;
+    DANTE_RX_CHANNELS|DANTE_TX_CHANNELS) [[ $v =~ ^(16|32)$ ]] ;;
     *) return 1 ;;
   esac
 }
@@ -337,7 +337,8 @@ EOF
     -e "s|^\\([[:space:]]*STATE_ID\\) \"[^\"]*\"|\\1 \"$DANTE_STATE_ID\"|" \
     -e "s|^\\([[:space:]]*SUPPORTED_SAMPLE_RATES\\) \"[^\"]*\"|\\1 \"$DANTE_RATES\"|" \
     -e "s|^\\([[:space:]]*SAMPLE_RATE\\) \"[^\"]*\"|\\1 \"${rate_now:-48000}\"|" \
-    -e "s|^\\([[:space:]]*RX_CHANNELS\\) \"[^\"]*\"|\\1 \"$DANTE_RX_CHANNELS\"|" ${ptp_asound[@]+"${ptp_asound[@]}"}
+    -e "s|^\\([[:space:]]*RX_CHANNELS\\) \"[^\"]*\"|\\1 \"$DANTE_RX_CHANNELS\"|" \
+    -e "s|^\\([[:space:]]*TX_CHANNELS\\) \"[^\"]*\"|\\1 \"$DANTE_TX_CHANNELS\"|" ${ptp_asound[@]+"${ptp_asound[@]}"}
   put_file 644 dante/config/statime-first-run.toml      $dante_etc/statime.toml ${ptp_toml[@]+"${ptp_toml[@]}"}
   put_file 644 $d/90-usb16x16-eth0-carrier.conf         /etc/NetworkManager/conf.d/90-usb16x16-eth0-carrier.conf
   put_file 644 $d/90-usb16x16-compaction.conf           /etc/sysctl.d/90-usb16x16-compaction.conf
@@ -710,12 +711,19 @@ write_manifest() {
 # owner without it would return receive channels 1-16 with no way to pick others.
 usb_return_mark='usb16x16 usb-return v1'
 por_has_usb_return() { grep -rqF -- "$usb_return_mark" "$repo/dante/owner/point-of-record/" 2>/dev/null; }
+# Likewise the transmit side: opened 32 wide, an owner without the Dante TX matrix
+# would send USB playback 1-16 to transmit channels 1-16 and nothing to 17-32.
+dante_tx_mark='usb16x16 dante-tx v1'
+por_has_dante_tx() { grep -rqF -- "$dante_tx_mark" "$repo/dante/owner/point-of-record/" 2>/dev/null; }
 
 cmd_install() {
   need_root
   load_conf
   if [ "$DANTE_RX_CHANNELS" != 16 ] && ! por_has_usb_return; then
     refuse "DANTE_RX_CHANNELS=$DANTE_RX_CHANNELS: the owner this installs (dante/owner/point-of-record) has no USB return selector ('$usb_return_mark'); keep DANTE_RX_CHANNELS=16 until it does"
+  fi
+  if [ "$DANTE_TX_CHANNELS" != 16 ] && ! por_has_dante_tx; then
+    refuse "DANTE_TX_CHANNELS=$DANTE_TX_CHANNELS: the owner this installs (dante/owner/point-of-record) has no Dante TX matrix ('$dante_tx_mark'); keep DANTE_TX_CHANNELS=16 until it does"
   fi
   preflight
   install -d -m 755 "$state"
@@ -909,6 +917,8 @@ cmd_adopt() {
     echo "DANTE_STATE_ID=$(val 's/^[[:space:]]*STATE_ID "\(.*\)"/\1/p' "$inferno")"
     v=$(val 's/^[[:space:]]*RX_CHANNELS "\(.*\)"/\1/p' "$inferno")
     [ -z "$v" ] || [ "$v" = 16 ] || echo "DANTE_RX_CHANNELS=$v"
+    v=$(val 's/^[[:space:]]*TX_CHANNELS "\(.*\)"/\1/p' "$inferno")
+    [ -z "$v" ] || [ "$v" = 16 ] || echo "DANTE_TX_CHANNELS=$v"
     case "$(val 's/^hardware-clock = "\(.*\)"/\1/p' "$dante_etc/statime.toml")" in
       auto)     echo "PTP_TIMESTAMPS=auto" ;;
       required) echo "PTP_TIMESTAMPS=hardware" ;;

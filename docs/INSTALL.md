@@ -56,6 +56,7 @@ machine and prints it. Check, and edit if needed:
 | `USB_SERIAL` | Derived from the Pi's serial number, so two units on one computer do not collide. |
 | `DANTE_DEVICE_ID` | The wired port's MAC address followed by `0000`; unique on the network. |
 | `WEB_TLS` | `self-signed` (the default) encrypts the page with a certificate made on the unit; your browser warns once. `provided` uses your own; `off` is plain HTTP. `docs/web/ACCESS.md` explains the choice. |
+| `DANTE_RX_CHANNELS`, `DANTE_TX_CHANNELS` | The Dante receive and transmit widths, 16 (the default) or 32. At 32 the page picks which receive channels return to the computer and routes the computer's playback onto the transmit channels; `install` refuses 32 if the owner it builds lacks either feature. |
 | `OPERATOR_USER` | Your login. It gets password-free `systemctl start/stop/restart` for the audio services and nothing else. Empty it to install no such rule. |
 
 `install/install.conf.example` describes every key. Nothing in this file

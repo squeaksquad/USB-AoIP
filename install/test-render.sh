@@ -235,6 +235,48 @@ grep -q 'por_has_usb_return' "$repo/install/install.sh" || bad "rx32: install.sh
 grep -rqF 'usb16x16 usb-return v1' "$repo/dante/owner/point-of-record/" || bad "rx32: the point of record's owner (201667ed) lacks the USB return selector"
 [ $fail = $before ] && ok "Dante receive width: 16 renders the accepted config; 32 changes only its RX_CHANNELS line, and the wrapper passes it on"
 
+# --- 3f. a 32-wide Dante transmit side changes the Inferno config's TX_CHANNELS and nothing else
+before=$fail
+{ grep -v '^DANTE_TX_CHANNELS=' "$repo/install/test/fresh-unit.conf"; echo DANTE_TX_CHANNELS=32; } > "$tmp/tx32.conf"
+tx32=$tmp/tx32
+"$repo/install/install.sh" render --root "$tx32" --config "$tmp/tx32.conf" --with-dev-tools >/dev/null || bad "render (DANTE_TX_CHANNELS=32) failed"
+grep -q '^[[:space:]]*TX_CHANNELS "32"$' "$tx32/etc/usb16x16/dante/asound-inferno-owner.conf" || bad "tx32: the Inferno config lacks TX_CHANNELS \"32\""
+grep -q '^[[:space:]]*RX_CHANNELS "16"$' "$tx32/etc/usb16x16/dante/asound-inferno-owner.conf" || bad "tx32: RX_CHANNELS is not 16"
+grep -q '^[[:space:]]*TX_CHANNELS "16"$' "$new/etc/usb16x16/dante/asound-inferno-owner.conf" || bad "tx32 off: the Inferno config is not TX_CHANNELS \"16\""
+grep -q '^[[:space:]]*TX_CHANNELS "16"$' "$dev/etc/usb16x16/dante/asound-inferno-owner.conf" || bad "tx32 off: the development unit's Inferno config is not TX_CHANNELS \"16\""
+[ "$(diff "$new/etc/usb16x16/dante/asound-inferno-owner.conf" "$tx32/etc/usb16x16/dante/asound-inferno-owner.conf" | grep -c '^[<>]')" = 2 ] || bad "tx32: the Inferno config differs by more than TX_CHANNELS"
+( cd "$new" && find . -type f ! -name manifest.rendered | sort ) | while read -r f; do
+  case "$f" in ./etc/usb16x16/dante/asound-inferno-owner.conf) continue ;; esac
+  cmp -s "$new/$f" "$tx32/$f" || echo "$f"
+done > "$tmp/tx32.diff"
+[ -s "$tmp/tx32.diff" ] && bad "tx32: other files changed: $(tr '\n' ' ' < "$tmp/tx32.diff")"
+# The rendered wrapper turns that config into --dante-tx-channels 32.
+line=$(USB16X16_DANTE_CONF="$tmp/rx32-owner.conf" USB16X16_DANTE_TRANSPORT=/nonexistent USB16X16_DANTE_INFERNO_CONF="$tx32/etc/usb16x16/dante/asound-inferno-owner.conf" \
+       bash "$tx32/usr/local/libexec/usb16x16-dante/usb16x16-dante-start" --print | tr '\n' ' ')
+[[ $line == *"--dante-tx-channels 32 "* && $line != *dante-rx-channels* ]] || bad "tx32: the wrapper's command line lacks --dante-tx-channels 32: $line"
+line=$(USB16X16_DANTE_CONF="$tmp/rx32-owner.conf" USB16X16_DANTE_TRANSPORT=/nonexistent USB16X16_DANTE_INFERNO_CONF="$new/etc/usb16x16/dante/asound-inferno-owner.conf" \
+       bash "$new/usr/local/libexec/usb16x16-dante/usb16x16-dante-start" --print | tr '\n' ' ')
+[[ $line != *dante-tx-channels* ]] || bad "tx32 off: the wrapper adds a width at 16: $line"
+# Both 32: two lines change, and the wrapper passes both widths.
+{ grep -v '^DANTE_[RT]X_CHANNELS=' "$repo/install/test/fresh-unit.conf"; echo DANTE_RX_CHANNELS=32; echo DANTE_TX_CHANNELS=32; } > "$tmp/both32.conf"
+both32=$tmp/both32
+"$repo/install/install.sh" render --root "$both32" --config "$tmp/both32.conf" --with-dev-tools >/dev/null || bad "render (both 32) failed"
+[ "$(diff "$new/etc/usb16x16/dante/asound-inferno-owner.conf" "$both32/etc/usb16x16/dante/asound-inferno-owner.conf" | grep -c '^[<>]')" = 4 ] || bad "both32: the Inferno config differs by more than RX_CHANNELS and TX_CHANNELS"
+line=$(USB16X16_DANTE_CONF="$tmp/rx32-owner.conf" USB16X16_DANTE_TRANSPORT=/nonexistent USB16X16_DANTE_INFERNO_CONF="$both32/etc/usb16x16/dante/asound-inferno-owner.conf" \
+       bash "$both32/usr/local/libexec/usb16x16-dante/usb16x16-dante-start" --print | tr '\n' ' ')
+[[ $line == *"--dante-rx-channels 32 "* && $line == *"--dante-tx-channels 32 "* ]] || bad "both32: the wrapper's command line lacks a width: $line"
+# 'install' refuses 32 while the point of record's owner has no Dante TX matrix; 'render' does not.
+# Since 2026-12-11 the point of record (owner 201667ed) carries it, so 'install' takes 32; the guard stays.
+grep -q 'por_has_dante_tx' "$repo/install/install.sh" || bad "tx32: install.sh does not check the point of record for the TX matrix"
+grep -q '"$DANTE_TX_CHANNELS" != 16 ] && ! por_has_dante_tx' "$repo/install/install.sh" || bad "tx32: cmd_install does not guard DANTE_TX_CHANNELS"
+grep -rqF 'usb16x16 dante-tx v1' "$repo/dante/owner/point-of-record/" || bad "tx32: the point of record's owner (201667ed) lacks the Dante TX matrix"
+# The guard itself: with a point of record lacking the mark, the function says no.
+guard=$(sed -n '/^dante_tx_mark=/p;/^por_has_dante_tx()/p' "$repo/install/install.sh")
+( eval "$guard"; por_has_dante_tx ) || bad "tx32: the guard refuses the point of record, which carries the mark"
+( mkdir -p "$tmp/no-por/dante/owner/point-of-record"; echo 'int main(){}' > "$tmp/no-por/dante/owner/point-of-record/main.cpp"
+  repo=$tmp/no-por; eval "$guard"; ! por_has_dante_tx ) || bad "tx32: the guard accepts a point of record without the mark"
+[ $fail = $before ] && ok "Dante transmit width: 16 renders the accepted config; 32 changes only its TX_CHANNELS line, and the wrapper passes it on; install guards it on the point of record"
+
 # --- 4. bad values are refused
 before=$fail
 refused() {   # refused KEY VALUE
@@ -261,6 +303,10 @@ refused PTP_STATE 'yes'
 refused MONITOR_OPEN 'yes'
 { cat "$repo/install/test/fresh-unit.conf"; echo "DANTE_RX_CHANNELS=24"; } > "$tmp/bad.conf"
 "$repo/install/install.sh" render --root "$tmp/bad" --config "$tmp/bad.conf" >/dev/null 2>&1 && bad "config: DANTE_RX_CHANNELS=24 was accepted"
+for v in 24 8 64 '32 ' 'x'; do
+  { cat "$repo/install/test/fresh-unit.conf"; echo "DANTE_TX_CHANNELS=$v"; } > "$tmp/bad.conf"
+  "$repo/install/install.sh" render --root "$tmp/bad" --config "$tmp/bad.conf" >/dev/null 2>&1 && bad "config: DANTE_TX_CHANNELS='$v' was accepted"
+done
 { cat "$repo/install/test/fresh-unit.conf"; echo "NOT_A_KEY=1"; } > "$tmp/bad.conf"
 "$repo/install/install.sh" render --root "$tmp/bad" --config "$tmp/bad.conf" >/dev/null 2>&1 && bad "config: an unknown key was accepted"
 [ $fail = $before ] && ok "config: bad values and unknown keys are refused"

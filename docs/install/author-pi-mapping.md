@@ -32,6 +32,7 @@ move into `/etc/usb-aoip/install.conf`.
 | `DANTE_DEVICE_ID` | `88a29e8b01e40000` | `AUDIO_IF`'s MAC followed by `0000` | Inferno config line 68 |
 | `DANTE_STATE_ID` | `5553423136783136` | same | Inferno config line 69 |
 | `DANTE_RATES` | `44100,48000,88200,96000` | same | Inferno config `SUPPORTED_SAMPLE_RATES` |
+| `DANTE_RX_CHANNELS` / `DANTE_TX_CHANNELS` | `32` / `32` (since 2026-12-11, by `install-dante-rx32.sh` and `install-dante-tx32.sh`) | `16` / `16` | Inferno config `RX_CHANNELS` / `TX_CHANNELS` |
 | `KEEPALIVE_TARGETS` | `192.168.1.58 192.168.1.67` | empty: the keepalive unit is not installed | `usb16x16-wlan-keepalive.service` |
 | `KERNEL_PIN` | `6.18.34+rpt-rpi-2712` | see section 3 | kernel build and install scripts |
 
@@ -68,7 +69,7 @@ Pi `status` will find the hash it expects.
 | `/usr/local/libexec/usb16x16-dante/usb16x16-dante-startcheck` | fccfdd62 | Three lines changed (config keys), defaults identical |
 | `/etc/usb16x16/dante/transport.conf` | 6818176f (add1bc21 before 2026-11-20) | Same bytes; kept if already present |
 | `/etc/usb16x16/dante/owner.conf` | applier-written | Shipped default only if absent |
-| `/etc/usb16x16/dante/asound-inferno-owner.conf` | 85a5256f at 48 kHz with `RX_CHANNELS "16"`; the Pi runs `RX_CHANNELS "32"` since 2026-12-11 (`install-dante-rx32.sh`), which `DANTE_RX_CHANNELS=32` renders, and `TX_CHANNELS "32"` since the same day (`install-dante-tx32.sh`, d0412fb9), which no install.conf key renders yet (the render keeps `TX_CHANNELS "16"`) | Rendered: `NAME`, `DEVICE_ID`, `STATE_ID`, `BIND_IP`, rates from config. With the Pi's values it must render to 85a5256f; the render test checks that |
+| `/etc/usb16x16/dante/asound-inferno-owner.conf` | 85a5256f at 48 kHz with `RX_CHANNELS "16"`; the Pi runs `RX_CHANNELS "32"` since 2026-12-11 (`install-dante-rx32.sh`), which `DANTE_RX_CHANNELS=32` renders, and `TX_CHANNELS "32"` since the same day (`install-dante-tx32.sh`, d0412fb9), which `DANTE_TX_CHANNELS=32` renders (both keys are left at 16 in `install/test/development-unit.conf`, because the render test compares that unit with 85a5256f) | Rendered: `NAME`, `DEVICE_ID`, `STATE_ID`, `BIND_IP`, rates from config. With the Pi's values it must render to 85a5256f; the render test checks that |
 | `/etc/usb16x16/dante/statime.toml` | 11b055df | Rendered: interface. Pi's values must give 11b055df |
 | `/etc/systemd/system/usb16x16-dante.service` | 27b68877 | Rendered: interface in the carrier wait. Pi's values must give 27b68877 |
 | `/etc/systemd/system/usb16x16-statime.service` | 01f1bebb | Same bytes in this workstream (workstream 3 proposes its sandboxing) |
@@ -120,8 +121,11 @@ built on the Pi from `main.cpp` bea0188c at the development line of commit
 headers (`dante_tx.hpp` added), bridge core and input strips it was built
 from, and the installer builds from there; with these files the
 installer's build line gives 201667ed on `audio-dev`'s own GCC 14.2.
-`DANTE_RX_CHANNELS=32` is accepted by `install`; there is no
-`DANTE_TX_CHANNELS` key, so a fresh install transmits 16 wide.
+`DANTE_RX_CHANNELS=32` and `DANTE_TX_CHANNELS=32` are accepted by
+`install` (each refused unless the point of record carries its mark,
+`usb16x16 usb-return v1` and `usb16x16 dante-tx v1`); both default to 16.
+The author's Pi as it runs is `DANTE_RX_CHANNELS=32` and
+`DANTE_TX_CHANNELS=32`, which `adopt` would read off it.
 (22f73f2f's source, the point of record earlier on 2026-12-11, is frozen in
 `install/dev-unit/owner-strips-src/`; bb3cd6ca's, 2026-11-24 to
 2026-12-11, in `install/dev-unit/owner-idlephase-src/`; c84e6a36's,
