@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """out-trace.py: read /proc/usb_aoip_out_trace (uac2-out-trace-6.18.34.patch).
 
+Reads both formats: v1 (the trace patch alone) and v2 (with
+uac2-out-span-6.18.34.patch on top, which appends a `span` column).
+
 Usage: out-trace.py TRACE.tsv [--owner-log OWNER.log] [--json] [--list N]
                     [--maxpacket B] [--frame-mod M] [--window S]
 
@@ -16,7 +19,11 @@ TRACE.tsv is the proc file as read (OUT-TRACE.md has the format). Prints:
     immediately follows such a packet. H2: every such packet is followed by
     a frame gap. Each is reported as HOLDS or FAILS with counterexamples;
   - with --owner-log, the owner's FLOWTRACE lines within --window seconds of
-    each gap, matched on the wall clock (the trace's start anchor).
+    each gap, matched on the wall clock (the trace's start anchor);
+  - v2 only, the span (a lower bound on the bytes the UDC wrote into the
+    request, whatever `actual` says): its distribution on expired (-ENODATA)
+    completions, span against actual on successful ones, and the spans of
+    each expired run.
 
 Completions taken during teardown (ep_disabled, shutdown) or after the stop
 are counted but left out of the gap analysis. Exit status 0, or 2 on a file
@@ -33,6 +40,9 @@ FLAGS = {
 }
 COLUMNS = ["gen", "idx", "mono_ns", "frame", "length", "actual", "status",
            "qret", "req", "hw_ptr", "flags"]
+COLUMNS_V2 = COLUMNS + ["span"]
+VERSIONS = {"v1": COLUMNS, "v2": COLUMNS_V2}
+ENODATA = -61
 TEARDOWN = 0x01 | 0x02
 
 
@@ -44,8 +54,12 @@ def parse(text):
     """Header dict, list of entry dicts, trailer dict."""
     header, entries, trailer = {}, [], None
     lines = text.splitlines()
-    if not lines or not lines[0].startswith("# usb_aoip_out_trace v1"):
-        raise NotATrace("first line is not '# usb_aoip_out_trace v1'")
+    first = lines[0].split() if lines else []
+    if first[:2] != ["#", "usb_aoip_out_trace"] or len(first) < 3 \
+            or first[2] not in VERSIONS:
+        raise NotATrace("first line is not '# usb_aoip_out_trace v1' or v2")
+    header["version"] = first[2]
+    columns = VERSIONS[first[2]]
     for line in lines[1:]:
         if not line:
             continue
@@ -56,6 +70,10 @@ def parse(text):
             continue
         if line.startswith("# flags:"):
             continue
+        if line.startswith("# span "):
+            header["span"] = dict(kv.split("=", 1) for kv in line.split()[2:]
+                                  if "=" in kv)
+            continue
         if line.startswith("#"):
             for kv in line[1:].split():
                 if "=" in kv:
@@ -63,13 +81,13 @@ def parse(text):
                     header[k] = int(v)
             continue
         if line.startswith("gen\t"):
-            if line.split("\t") != COLUMNS:
+            if line.split("\t") != columns:
                 raise NotATrace("unexpected columns: %s" % line)
             continue
         f = line.split("\t")
-        if len(f) != len(COLUMNS):
+        if len(f) != len(columns):
             raise NotATrace("bad row: %r" % line)
-        e = {k: int(v, 0) for k, v in zip(COLUMNS, f)}
+        e = {k: int(v, 0) for k, v in zip(columns, f)}
         entries.append(e)
     if "gen" not in header:
         raise NotATrace("no gen= header line")
@@ -112,6 +130,37 @@ def read_owner(path):
             if m:
                 out.append((float(m.group(1)), line.rstrip("\n")))
     return out
+
+
+def span_summary(live):
+    """v2: spans of live completions; -1 (not measured) kept apart."""
+    s = {"measured": 0, "unmeasured": 0, "expired": {}, "expired_unmeasured": 0,
+         "ok_equal": 0, "ok_over": {}, "ok_under": {}, "ok_unmeasured": 0,
+         "other": {}}
+    for e in live:
+        sp = e["span"]
+        if sp < 0:
+            s["unmeasured"] += 1
+            if e["status"] == ENODATA:
+                s["expired_unmeasured"] += 1
+            elif e["status"] == 0:
+                s["ok_unmeasured"] += 1
+            continue
+        s["measured"] += 1
+        if e["status"] == ENODATA:
+            s["expired"][sp] = s["expired"].get(sp, 0) + 1
+        elif e["status"] == 0:
+            if sp == e["actual"]:
+                s["ok_equal"] += 1
+            else:
+                key = "ok_over" if sp > e["actual"] else "ok_under"
+                d = (e["actual"], sp)
+                s[key][d] = s[key].get(d, 0) + 1
+        else:
+            d = (e["status"], sp)
+            s["other"][d] = s["other"].get(d, 0) + 1
+    s["expired_written"] = sum(n for sp, n in s["expired"].items() if sp > 0)
+    return s
 
 
 def analyse(header, entries, trailer, maxpacket=None, frame_mod=None,
@@ -160,9 +209,13 @@ def analyse(header, entries, trailer, maxpacket=None, frame_mod=None,
         if not i or live[i-1]["status"] != -61 or e["idx"] != live[i-1]["idx"] + 1:
             expired.append(dict(idx=e["idx"], frame=e["frame"], count=0,
                                 wall=wall(header, e["mono_ns"]),
-                                prev_actual=live[i-1]["actual"] if i else None))
+                                prev_actual=live[i-1]["actual"] if i else None,
+                                spans=[]))
         expired[-1]["count"] += 1
+        if "span" in e:
+            expired[-1]["spans"].append(e["span"])
     r["expired_runs"] = expired
+    r["span"] = span_summary(live) if header.get("version") == "v2" else None
     fgaps, tgaps = [], []
     for a, b in zip(live, live[1:]):
         d = (b["frame"] - a["frame"]) % mod
@@ -240,10 +293,33 @@ def report(r, listn):
     p("actual (live): %s" % ", ".join(
         "%d%s x%d" % (a, "(%gf)" % (a / fs) if fs else "", n)
         for a, n in sorted(r["actual"].items())))
+    sp = r["span"]
+    if sp is not None:
+        hs = h.get("span", {})
+        p("span (v2, lower bound on bytes written; marker %s, lengths %s): "
+          "measured %d, not measured %d; generation counters measured %s unarmed %s "
+          "expired %s expired_written %s"
+          % (hs.get("marker_bytes"), hs.get("lengths"), sp["measured"],
+             sp["unmeasured"], hs.get("measured"), hs.get("unarmed"),
+             hs.get("expired"), hs.get("expired_written")))
+        p("  expired (-61) spans: %s; %d written, %d not measured"
+          % (", ".join("%d x%d" % kv for kv in sorted(sp["expired"].items())) or "none",
+             sp["expired_written"], sp["expired_unmeasured"]))
+        p("  success: span == actual %d, span > actual %d, span < actual %d, not measured %d"
+          % (sp["ok_equal"], sum(sp["ok_over"].values()),
+             sum(sp["ok_under"].values()), sp["ok_unmeasured"]))
+        for name, key in (("span > actual", "ok_over"), ("span < actual", "ok_under")):
+            if sp[key]:
+                p("    %s (actual->span): %s" % (name, ", ".join(
+                    "%d->%d x%d" % (a, b, n) for (a, b), n in sorted(sp[key].items()))))
+        if sp["other"]:
+            p("  other status (status->span): %s" % ", ".join(
+                "%d->%d x%d" % (a, b, n) for (a, b), n in sorted(sp["other"].items())))
     p("live -ENODATA runs: %d" % len(r["expired_runs"]))
     for g in r["expired_runs"][:listn]:
-        p("  idx %d wall %.6f target %d count %d previous bytes %s"
-          % (g["idx"], g["wall"], g["frame"], g["count"], g["prev_actual"]))
+        p("  idx %d wall %.6f target %d count %d previous bytes %s%s"
+          % (g["idx"], g["wall"], g["frame"], g["count"], g["prev_actual"],
+             " spans %s" % " ".join(map(str, g["spans"])) if sp is not None else ""))
         for line in g.get("owner", []):
             p("    owner: %s" % line)
     if not r["frame_number_populated"]:
@@ -295,6 +371,9 @@ def main(argv=None):
     r = analyse(header, entries, trailer, a.maxpacket, a.frame_mod, owner,
                 a.window, a.list)
     if a.json:
+        if r["span"]:
+            for k in ("ok_over", "ok_under", "other"):
+                r["span"][k] = {"%d->%d" % kv: n for kv, n in r["span"][k].items()}
         json.dump(r, sys.stdout, indent=1, sort_keys=True)
         print()
     else:

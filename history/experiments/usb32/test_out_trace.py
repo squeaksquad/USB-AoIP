@@ -62,6 +62,83 @@ class Parse(unittest.TestCase):
             ot.parse("hello\n")
 
 
+HEAD_V2 = (HEAD.replace("# usb_aoip_out_trace v1", "# usb_aoip_out_trace v2")
+           .replace("speed=3\n# flags:",
+                    "speed=3\n# span marker_bytes=3cc35aa5 lengths=1248,1344 measured=7 unarmed=1 expired=3 expired_written=2\n# flags:")
+           .replace("\tflags\n", "\tflags\tspan\n"))
+
+
+def trace_v2(rows):
+    """rows: (frame, actual, status, span); 125 us apart."""
+    out, t = [], 1000000000
+    for i, (frame, actual, status, span) in enumerate(rows):
+        t += 125000
+        out.append("3\t%d\t%d\t%d\t1248\t%d\t%d\t0\t%d\t-1\t0x50\t%d"
+                   % (i, t, frame, actual, status, i % 4, span))
+    return (HEAD_V2.format(count=len(rows), total=len(rows), stop=0)
+            + "\n".join(out) + "\n# end complete gen=3 count=%d\n" % len(rows))
+
+
+class Span(unittest.TestCase):
+    ROWS = [(1, 1152, 0, 1152), (2, 0, -61, 672), (3, 0, -61, 0),
+            (4, 1152, 0, 1248), (5, 1248, 0, 1248), (6, 0, -61, 672),
+            (7, 1152, 0, 1150), (8, 1152, 0, -1)]
+
+    def test_v1_has_no_span(self):
+        r = run(trace([(1, 1152), (2, 0, -61)]))
+        self.assertEqual(r["header"]["version"], "v1")
+        self.assertIsNone(r["span"])
+        self.assertEqual(r["expired_runs"][0]["spans"], [])
+
+    def test_v2_parse(self):
+        h, e, tr = ot.parse(trace_v2(self.ROWS))
+        self.assertEqual(h["version"], "v2")
+        self.assertEqual(h["span"]["marker_bytes"], "3cc35aa5")
+        self.assertEqual(h["span"]["expired_written"], "2")
+        self.assertEqual(h["srate"], 96000)
+        self.assertEqual([x["span"] for x in e][:3], [1152, 672, 0])
+
+    def test_v2_summary(self):
+        s = run(trace_v2(self.ROWS))["span"]
+        self.assertEqual(s["expired"], {672: 2, 0: 1})
+        self.assertEqual(s["expired_written"], 2)
+        self.assertEqual((s["ok_equal"], s["ok_unmeasured"]), (2, 1))
+        self.assertEqual(s["ok_over"], {(1152, 1248): 1})
+        self.assertEqual(s["ok_under"], {(1152, 1150): 1})
+        self.assertEqual((s["measured"], s["unmeasured"]), (7, 1))
+
+    def test_v2_spans_per_run(self):
+        r = run(trace_v2(self.ROWS))
+        self.assertEqual([(g["idx"], g["count"], g["spans"]) for g in r["expired_runs"]],
+                         [(1, 2, [672, 0]), (5, 1, [672])])
+
+    def test_v2_bad_columns(self):
+        with self.assertRaises(ot.NotATrace):
+            ot.parse(trace_v2(self.ROWS).replace("\tflags\tspan\n", "\tflags\n"))
+        with self.assertRaises(ot.NotATrace):
+            ot.parse(trace([(1, 1152)]).replace("# usb_aoip_out_trace v1", "# usb_aoip_out_trace v3"))
+
+    def test_v2_main_text_and_json(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "t.tsv")
+            with open(p, "w") as fh:
+                fh.write(trace_v2(self.ROWS))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(ot.main([p]), 0)
+            out = buf.getvalue()
+            self.assertIn("expired (-61) spans: 0 x1, 672 x2; 2 written, 0 not measured", out)
+            self.assertIn("success: span == actual 2, span > actual 1, span < actual 1, not measured 1", out)
+            self.assertIn("span > actual (actual->span): 1152->1248 x1", out)
+            self.assertIn("count 2 previous bytes 1152 spans 672 0", out)
+            self.assertIn("generation counters measured 7 unarmed 1", out)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(ot.main([p, "--json"]), 0)
+            self.assertIn('"1152->1248": 1', buf.getvalue())
+            self.assertIn('"expired_written": 2', buf.getvalue())
+
+
 class Gaps(unittest.TestCase):
     def test_expired_with_consecutive_targets(self):
         r = run(trace([(4, 0, -61), (5, 1152), (6, 0, -61), (7, 0, -61),

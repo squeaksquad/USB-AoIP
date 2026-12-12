@@ -1,0 +1,220 @@
+--- a/drivers/usb/gadget/function/u_audio.c
++++ b/drivers/usb/gadget/function/u_audio.c
+@@ -142,6 +142,7 @@
+ 	u32 actual;	/* req->actual */
+ 	s32 status;	/* req->status, before any early exit */
+ 	s32 hw_ptr;	/* capture ring byte offset after the copy, -1: no copy */
++	s32 span;	/* OUT span: bytes the UDC overwrote, lower bound, -1: unknown */
+ 	s16 qret;	/* usb_ep_queue() result (OT_REQUEUED) */
+ 	s16 req;	/* request slot in c_prm.rbuf, -1: unknown */
+ 	u8 flags;	/* OT_* */
+@@ -153,6 +154,10 @@
+ 	u64 total;		/* completions this generation, past the cap too */
+ 	u64 errors;		/* of them, with a nonzero status */
+ 	u64 qerrors;		/* usb_ep_queue() failures */
++	u64 span_measured;	/* completions with a span (armed by this gen) */
++	u64 span_unarmed;	/* of a known length but not armed: no span */
++	u64 span_expired;	/* -ENODATA completions with a span */
++	u64 span_expired_written; /* of them, span > 0 */
+ 	u64 start_mono_ns;	/* the reset, CLOCK_MONOTONIC */
+ 	u64 start_real_ns;	/* the same moment, CLOCK_REALTIME */
+ 	u64 stop_mono_ns;	/* u_audio_stop_capture(), 0: not stopped */
+@@ -199,6 +204,10 @@
+ 	h->total = 0;
+ 	h->errors = 0;
+ 	h->qerrors = 0;
++	h->span_measured = 0;
++	h->span_unarmed = 0;
++	h->span_expired = 0;
++	h->span_expired_written = 0;
+ 	h->start_mono_ns = ktime_get_ns();
+ 	h->start_real_ns = ktime_get_real_ns();
+ 	h->stop_mono_ns = 0;
+@@ -222,6 +231,101 @@
+ 	if (out_trace.h.gen && !out_trace.h.stop_mono_ns)
+ 		out_trace.h.stop_mono_ns = ktime_get_ns();
+ 	spin_unlock_irqrestore(&out_trace.lock, flags);
++}
++
++/*
++ * OUT span (experiment, OUT-TRACE.md, "Span"): how far into an OUT request's
++ * buffer the UDC wrote, whatever req->actual says. While the CPU owns the
++ * request (before the first usb_ep_queue() of a start, and in the completion
++ * after the copy into the capture ring, just before it is queued again) its
++ * req->length bytes are filled with OUT_SPAN_MARKER repeated. At the next
++ * completion, at entry and before any early exit, the last byte that differs
++ * from the marker gives span = its offset + 1 (0: all marker). Bytes the UDC
++ * wrote that happen to equal the marker are not seen, so the span is a lower
++ * bound. Nothing from the buffer leaves the kernel but that one number.
++ *
++ * Only for req->length 1248 (2 x 624) or 1344 (2 x 672), both multiples of
++ * 4, so the fill and scan are word-sized; at most 336 words each way per
++ * completion, no allocation, no lock. A request is measured only when it was
++ * armed by this generation: the slot records the request, the length and the
++ * generation it was filled for, and is cleared when read, so a request never
++ * armed (or armed for another start, or a stale one sharing the slot) reports
++ * -1 instead of whatever an earlier stream left in the buffer.
++ *
++ * Cache: the UDC maps the buffer for DMA_FROM_DEVICE at usb_ep_queue(), which
++ * writes the CPU's marker back to memory first (arm64 cleans for every
++ * direction), and unmaps it before the completion, which invalidates the
++ * CPU's lines; so the scan reads what is in memory. A UDC that bounces the
++ * transfer through its own buffer, or a platform whose map does not clean
++ * for FROM_DEVICE, would make the span meaningless. DMA in 4-byte units may
++ * round a span up to a multiple of 4.
++ */
++#define OUT_SPAN_MARKER		0xa55ac33cU
++#define OUT_SPAN_SLOTS		64
++
++static struct {
++	const struct usb_request *req;	/* armed request, NULL: not armed */
++	u32 gen;			/* out_trace.h.gen at the fill */
++	u32 length;			/* bytes filled */
++} out_span_arm[OUT_SPAN_SLOTS];
++
++static bool out_span_len_ok(unsigned int length)
++{
++	return length == 1248 || length == 1344;
++}
++
++/* CPU owns req: fill req->length bytes with the marker and arm the slot */
++static void out_span_fill(const struct uac_rtd_params *prm, struct usb_ep *ep,
++			  struct usb_request *req)
++{
++	s16 slot = out_trace_req(prm, ep, req);
++	unsigned int n = req->length, i;
++	u32 *w = req->buf;
++
++	if (!out_trace.ent || slot < 0 || slot >= OUT_SPAN_SLOTS ||
++	    !out_span_len_ok(n) || n > prm->max_psize ||
++	    ((unsigned long)req->buf & 3))
++		return;
++	for (i = 0; i < n / 4; i++)
++		w[i] = OUT_SPAN_MARKER;
++	out_span_arm[slot].gen = READ_ONCE(out_trace.h.gen);
++	out_span_arm[slot].length = n;
++	out_span_arm[slot].req = req;
++}
++
++/* completion, at entry: the span, or -1; disarms the slot either way */
++static s32 out_span_read(s16 slot, const struct usb_request *req)
++{
++	const u32 marker = OUT_SPAN_MARKER;
++	const u8 *mb = (const u8 *)&marker;
++	unsigned int n, i;
++	const u32 *w;
++	const u8 *b;
++	bool armed;
++
++	if (slot < 0 || slot >= OUT_SPAN_SLOTS)
++		return -1;
++	armed = out_span_arm[slot].req == req &&
++		out_span_arm[slot].gen == READ_ONCE(out_trace.h.gen) &&
++		out_span_arm[slot].length == req->length;
++	n = out_span_arm[slot].length;
++	out_span_arm[slot].req = NULL;
++	if (!armed)
++		return -1;
++	w = req->buf;
++	for (i = n / 4; i > 0; i--) {
++		if (w[i - 1] == marker)
++			continue;
++		b = (const u8 *)&w[i - 1];
++		if (b[3] != mb[3])
++			return i * 4;
++		if (b[2] != mb[2])
++			return i * 4 - 1;
++		if (b[1] != mb[1])
++			return i * 4 - 2;
++		return i * 4 - 3;
++	}
++	return 0;
+ }
+ 
+ /* completion context: one entry, bounded, no allocation */
+@@ -238,6 +342,16 @@
+ 		h->errors++;
+ 	if ((e->flags & OT_REQUEUED) && e->qret)
+ 		h->qerrors++;
++	if (e->span >= 0) {
++		h->span_measured++;
++		if (e->status == -ENODATA) {
++			h->span_expired++;
++			if (e->span > 0)
++				h->span_expired_written++;
++		}
++	} else if (out_span_len_ok(e->length)) {
++		h->span_unarmed++;
++	}
+ 	if (h->count < OUT_TRACE_CAP)
+ 		out_trace.ent[h->count++] = *e;
+ 	spin_unlock_irqrestore(&out_trace.lock, flags);
+@@ -305,7 +419,7 @@
+ 	unsigned long long pitched_rate_mil, p_pktsize_residue_mil,
+ 			residue_frames_mil, div_result;
+ 	bool trace = prm == &uac->c_prm;
+-	struct out_trace_ent ot = { .hw_ptr = -1 };
++	struct out_trace_ent ot = { .hw_ptr = -1, .span = -1 };
+ 	int qret;
+ 
+ 	if (trace) {
+@@ -315,6 +429,7 @@
+ 		ot.actual = req->actual;
+ 		ot.status = status;
+ 		ot.req = out_trace_req(prm, ep, req);
++		ot.span = out_span_read(ot.req, req);
+ 	}
+ 
+ 	/* i/f shutting down */
+@@ -447,6 +562,8 @@
+ 	}
+ 
+ exit:
++	if (trace)
++		out_span_fill(prm, ep, req);
+ 	qret = usb_ep_queue(ep, req, GFP_ATOMIC);
+ 	if (trace) {
+ 		ot.flags |= OT_REQUEUED;
+@@ -823,6 +940,7 @@
+ 			req->buf = prm->rbuf + i * uac_ep_request_bytes(ep);
+ 		}
+ 
++		out_span_fill(prm, ep, prm->reqs[i]);
+ 		if (usb_ep_queue(ep, prm->reqs[i], GFP_ATOMIC))
+ 			dev_err(dev, "%s:%d Error!\n", __func__, __LINE__);
+ 	}
+@@ -1837,7 +1955,7 @@
+ 	u32 gen;
+ 
+ 	if (i == 0) {
+-		seq_puts(m, "# usb_aoip_out_trace v1\n");
++		seq_puts(m, "# usb_aoip_out_trace v2\n");
+ 		seq_printf(m, "# gen=%u cap=%u count=%u total=%llu errors=%llu qerrors=%llu\n",
+ 			   h->gen, OUT_TRACE_CAP, h->count, h->total, h->errors,
+ 			   h->qerrors);
+@@ -1849,8 +1967,12 @@
+ 			   h->srate, h->maxpacket, h->mult, h->req_bytes,
+ 			   h->req_number, h->binterval, h->ssize, h->channels,
+ 			   h->speed);
++		seq_printf(m, "# span marker_bytes=%*phN lengths=1248,1344 measured=%llu unarmed=%llu expired=%llu expired_written=%llu\n",
++			   4, &(u32){ OUT_SPAN_MARKER }, h->span_measured,
++			   h->span_unarmed, h->span_expired,
++			   h->span_expired_written);
+ 		seq_puts(m, "# flags: 0x1 ep_disabled 0x2 shutdown 0x4 no_substream 0x8 not_running 0x10 copied 0x20 period 0x40 requeued\n");
+-		seq_puts(m, "gen\tidx\tmono_ns\tframe\tlength\tactual\tstatus\tqret\treq\thw_ptr\tflags\n");
++		seq_puts(m, "gen\tidx\tmono_ns\tframe\tlength\tactual\tstatus\tqret\treq\thw_ptr\tflags\tspan\n");
+ 		return 0;
+ 	}
+ 	if (i > it->h.count) {
+@@ -1873,9 +1995,9 @@
+ 		return SEQ_SKIP;
+ 	}
+ 
+-	seq_printf(m, "%u\t%lu\t%llu\t%u\t%u\t%u\t%d\t%d\t%d\t%d\t0x%x\n",
++	seq_printf(m, "%u\t%lu\t%llu\t%u\t%u\t%u\t%d\t%d\t%d\t%d\t0x%x\t%d\n",
+ 		   h->gen, i - 1, e.mono_ns, e.frame, e.length, e.actual,
+-		   e.status, e.qret, e.req, e.hw_ptr, e.flags);
++		   e.status, e.qret, e.req, e.hw_ptr, e.flags, e.span);
+ 	return 0;
+ }
+ 

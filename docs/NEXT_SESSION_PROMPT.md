@@ -63,6 +63,9 @@ control, endpoint trace and fractional rates are outstanding.
 expired in all three 96 kHz snapshots. At 48 on 2 x 672 the successful
 requests were all 576 bytes. See the handoff and `history/experiments/usb32/OUT-TRACE.md`.
 The controller zeroes the failed requests' byte counts.
+At 06:13 the span instrument showed 1152 then 0 bytes in each expired
+pair at 96 and 672 then 0 at 48. The gadget discarded a payload in both.
+The active-rate OUT request fix is for 48 only.
 
 ### Where it stands
 
@@ -301,7 +304,8 @@ mockup has nothing left unbuilt that this section knows of.
    Stopped again, open 12 of 15 complete at 665 after `reprime_low` at
    30 with a full block. No early empty wake, no close pair. See above.
    06:02 UTC: OUT trace bd7537f8, first 16377 / 16378 expire at 96.
-   At 48 on 2 x 672 only 576-byte successes. See the handoff for limits.
+   At 48 on 2 x 672 only 576-byte successes. The span run at 06:13
+   found 672 bytes in each first expired request at 48 and 1152 at 96.
 
 ## Pickup — 2026-11-24: phase 3 and the idle-phase owner are ACCEPTED, folded into the tree and merged to `main` (history; the Pi's state in it is superseded by the 2026-12-11 section, its rules still hold).
 

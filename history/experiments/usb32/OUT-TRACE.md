@@ -107,6 +107,50 @@ as well as the gap report. The driver sets `actual` to zero when completing
 expired requests with `-ENODATA`. These records alone cannot establish what
 the host sent on the wire. Timing gaps can also include interrupt latency.
 
+## Span (second diagnostic, `uac2-out-span-6.18.34.patch`)
+
+The dwc2 driver forces `actual` to 0 on an expired (`-ENODATA`) OUT request,
+so the trace cannot say whether data landed in its buffer. The span patch
+(GPL-2.0-only, incremental, `patch -p5` after the trace patch; preimage
+`e4a8e7ec...fb07`, postimage `8e9eeddc...42ba`; changes `u_audio.ko` only)
+measures that from the buffer itself. OUT only; IN is untouched.
+
+While the CPU owns an OUT request, the request's `length` bytes are filled
+with a repeating 4-byte marker (`0xa55ac33c` as a native word): before the
+first `usb_ep_queue()` of each start, and in the completion after the copy
+into the capture ring, just before the request is queued again. At the next
+completion, at entry and before any early exit, the last byte that differs
+from the marker gives `span` = its offset + 1 (0: no byte differs). It is a
+lower bound on how far the UDC wrote: written bytes that happen to equal the
+marker at the end are not counted. Only `span` leaves the kernel; no audio
+and no marker bytes.
+
+- Only for `length` 1248 (2 x 624) or 1344 (2 x 672), within the slot's
+  allocation, word-aligned. Fill and scan are word loops (at most 336
+  words each), no allocation, no lock.
+- A completion is measured only if its slot was armed for that same
+  request, length and generation; the slot is cleared on read. Anything
+  else (never armed, an earlier start, a stale request sharing the slot,
+  more than 64 slots) reports `span` -1 rather than reading an old buffer.
+- Cache: the buffer is mapped `DMA_FROM_DEVICE` at queue time, which on
+  arm64 cleans the marker to memory, and unmapped before the completion,
+  which invalidates the CPU's lines. If the UDC bounced the transfer
+  through its own buffer, or the map did not clean for `FROM_DEVICE`, the
+  span would be meaningless. DMA in 4-byte units can round a span up to a
+  multiple of 4.
+- The marker fill adds a ~1.3 kB write per completion beside the trace's
+  own cost.
+
+Format: the first line is `# usb_aoip_out_trace v2`, a header line
+`# span marker_bytes=... lengths=1248,1344 measured=N unarmed=N expired=N
+expired_written=N` (whole generation, past the cap: measured spans, known
+lengths not armed, expired completions measured, and of them span > 0), the
+flags line, and a `span` column after `flags`. `out-trace.py` reads both v1
+and v2. For v2 it also prints the expired spans' distribution (does 672 land
+on an expired 48 kHz request?), success span against `actual` (equal, over,
+under, as `actual->span` counts; what arrived at 96 kHz), and the spans of
+each expired run beside its count.
+
 ## Removing it
 
 Stop the candidate owner, run `sudo -n /usr/local/sbin/setup-usb-aoip-32 rollback`
