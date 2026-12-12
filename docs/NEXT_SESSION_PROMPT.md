@@ -2,6 +2,15 @@
 
 ## Start here — Mac first impulse callback at 88.2 kHz
 
+**Update 2026-12-12 20:24 UTC.** Read the last handoff entry and
+`outputs/latency/usb32-startio-20261212T195900Z/README.md`. The start-of-IO
+event did not recur: 0 in 24 opens over four fresh 88.2 kHz sessions, 0 in
+30 opens on the installed device at 48 kHz. With the reserving harness the
+first-impulse event is 0 in 25. The start event stands at 1 in 5 first
+opens, unexplained and rare; do not spend audio cuts hunting it unless it
+shows again. Back to the open list: the one-flow packet reversal, and the
+16-channel control and feedback-pair checks at 44.1 / 48.
+
 **Update 2026-12-12 19:30 UTC.** Read the last handoff entry and
 `outputs/latency/usb32-default882-20261212T192258Z/README.md`. With the
 reserving build (e14741c9) one 88.2 kHz USB32 first open had a clean
