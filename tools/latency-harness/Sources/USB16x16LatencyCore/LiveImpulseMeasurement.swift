@@ -36,9 +36,15 @@ public struct LiveMeasurementConfiguration: Codable, Equatable, Sendable {
     public var maximumLagMilliseconds: Double
     public var peakSearchRadiusSamples: Int
     public var otherChannelLoadAmplitude: Float
-    /// Opt-in (`--reserve-impulse-times`): reserve the impulse timestamp array
-    /// before IO starts. Nil when off, so the JSON keeps its old keys.
+    /// Reserve the impulse timestamp array before IO starts, so the IOProc's
+    /// first append does not allocate (224-250 us of a 363 us period at
+    /// 88.2 kHz / 32 frames without it). On unless false: nil (the default,
+    /// and every configuration written before 2026-12-12) reserves, false is
+    /// the A/B opt-out `--no-reserve-impulse-times`. The CLI always writes the
+    /// value, so a run's JSON says which it was.
     public var reserveImpulseTimes: Bool?
+    /// Whether the run reserves; see `reserveImpulseTimes`.
+    public var reservesImpulseTimes: Bool { reserveImpulseTimes != false }
     /// Opt-in (`--trace-impulse-timing`): fill the report's `impulseTiming`.
     public var traceImpulseTiming: Bool?
 
@@ -186,7 +192,7 @@ private final class MeasurementState: @unchecked Sendable {
             count: calculatedTotalFrames + calculatedMaximumLagFrames
         )
         // After every stored property is set; still before IO starts.
-        if configuration.reserveImpulseTimes == true {
+        if configuration.reservesImpulseTimes {
             impulseOutputSampleTimes.reserveCapacity(markers.count)
         }
     }

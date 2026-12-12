@@ -129,3 +129,26 @@ import Testing
     let old = try JSONDecoder().decode(LiveMeasurementConfiguration.self, from: Data(off.utf8))
     #expect(old == LiveMeasurementConfiguration())
 }
+
+@Test func impulseTimesReservedByDefault() {
+    #expect(LiveMeasurementConfiguration().reservesImpulseTimes)
+    #expect(LiveMeasurementConfiguration(reserveImpulseTimes: true).reservesImpulseTimes)
+    #expect(!LiveMeasurementConfiguration(reserveImpulseTimes: false).reservesImpulseTimes)
+}
+
+@Test func reserveImpulseTimesFlags() {
+    #expect(MeasureOptions.reserveImpulseTimes(reserveFlag: false, noReserveFlag: false) == true)
+    #expect(MeasureOptions.reserveImpulseTimes(reserveFlag: true, noReserveFlag: false) == true)
+    #expect(MeasureOptions.reserveImpulseTimes(reserveFlag: false, noReserveFlag: true) == false)
+    #expect(MeasureOptions.reserveImpulseTimes(reserveFlag: true, noReserveFlag: true) == nil)
+}
+
+@Test func optOutIsRecordedInConfigurationJSON() throws {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    let off = String(decoding: try encoder.encode(LiveMeasurementConfiguration(
+        reserveImpulseTimes: false)), as: UTF8.self)
+    #expect(off.contains("\"reserveImpulseTimes\":false"))
+    let decoded = try JSONDecoder().decode(LiveMeasurementConfiguration.self, from: Data(off.utf8))
+    #expect(!decoded.reservesImpulseTimes)
+}

@@ -133,11 +133,18 @@ timestamps, reports every impulse delay plus median/p95/p99/maximum, counts inpu
 and output timestamp discontinuities, and restores the original device buffer
 frame size before exiting.
 
+`measure` reserves the impulse timestamp array before IO starts, so the audio
+thread never grows it (default since 2026-12-12: without it the first append
+allocated and took 224-250 us of a 363 us period at 88.2 kHz / 32 frames; with
+it under 1 us). The JSON's `configuration.reserveImpulseTimes` says which a run
+did; a run without the key predates the default and did not reserve.
+`--no-reserve-impulse-times` turns it off, for A/B comparison only;
+`--reserve-impulse-times` is still accepted and only states the default; giving
+both is an error.
+
 Opt-in `measure` options (2026-12-12; off by default, the JSON is unchanged
 without them): `--lead-in-ms N` (0 < N <= 10000, default 500) sets the silence
-before the first impulse; `--reserve-impulse-times` reserves the impulse
-timestamp array before IO starts, so the audio thread never grows it;
-`--trace-impulse-timing` adds an `impulseTiming` object of scalars measured on
+before the first impulse; `--trace-impulse-timing` adds an `impulseTiming` object of scalars measured on
 the IOProc with `CLOCK_UPTIME_RAW` and read only after IO stopped: the callback
 that wrote the first impulse (index, entry frame, duration, time since the first
 callback), the first input and first output timestamp discontinuity (callback,

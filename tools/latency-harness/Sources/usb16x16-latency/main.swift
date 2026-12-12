@@ -31,7 +31,8 @@ private struct Arguments {
         var seconds = 60
         var loopChannels: Int?
         var leadInMilliseconds: Double?
-        var reserveImpulseTimes = false
+        var reserveFlag = false
+        var noReserveFlag = false
         var traceImpulseTiming = false
         var index = 2
         while index < values.count {
@@ -96,7 +97,10 @@ private struct Arguments {
                 leadInMilliseconds = parsed
                 index += 2
             case "--reserve-impulse-times":
-                reserveImpulseTimes = true
+                reserveFlag = true
+                index += 1
+            case "--no-reserve-impulse-times":
+                noReserveFlag = true
                 index += 1
             case "--trace-impulse-timing":
                 traceImpulseTiming = true
@@ -117,9 +121,11 @@ private struct Arguments {
         self.loopChannels = loopChannels
         // Measure-only options.
         if command != "measure",
-           leadInMilliseconds != nil || reserveImpulseTimes || traceImpulseTiming {
+           leadInMilliseconds != nil || reserveFlag || noReserveFlag || traceImpulseTiming {
             throw CLIError.usage
         }
+        guard let reserveImpulseTimes = MeasureOptions.reserveImpulseTimes(
+            reserveFlag: reserveFlag, noReserveFlag: noReserveFlag) else { throw CLIError.usage }
         self.leadInMilliseconds = leadInMilliseconds ?? LiveMeasurementConfiguration().leadInMilliseconds
         self.reserveImpulseTimes = reserveImpulseTimes
         self.traceImpulseTiming = traceImpulseTiming
@@ -152,10 +158,12 @@ private enum CLIError: Error, CustomStringConvertible {
               usb16x16-latency measure [--device NAME] [--buffer-frames N]
                   [--input-channel N] [--output-channel N] [--impulses N]
                   [--maximum-lag-ms N] [--other-channel-load-amplitude 0...0.25]
-                  [--lead-in-ms N] [--reserve-impulse-times] [--trace-impulse-timing]
+                  [--lead-in-ms N] [--no-reserve-impulse-times] [--trace-impulse-timing]
                   [--output FILE]
                   --lead-in-ms: 0 < N <= 10000, default 500
-                  --reserve-impulse-times: reserve the impulse timestamps before IO starts
+                  the impulse timestamps are reserved before IO starts (default);
+                  --no-reserve-impulse-times: do not, for A/B comparison only
+                  (--reserve-impulse-times is accepted and states the default; not both)
                   --trace-impulse-timing: add "impulseTiming" (callback timing scalars) to the JSON
             """
         case let .unknownArgument(argument):
@@ -202,7 +210,7 @@ do {
             leadInMilliseconds: arguments.leadInMilliseconds,
             maximumLagMilliseconds: arguments.maximumLagMilliseconds,
             otherChannelLoadAmplitude: arguments.otherChannelLoadAmplitude,
-            reserveImpulseTimes: arguments.reserveImpulseTimes ? true : nil,
+            reserveImpulseTimes: arguments.reserveImpulseTimes,
             traceImpulseTiming: arguments.traceImpulseTiming ? true : nil
         )
         try emit(

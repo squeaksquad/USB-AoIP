@@ -7,12 +7,12 @@
 opens at 750 ms: the unreserved first timestamp append takes 224–250 µs
 on the audio thread (period 362.8 µs), the reserved one under 1 µs. The
 +80 event did not recur, so the link to it is consistent and not shown.
-Proposed to the operator, not built: reserve by default in the harness.
+Since 18:50 UTC `measure` reserves by default (app e14741c9, opt-out
+`--no-reserve-impulse-times`), not yet run against the device.
 The feedback-pair gadget now starts without a password:
 `sudo -n /usr/local/sbin/setup-usb-aoip-32-fb start hb624 4`. Six
 root-owned owner logs are left in `/dev/shm` (76%); remove them first.
-The harness change is on `main`; the signed build was in a scratch
-directory and must be rebuilt. Still open: the one-flow packet reversal
+Still open: the one-flow packet reversal
 below, and the 16-channel control and feedback-pair checks at 44.1 / 48.
 
 **Update 2026-12-12 17:20 UTC onward.** Read the latest handoff and

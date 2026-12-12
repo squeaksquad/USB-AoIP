@@ -1,7 +1,7 @@
 import Foundation
 
-/// Options of `measure` that are off unless asked for. Parsing lives here so
-/// it can be tested without the executable or a device.
+/// Options of `measure`. Parsing lives here so it can be tested without the
+/// executable or a device.
 public enum MeasureOptions {
     /// Longest lead-in `--lead-in-ms` accepts. The capture is sized from it.
     public static let maximumLeadInMilliseconds: Double = 10_000
@@ -11,6 +11,15 @@ public enum MeasureOptions {
         guard let value = Double(text), value.isFinite,
               value > 0, value <= maximumLeadInMilliseconds else { return nil }
         return value
+    }
+
+    /// The impulse timestamp reservation from `measure`'s two flags. On by
+    /// default since 2026-12-12; `--no-reserve-impulse-times` turns it off (for
+    /// A/B comparison only) and `--reserve-impulse-times` only states the
+    /// default. Nil when both are given.
+    public static func reserveImpulseTimes(reserveFlag: Bool, noReserveFlag: Bool) -> Bool? {
+        if reserveFlag && noReserveFlag { return nil }
+        return !noReserveFlag
     }
 }
 
