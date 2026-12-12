@@ -244,6 +244,7 @@
 #include "seq_check.hpp"
 #include "servo.hpp"
 #include "starve.hpp"
+#include "prime_pair.hpp"
 
 #include <dirent.h>
 #include <poll.h>
@@ -402,6 +403,8 @@ struct Options {
     bool tie_pitch{false};
     // Experiment (2026-12-11): an empty wake is starved only under this Inferno depth (starve.hpp). 0 is off.
     long starve_floor{0};
+    // Experiment (2026-12-12): defer a prime taken on a close pair once (prime_pair.hpp).
+    bool prime_pair{false};
     // Touch this many kilobytes of the loop thread's stack before it turns real-time, so the
     // loop never grows its stack (a page fault that can sleep). Experiment of 2026-10-13; on by
     // default (64 KiB) since 2026-12-10, the optimization plan's phase 4. 0 is off.
@@ -496,6 +499,9 @@ struct Options {
                "  --starve-floor  experiment: a host that sends nothing counts as stopped only under this Inferno\n"
                "                depth (32..1024 frames; 0 or absent: under one gadget period + 16); over it the next\n"
                "                wait ends when the clock brings the depth down to it\n"
+               "  --prime-pair  experiment: a prime on the second block of a close pair (depth within 8 of the\n"
+               "                lead, the return queue high) is deferred once to the next block; only at --rate 96000\n"
+               "                --usb-period 96 --prime-drop 96 --tx-lead 256 --rx-queue 192 --capture-drain --tie-pitch\n"
                "  --stack-prefault   touch this much of the loop's stack (KiB) before it turns real-time;\n"
                "                     default 64, 0 is off\n"
                "  --no-mlock, --no-rt   for an unprivileged trial only\n",
@@ -526,6 +532,7 @@ Options parse_options(int argc, char** argv) {
         if (a == "--flow-trace") { o.flow_trace = true; continue; }
         if (a == "--capture-drain") { o.capture_drain = true; continue; }
         if (a == "--tie-pitch") { o.tie_pitch = true; continue; }
+        if (a == "--prime-pair") { o.prime_pair = true; continue; }
         if (a == "--no-monitor") { o.no_monitor = true; continue; }
         if (a == "--no-usb-return") { o.no_usb_return = true; continue; }
         if (a == "--no-dante-tx") { o.no_dante_tx = true; continue; }
@@ -605,6 +612,13 @@ Options parse_options(int argc, char** argv) {
     if (o.dante_rx_channels < 1 || o.dante_rx_channels > usb16x16::kMaxDanteRx ||
         o.dante_tx_channels < 1 || o.dante_tx_channels > usb16x16::kMaxDanteTx) {
         usage("--dante-rx-channels and --dante-tx-channels must be 1 to 32");
+    }
+    if (o.prime_pair && !usb16x16::owner::prime_pair_config_ok(o.rate, static_cast<std::int64_t>(o.usb_period), o.prime_drop,
+                                                               static_cast<std::int64_t>(o.tx_lead),
+                                                               static_cast<std::int64_t>(o.rx_queue), o.capture_drain,
+                                                               o.tie_pitch)) {
+        usage("--prime-pair needs --rate 96000 --usb-period 96 --prime-drop 96 --tx-lead 256 --rx-queue 192 "
+              "--capture-drain --tie-pitch");
     }
     if (o.dsp_preset.empty() && (!o.dsp_live_file.empty() || !o.dsp_live_status.empty())) {
         usage("--dsp-live-file needs --dsp-preset: there is no stage to update");
@@ -754,12 +768,14 @@ enum class FlowKind : int {
     pull_big,           // a pull of more than 1.5 periods
     // Out, appended so the names above keep their values.
     wait_short,         // --starve-floor: an empty wake over the floor, the direction stays in flow
+    pair_defer,         // --prime-pair: a close pair with the return queue high, this block discarded
+    pair_pass,          // --prime-pair: a close pair by depth, the return queue not high, primed as usual
 };
 constexpr const char* kFlowKindNames[] = {
     "armed", "prime", "reprime_resync", "reprime_low", "reprime_high", "idle_starved", "idle_wakes", "idle_fault",
     "idle_detach", "block_frames", "block_late", "block_early", "flowing", "stop_idle", "stop_slack", "stop_fault",
-    "stop_detach", "pull_late", "pull_early", "pull_big", "wait_short"};
-static_assert(std::size(kFlowKindNames) == static_cast<std::size_t>(FlowKind::wait_short) + 1,
+    "stop_detach", "pull_late", "pull_early", "pull_big", "wait_short", "pair_defer", "pair_pass"};
+static_assert(std::size(kFlowKindNames) == static_cast<std::size_t>(FlowKind::pair_pass) + 1,
               "every FlowKind has a name");
 struct FlowEntry {
     std::atomic<std::int64_t> kind{0};
@@ -769,6 +785,7 @@ struct FlowEntry {
     std::atomic<std::int64_t> depth{0};        // out: Inferno depth before this wake's commit; back: gadget queue before the write
     std::atomic<std::int64_t> interval_ns{0};  // since the last non-zero block or pull (0: none yet)
     std::atomic<std::int64_t> count{0};        // out: host frames this session; back: frames written since the prime
+    std::atomic<std::int64_t> rx_queue{0};     // pair_*: the gadget playback queue the wake before left
 };
 struct FlowTrace {
     static constexpr std::uint64_t kEntries = 256;
@@ -779,7 +796,7 @@ struct FlowTrace {
 // The loop's side. The release fence orders the last entry's `written` before
 // this entry's fields, so a reader that sees any of them sees that `written`.
 void flow_record(FlowTrace& ring, FlowKind kind, std::int64_t at_ns, std::int64_t since_ns, std::int64_t frames,
-                 std::int64_t depth, std::int64_t interval_ns, std::int64_t count) noexcept {
+                 std::int64_t depth, std::int64_t interval_ns, std::int64_t count, std::int64_t rx_queue = 0) noexcept {
     const std::uint64_t slot = ring.written.load(std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_release);
     FlowEntry& e = ring.entries[slot % FlowTrace::kEntries];
@@ -790,6 +807,7 @@ void flow_record(FlowTrace& ring, FlowKind kind, std::int64_t at_ns, std::int64_
     e.depth.store(depth, std::memory_order_relaxed);
     e.interval_ns.store(interval_ns, std::memory_order_relaxed);
     e.count.store(count, std::memory_order_relaxed);
+    e.rx_queue.store(rx_queue, std::memory_order_relaxed);
     ring.written.store(slot + 1, std::memory_order_release);
 }
 
@@ -848,6 +866,8 @@ struct Telemetry {
     std::atomic<std::uint64_t> tx_unanchored{0};          // --prime-drop primes that had to skip silence
     std::atomic<std::int64_t> tx_drained{0};              // --capture-drain: frames discarded at the last idle
     std::atomic<std::int64_t> tx_first_block{0};          // the last session: frames in its first block (discarded)
+    std::atomic<std::uint64_t> tx_pair_deferred{0};       // --prime-pair: primes deferred a block
+    std::atomic<std::uint64_t> tx_pair_passed{0};         // --prime-pair: close pairs primed as usual (return queue not high)
     // Diagnostic: the wakes from the first block to the prime of the last session (PRIMETRACE).
     static constexpr int kPrimeTrace = 8;
     std::atomic<int> prime_trace_n{0};
@@ -978,6 +998,7 @@ void print_flow(FlowTrace& ring, const char* dir, std::uint64_t& printed, std::i
         const std::int64_t depth = e.depth.load(std::memory_order_relaxed);
         const std::int64_t interval = e.interval_ns.load(std::memory_order_relaxed);
         const std::int64_t count = e.count.load(std::memory_order_relaxed);
+        const std::int64_t rx_queue = e.rx_queue.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         // The loop may be writing this slot again (it is a whole ring ahead): not printed.
         if (ring.written.load(std::memory_order_relaxed) - printed >= FlowTrace::kEntries) {
@@ -985,12 +1006,16 @@ void print_flow(FlowTrace& ring, const char* dir, std::uint64_t& printed, std::i
             continue;
         }
         const bool out = dir[0] == 'o';
+        const bool pair = kind == static_cast<std::int64_t>(FlowKind::pair_defer) ||
+                          kind == static_cast<std::int64_t>(FlowKind::pair_pass);
+        char pair_text[40] = "";
+        if (pair) std::snprintf(pair_text, sizeof pair_text, " rx_queue=%" PRId64, rx_queue);
         std::printf("FLOWTRACE dir=%s kind=%s t=%.6f wall=%.6f %s=%.3f frames=%" PRId64 " %s=%" PRId64
-                    " interval_us=%" PRId64 " count=%" PRId64 "\n",
+                    " interval_us=%" PRId64 " count=%" PRId64 "%s\n",
                     dir, kind >= 0 && kind < static_cast<std::int64_t>(std::size(kFlowKindNames)) ? kFlowKindNames[kind] : "?",
                     static_cast<double>(at - started) / 1e9, wall - static_cast<double>(now - at) / 1e9,
                     out ? "since_prime_ms" : "since_flow_ms", static_cast<double>(since) / 1e6, frames,
-                    out ? "depth" : "queue", depth, interval / 1000, count);
+                    out ? "depth" : "queue", depth, interval / 1000, count, pair_text);
     }
     if (lost != 0) std::printf("FLOWTRACE dir=%s kind=lost entries=%" PRIu64 "\n", dir, lost);
     std::fflush(stdout);
@@ -2155,6 +2180,13 @@ struct UsbHalf {
     unsigned starve_rate{48000};
     std::int64_t starve_now{0};
     std::int64_t tx_wait_deadline{0};
+    // --prime-pair: on; the next armed block is the first since idle -> armed; the frames idle
+    // discarded; and this wake deferred a prime, so the end-of-wake idle top-up is skipped.
+    bool prime_pair{false};
+    bool tx_pair_first{false};
+    std::int64_t tx_idle_block{0};
+    bool tx_hold_pointer{false};
+    std::int64_t rx_target{0};   // --rx-queue, for the rule
     // PRIMETRACE: the wakes from the first block to the prime (us, frames, depth, clock, IN taken).
     int trace_n{0};
     std::int64_t trace_t0{0}, trace_c0{0}, trace_k0{0};
@@ -2794,6 +2826,8 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
         // The first block after silence is whatever the gadget had queued: discard it and prime on the next.
         t.tx_first_block.store(frames, std::memory_order_relaxed);
         trace_wake(usb, net, frames, depth, true);
+        usb.tx_pair_first = usb.prime_pair;
+        usb.tx_idle_block = frames;
         set_tx_state(usb, TxState::armed, t);
         return true;
     }
@@ -2807,11 +2841,15 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
                      frames, depth, usb.flow_out_interval);
         }
         t.tx_reprimes.fetch_add(1, std::memory_order_relaxed);
+        usb.tx_pair_first = false;
         set_tx_state(usb, TxState::armed, t);
         return true;
     }
     if (usb.tx == TxState::armed) {
         trace_wake(usb, net, frames, depth, false);
+        // --prime-pair: only the first block since idle -> armed can be deferred, whatever happens to it.
+        const bool pair_first = usb.tx_pair_first;
+        usb.tx_pair_first = false;
         // Still above the lead: let the clock take it down. With --capture-drain (whose
         // session starts on a period boundary) a depth one short of the lead waits too: the
         // first block was then read on the grid's tick a frame before the second landed,
@@ -2824,6 +2862,36 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
         // its backlog over more than one wake), and a prime made then is deeper
         // than the lead by whatever arrives next: 37 frames on 2026-10-09.
         if (static_cast<snd_pcm_uframes_t>(frames) > handles.capture.period + handles.capture.period / 2) return true;
+        if (pair_first) {
+            // --prime-pair: this block came with the one idle discarded. rx_last_after is still the
+            // previous wake's (service_rx runs after this).
+            usb16x16::owner::PrimePairWake w;
+            w.first_after_idle = true;
+            w.idle_block = usb.tx_idle_block;
+            w.frames = frames;
+            w.period = static_cast<std::int64_t>(handles.capture.period);
+            w.depth = depth;
+            w.lead = lead;
+            w.rx_primed = usb.rx_primed;
+            w.rx_flowing = usb.rx_flowing;
+            w.rx_last_after = usb.rx_last_after;
+            w.rx_target = usb.rx_target;
+            const usb16x16::owner::PrimePairVerdict verdict = usb16x16::owner::prime_pair_decide(w);
+            if (verdict != usb16x16::owner::PrimePairVerdict::none) {
+                const bool defer = verdict == usb16x16::owner::PrimePairVerdict::defer;
+                (defer ? t.tx_pair_deferred : t.tx_pair_passed).fetch_add(1, std::memory_order_relaxed);
+                if (usb.flow_trace) {
+                    flow_record(t.flow_out, defer ? FlowKind::pair_defer : FlowKind::pair_pass, usb.flow_now,
+                                usb.flow_now - usb.flow_out_ref, frames, depth, usb.flow_out_interval, usb.out_count,
+                                usb.rx_last_after);
+                }
+                if (defer) {
+                    // Discarded like the first; the pointer stays where this wake found it.
+                    usb.tx_hold_pointer = true;
+                    return true;
+                }
+            }
+        }
         // Land this block so that the pointer ends exactly `lead` ahead of the
         // clock: skip forward over silence, or drop the block's oldest frames.
         const std::int64_t room = lead - depth;
@@ -3265,7 +3333,10 @@ bool service(NetHalf& net, UsbHalf& usb, UsbHandles& handles, const Options& o, 
 
     // With nothing flowing out, the lead is kept up with silence; or, while a
     // Dante source is audible, with the stage's output of the ring's frames.
-    if (usb.tx != TxState::flow && depth < static_cast<std::int64_t>(net.lead)) {
+    // --prime-pair: a deferred prime leaves the pointer where the wake found it, this wake only.
+    const bool hold_pointer = usb.tx_hold_pointer;
+    usb.tx_hold_pointer = false;
+    if (usb.tx != TxState::flow && !hold_pointer && depth < static_cast<std::int64_t>(net.lead)) {
         const auto top_up = static_cast<snd_pcm_uframes_t>(static_cast<std::int64_t>(net.lead) - depth);
         if (net_mixing(usb, net)) {
             if (!usb.net_rendering) {
@@ -3315,8 +3386,13 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, on_signal);
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
 
-    char starve_floor_text[32] = "";
+    char starve_floor_text[48] = "";
     if (options.starve_floor != 0) std::snprintf(starve_floor_text, sizeof starve_floor_text, " starve_floor=%ld", options.starve_floor);
+    // And the paired prime, only when on (appended to the same text, so the format is unchanged).
+    if (options.prime_pair) {
+        const std::size_t used = std::strlen(starve_floor_text);
+        std::snprintf(starve_floor_text + used, sizeof starve_floor_text - used, " prime_pair=1");
+    }
     std::printf("START usb16x16-dante-owner mode=%s pcm=%s rate=%u period=%lu buffer=%lu tx_lead=%lu guard=%lu priority=%d "
                 "mlock=%d rt=%d seconds=%u usb=%s usb_period=%lu usb_buffer=%lu rx_queue=%lu rx_slack=%lu kp=%g ki=%g "
                 "seed_ppm=%g seed_from_file=%d prime_drop=%ld capture_drain=%d idle_phase_us=%ld%s%s%s%s\n",
@@ -3395,6 +3471,8 @@ int main(int argc, char** argv) {
     usb.capture_drain = options.capture_drain;
     usb.starve_floor = options.starve_floor;
     usb.starve_rate = options.rate;
+    usb.prime_pair = options.prime_pair;
+    usb.rx_target = static_cast<std::int64_t>(options.rx_queue);
     TelemetryContext telemetry_context{&telemetry, options.log_every, options.no_usb, options.event_trace,
                                        options.flow_trace};
     StewardContext steward_context{&options, &telemetry, &handles};
@@ -3696,6 +3774,10 @@ int main(int argc, char** argv) {
                     telemetry.pitch_write_errors.load(), telemetry.servo_rejected.load(), usb.tx_servo.integral(),
                     usb.rx_servo.integral(), telemetry.out_holes.load(), telemetry.out_hole_max.load(),
                     telemetry.back_holes.load(), telemetry.back_hole_max.load());
+    }
+    if (!options.no_usb && options.prime_pair) {
+        std::printf("PRIMEPAIRSUMMARY deferred=%" PRIu64 " passed=%" PRIu64 "\n", telemetry.tx_pair_deferred.load(),
+                    telemetry.tx_pair_passed.load());
     }
     if (net.ring_enabled) {
         std::printf("NETRINGSUMMARY calibrated=%d offset=%" PRId64 " net_ring_underruns=%" PRIu64 " net_ring_overruns=%" PRIu64
