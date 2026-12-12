@@ -2,6 +2,16 @@
 
 ## Start here — Mac first impulse callback at 88.2 kHz
 
+**Update 2026-12-12 23:50 UTC.** Read the last two handoff entries and
+`outputs/latency/usb32-anchor-20261212T230759Z/README.md`. `--prime-anchor` is built (candidate 01ee5956, development
+line, not installed) and measured at 32 channels: no late open in 33
+(48 kHz 351–354, 44.1 kHz 346–347, 96 kHz 643–644); at 44.1 ten starts on
+the phase that used to read 395–396 read 346–347. Open on it: the 1–3
+sample spread per rate (48 was exact at 368), one gadget playback underrun
+between opens at 44.1, the 96 kHz late phase not yet met, 88.2 and 16
+channels not run, and no battery. Nine root-owned owner logs sit in
+`/dev/shm` (73%, copies on disk); clear them before more flow-trace runs.
+
 **Update 2026-12-12 22:16 UTC.** Read the last handoff entry (FOUND
 22:16). The late open at 44.1 and 96 kHz is located from the existing flow
 traces: the return's start and the outgoing prime are both taken on the

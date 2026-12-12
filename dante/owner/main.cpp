@@ -254,6 +254,7 @@
 #include "seq_check.hpp"
 #include "servo.hpp"
 #include "starve.hpp"
+#include "prime_anchor.hpp"
 #include "prime_pair.hpp"
 #include "prime_return.hpp"
 
@@ -421,6 +422,8 @@ struct Options {
     // Experiment (2026-12-12): defer a prime taken on a close pair once (prime_pair.hpp).
     bool prime_pair{false};
     bool prime_return{false};
+    // Experiment (2026-12-12): the return's start and the outgoing prime each land on their own figure (prime_anchor.hpp).
+    bool prime_anchor{false};
     bool wait_tx_summary{false};
     // Touch this many kilobytes of the loop thread's stack before it turns real-time, so the
     // loop never grows its stack (a page fault that can sleep). Experiment of 2026-10-13; on by
@@ -525,6 +528,8 @@ struct Options {
                "  --prime-pair  experiment: a prime on the second block of a close pair (depth within 8 of the\n"
                "                lead, the return queue high) is deferred once to the next block; only at --rate 96000\n"
                "                --usb-period 96 --prime-drop 96 --tx-lead 256 --rx-queue 192 --capture-drain --tie-pitch\n"
+               "  --prime-anchor  experiment: the return's first flowing wake writes only what the host pulled, and the\n"
+               "                outgoing prime lands at the lead whatever --prime-drop says; needs --capture-drain\n"
                "  --stack-prefault   touch this much of the loop's stack (KiB) before it turns real-time;\n"
                "                     default 64, 0 is off\n"
                "  --no-mlock, --no-rt   for an unprivileged trial only\n",
@@ -558,6 +563,7 @@ Options parse_options(int argc, char** argv) {
         if (a == "--prime-return") { o.prime_return = true; continue; }
         if (a == "--wait-tx-summary") { o.wait_tx_summary = true; continue; }
         if (a == "--prime-pair") { o.prime_pair = true; continue; }
+        if (a == "--prime-anchor") { o.prime_anchor = true; continue; }
         if (a == "--starve-wait38") { o.starve_wait38 = true; continue; }
         if (a == "--no-monitor") { o.no_monitor = true; continue; }
         if (a == "--no-usb-return") { o.no_usb_return = true; continue; }
@@ -656,6 +662,9 @@ Options parse_options(int argc, char** argv) {
         usage("--prime-pair needs --rate 96000 --usb-period 96 --prime-drop 96 --tx-lead 256 --rx-queue 192 "
               "--capture-drain --tie-pitch");
     }
+    if (o.prime_anchor && (o.prime_pair || o.prime_return)) usage("--prime-anchor goes with neither --prime-pair nor --prime-return");
+    // The landing relies on the prime being taken on a capture wake.
+    if (o.prime_anchor && !o.capture_drain) usage("--prime-anchor needs --capture-drain");
     if (o.dsp_preset.empty() && (!o.dsp_live_file.empty() || !o.dsp_live_status.empty())) {
         usage("--dsp-live-file needs --dsp-preset: there is no stage to update");
     }
@@ -2257,6 +2266,7 @@ struct UsbHalf {
     // discarded; and this wake deferred a prime, so the end-of-wake idle top-up is skipped.
     bool prime_pair{false};
     bool prime_return{false};
+    bool prime_anchor{false};   // --prime-anchor (prime_anchor.hpp)
     usb16x16::owner::ReturnPrime return_prime;
     bool tx_pair_first{false};
     std::int64_t tx_idle_block{0};
@@ -2983,7 +2993,12 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
         const std::int64_t room = lead - depth;
         std::int64_t take = std::min<std::int64_t>(frames, room);
         std::int64_t skip = room - take;
-        if (usb.prime_drop >= 0) {
+        if (usb.prime_anchor) {
+            // --prime-anchor: the same landing from the tested rule; the constant drop is not used.
+            const usb16x16::owner::AnchorLanding land = usb16x16::owner::anchor_land(frames, depth, lead);
+            take = land.take;
+            skip = land.skip;
+        } else if (usb.prime_drop >= 0) {
             // A constant drop, committed at the pointer as it stands; silence only if that
             // would leave too little before the next block arrives.
             const bool align = usb.return_prime.armed && usb.rx_flowing && usb.rx_primed && !resynced &&
@@ -3134,8 +3149,11 @@ void service_rx(UsbHalf& usb, UsbHandles& handles, const Options& o, const std::
     }
     store_min(t.rx_depth_min, queue);
     store_max(t.rx_depth_max, queue);
+    // --prime-anchor: this wake found the host's first pull.
+    bool first_pull = false;
     // The host is pulling when the queue went down since the last write.
     if (usb.rx_last_after - queue > 0) {
+        first_pull = !usb.rx_flowing;
         if (usb.flow_trace) flow_pull(usb, handles, t, usb.rx_last_after - queue, queue);
         usb.rx_idle_wakes = 0;
         if (!usb.rx_flowing && usb.tie_pitch) {
@@ -3178,11 +3196,15 @@ void service_rx(UsbHalf& usb, UsbHandles& handles, const Options& o, const std::
     // With the host pulling, the queue may run over the target by the slack
     // before anything is dropped. With no host it is held at the target, so
     // that the depth is the chosen one at the moment a host starts.
-    const std::int64_t limit = usb.rx_flowing ? target + static_cast<std::int64_t>(o.rx_slack) : target;
+    // --prime-anchor: the wake that found the first pull is held at the target too, so only
+    // what the host pulled is written; what it does not take was never in a flowing queue.
+    const bool anchored = usb.prime_anchor && first_pull;
+    const std::int64_t limit = usb16x16::owner::anchor_return_limit(anchored, usb.rx_flowing, target,
+                                                                    static_cast<std::int64_t>(o.rx_slack));
     const std::int64_t room = std::max<std::int64_t>(0, limit - queue);
     const std::int64_t take = std::min<std::int64_t>(frames, room);
     if (frames > take) {
-        (usb.rx_flowing ? t.rx_overflow : t.rx_idle_discards)
+        (usb.rx_flowing && !anchored ? t.rx_overflow : t.rx_idle_discards)
             .fetch_add(static_cast<std::uint64_t>(frames - take), std::memory_order_relaxed);
     }
     if (usb.impulse_trace && usb.rx_flowing) {
@@ -3497,6 +3519,11 @@ int main(int argc, char** argv) {
         const std::size_t used = std::strlen(starve_floor_text);
         std::snprintf(starve_floor_text + used, sizeof starve_floor_text - used, " prime_pair=1");
     }
+    // And the anchored prime (never with prime_pair, so the text stays inside its 64 bytes).
+    if (options.prime_anchor) {
+        const std::size_t used = std::strlen(starve_floor_text);
+        std::snprintf(starve_floor_text + used, sizeof starve_floor_text - used, " prime_anchor=1");
+    }
     std::printf("START usb16x16-dante-owner mode=%s pcm=%s rate=%u period=%lu buffer=%lu tx_lead=%lu guard=%lu priority=%d "
                 "mlock=%d rt=%d seconds=%u usb=%s usb_period=%lu usb_buffer=%lu rx_queue=%lu rx_slack=%lu kp=%g ki=%g "
                 "seed_ppm=%g seed_from_file=%d prime_drop=%ld capture_drain=%d idle_phase_us=%ld%s%s%s%s\n",
@@ -3579,6 +3606,7 @@ int main(int argc, char** argv) {
     usb.starve_rate = options.rate;
     usb.prime_pair = options.prime_pair;
     usb.prime_return = options.prime_return;
+    usb.prime_anchor = options.prime_anchor;
     usb.rx_target = static_cast<std::int64_t>(options.rx_queue);
     TelemetryContext telemetry_context{&telemetry, options.log_every, options.no_usb, options.event_trace,
                                        options.flow_trace};
