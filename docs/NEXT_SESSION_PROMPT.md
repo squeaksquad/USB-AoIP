@@ -2,6 +2,19 @@
 
 ## Start here — Mac first impulse callback at 88.2 kHz
 
+**Update 2026-12-12 21:20 UTC.** Read the last handoff entry (FOUND
+21:20). The late open at 44.1 and 96 kHz is located from the existing flow
+traces: the return's start and the outgoing prime are both taken on the
+idle grid and normally cancel; when they land on different ticks the
+return queue starts a block deep and tied pitch keeps it. The sum of
+frames pulled at the return's start and the first-pair interval in frames
+is one period short on every late open (15–16 against 60 at 44.1, 15
+against 99–110 at 96) and constant on every good one. Proposed, waiting
+for the operator: one option, off by default, that anchors each direction
+on its own (return start writes only what the host pulled; outgoing prime
+lands at the lead). Not built. It moves the level at every rate, so it is
+a new operating point.
+
 **Update 2026-12-12 20:50 UTC.** Read the last handoff entry and
 `outputs/latency/usb32-fblow-20261212T202636Z/README.md`. Feedback pair
 at 32 channels: 48 kHz 368 on ten opens and 800 loaded, unchanged;
