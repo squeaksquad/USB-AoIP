@@ -57,7 +57,7 @@ complete opens on hb624 at 32 / 96, fourteen at 631–632. Open 12 read
 665 after a full block at depth 30 triggered `reprime_low`. No empty
 wake there. Neither the close-pair rule nor the early stall wait was
 exercised. See the trace before changing the floor. The 16-channel
-control, endpoint trace and fractional rates are outstanding.
+control remains outstanding. Later trace and fractional runs follow.
 
 **OUT trace 2026-12-12 06:02 UTC.** The first 16377 / 16378 pair
 expired in all three 96 kHz snapshots. At 48 on 2 x 672 the successful
@@ -69,6 +69,10 @@ At 06:26 the active-rate OUT patch after trace v1 passed all six 672-byte
 packets at 48 on 2 x 672. Second open had one discontinuity each way.
 Both splits showed the first 16377 delay at 48 without expiry. At 96
 the request length stays full and the cause of the expiry is still open.
+
+**Fractional rates, original hb624, eba27765 with both options.**
+44.1 kHz at 06:43 UTC gave 351–352 on nine opens, 395 on open 5.
+All 800 loaded impulses at 352. No re-prime or return hole.
 
 ### Where it stands
 
@@ -311,6 +315,7 @@ mockup has nothing left unbuilt that this section knows of.
    found 672 bytes in each first expired request at 48 and 1152 at 96.
    06:26 UTC: uac2-out-rate after trace fixed the seven-frame loss at 48.
    One discontinuity each way on the second 672 open. Keep hb624.
+   06:43 UTC: 44.1 on hb624, nine at 351–352, one 395, loaded 352 x800.
 
 ## Pickup — 2026-11-24: phase 3 and the idle-phase owner are ACCEPTED, folded into the tree and merged to `main` (history; the Pi's state in it is superseded by the 2026-12-11 section, its rules still hold).
 

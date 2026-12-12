@@ -19525,3 +19525,9 @@ in `docs/NEXT_SESSION_PROMPT.md` (2026-11-24 section). Not in
 
 - In all four 48 kHz snapshots on both splits, the first target 16377 also arrived late (220.682 to 221.960 us after 16376), but 16378 followed in 35.518 to 38.444 us, both successful at 576 bytes. The same timing at 96 ends with two expiries.
 - Left: rollback, service down 06:24:12 to 06:25:24, installed versions back, trace gone, check ok at 06:26:29 rate 6012 restarts 0. All three attempts 2 min 49 s down.
+
+**MEASURED 2026-12-12 06:27-06:43 UTC (32 / 44.1, original hb624 9e62451d, four requests, eba27765 direct, `--tie-pitch --starve-floor 41 --flow-trace --event-trace --chan-holes 8`, 32 frames, load 0.1, loop eight): six opens 352, three 351 and one 395. Loaded 800 at 352 throughout.** Evidence `outputs/latency/usb32-fractional-20261212T062700Z/r44100-*` (a78c07d, complete stopped owner log compressed losslessly).
+
+- Chat interruption killed the first Mac harness, candidate still active. Excluded the incomplete open, resumed with ten fresh opens and the long run on the same owner. Twelve links including that partial open. No re-prime, capture or playback fault or return hole. Frequent fractional blocks, 303775 wait_short events over the whole log. All eleven retained runs score 1.000, discontinuities 0 / 0, out_holes +1 per open.
+- Each short open held its level for all 100 impulses. Timeline 497 / 496 / 540. Open 5 at 395 had the shortest armed to prime interval (236 us) and highest found depth (117), others 364-766 us and 94-112. All discarded 50 then primed on 49. Loaded 800 timeline 497, depth 112 at 369 us.
+- Service down 06:28:26 to 06:40:57 (12 min 31 s plus rate switches). Rolled back, check ok rate 5525, four back at 48, check ok rate 6012 restarts 0 at 06:43:32.
