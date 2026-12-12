@@ -34,7 +34,112 @@
 > in the open lists below is closed except the access point's own cure.
 > Next: `docs/install/TO-VERIFY.md` items 1-7 and 23 on the development unit.
 
-## Current pickup — 2026-12-11: Dante TX 32 with the outputs matrix and Control Room Talkback are ACCEPTED at 48 and 96 kHz and promoted. Start here.
+## Current pickup — 2026-12-12: USB 32 x 32, three things left at the gadget. Start here.
+
+This section is the prompt for the next session, as the operator asked for it. What is
+installed has not changed since the 2026-12-11 section below, which still describes it.
+
+Use Opus 5.5 Medium subagents, or Sonnet 5.5 High, or even Sol 6.2 Medium as needed.
+
+Read `CLAUDE.md`, then item 6 of the 2026-12-11 section below, then the handoff's entries
+from 2026-12-11 21:00 UTC on:
+
+    grep -n '^\*\*\(FOUND\|DECIDED\|MEASURED\|IMPLEMENTED\|CORRECTION\).*2026-12-1[12]' PROJECT_HANDOFF.md
+
+Read in full the FOUND of 22:05-22:20 UTC (the stall and the `starved` rule), the MEASURED
+of 23:26-23:40 UTC (`--starve-floor`), and the two MEASURED entries of 2026-12-12
+(03:05-03:48 and 03:59-04:21 UTC). They are the starting point.
+`docs/design/dante/TIED_PITCH_DESIGN.md` is the tied-pitch design.
+
+### Where it stands
+
+USB 32 x 32 on the high-bandwidth gadget, candidate owner `eba27765`
+(`~/usb-16x16-work/dante-mode/owner/usb16x16-dante-owner-starve`, sources in
+`~/usb-16x16-work/owner-tie-src/`), with `--tie-pitch --starve-floor 41`, on the 2 x 624
+module (`setup-usb-aoip-32 start hb624`):
+
+- 48 kHz: 368 x100 on ten opens, `daw_timeline` 520.
+- 96 kHz: 630 on eight opens of ten, 726 on two; 800 loaded impulses 630 x799; no second
+  prime, no storm.
+
+Both options are needed at 96: the floor anchors the level, the tied pitch removes the
+zero-run storm. `hb` and `hb16` are the 2 x 672 build, which breaks 32 channels at 48 kHz:
+do not measure on them except to study that fault.
+
+### What the operator wants, in this order
+
+1. The late prime. One or two opens in ten at 96 kHz read one gadget period late (726 / 728
+   at 32 channels, 762 at 16). All five seen found the lead at 251-254 with the first two
+   blocks under 50 us apart; no prime found at 244 or under was late. Read the prime in
+   `service_tx` (`dante/owner/main.cpp`: the armed state, `wait_from`, the "ordinary block"
+   test, `--prime-drop`) and the handoff's history of it (grep `prime-drop`,
+   `anchored a block later`, `idle-phase`). Say what happens in those opens, show the
+   operator the fix before building it, then build it behind an option that is off by
+   default and test it: 32 / 96 on `hb624`, twenty opens, then 16 channels at 96.
+2. The host's stall. Once per open at 96 kHz, 0.7-1.8 s after the prime, the outgoing
+   stream stops for two microframes: 24 frames of lead lost, the first impulses 8 low. It is
+   there on 2 x 624 and 2 x 672, at any pitch, and is absent at 16 channels. Build an
+   instrumented module that logs the OUT endpoint's request lengths and status across that
+   second (the start-offset instrument in `history/experiments/kernel/` is the model) and
+   say whether the Mac or the gadget does it. Use the same instrument on 2 x 672 at 48 kHz
+   to test the guess that a packet of exactly one full transaction (7 frames, 672 bytes) is
+   what loses two microframes there. If it is, fix the patch properly so the packet split
+   no longer matters.
+3. 44.1 and 88.2 kHz on `hb624` with both options: ten opens each, then one 800-impulse
+   loaded run each. 88.2 needs the 10 s wait after the switch.
+
+Also locate, if it shows again: one 40-frame zero run in the return (`back_holes=1/40`)
+during the 96 kHz session of 04:08 UTC.
+
+Not in scope until the operator says: the service installer, a preset, the full battery,
+installing anything on the Pi.
+
+### How to run things
+
+- Helpers from the last session are in `history/experiments/usb32/run/` (`README.md`
+  there): `rate32.sh up RATE` / `down`, `holes-opens.sh N IMPULSES`, `setrate.swift`. Copy
+  them to the scratchpad and build `setrate`.
+- Gadget: `sudo -n /usr/local/sbin/setup-usb-aoip-32 start [1x|hb|hb624|hb16] [REQ]`,
+  `rollback`, `status`. It pins module hashes, so a new or rebuilt module needs the
+  operator's password once: ask with the secret prompt.
+- Candidate owner: build unprivileged on the Pi at `nice 19` with CI's flags, run with
+  `sudo -n /usr/local/sbin/usb16x16-dante-candidate start|stop`.
+- Owner diagnostics: `--flow-trace` (state changes, irregular blocks and pulls,
+  `wait_short` ride-throughs) and `--event-trace` (SERVO lines each second). `--flow-trace`
+  does not print a block under 1.5 periods late: the stall shows as the empty wake and the
+  `pull_early` about 233 us after it.
+- Rates: `dante-sync sync --rate N --interface en7` (`--allow-band-up` going to 2x). Always
+  return to 48000 at the end.
+- Every run stops `usb16x16-dante` (the studio's audio). Roll back, start the service and
+  wait for the start check `ok` before reporting, and say how long it was down.
+- The far loop is eight channels wide: judge soaks with `USB16X16_LOOP_CHANNELS=8`.
+
+### Things that will bite
+
+- zsh: `$P:usb-...` upper-cases the variable. Write `"${P}:path"`.
+- `rsync` on this Mac has no `--mkpath`; make the directory over ssh first.
+- `u_audio` sets a stream's pitch to nominal when the host starts it; `amixer` needs
+  `iface=PCM,name='Capture Pitch 1000000'`, set mid-stream.
+- At 96 kHz floor 41 is the lowest `--starve-floor` that keeps the 32-frame read-ahead; 48
+  does not ride out the stall from a lead of 62.
+- The lead after the stall is thin (about 46 before a commit against the re-prime limit of
+  32).
+- Never play `bitexact` without asking the operator to mute first.
+
+### Rules
+
+- Fable orchestrates and reviews; Opus 5.5 at medium effort implements, by
+  `delegate_task`. Check `ai-usage` before delegating. Read the diff and rerun the tests
+  yourself.
+- Handoff entries for every measurement and decision, in the file's style; update this
+  file and the `CLAUDE.md` map when the layout changes. Commit and push both repositories
+  (`outputs/` is the evidence repository) when a step is done.
+- `dante/owner/point-of-record/`, `install/dev-unit/*-src/` and anything pinned are
+  frozen: do not edit or re-pin them for this work.
+- If a result contradicts what the handoff says, stop and tell the operator before
+  building on it.
+
+## Pickup — 2026-12-11: Dante TX 32 with the outputs matrix and Control Room Talkback are ACCEPTED at 48 and 96 kHz and promoted (the installed state, still current; the USB 32 x 32 work in its item 6 continues in the 2026-12-12 section above).
 
 You are picking up the USB-AoIP project on `main`. Read `CLAUDE.md`, then this section, then
 the handoff's entries of 2026-12-11:
