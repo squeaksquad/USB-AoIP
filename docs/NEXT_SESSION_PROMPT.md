@@ -2,6 +2,18 @@
 
 ## Start here — Mac first impulse callback at 88.2 kHz
 
+**Update 2026-12-12 20:50 UTC.** Read the last handoff entry and
+`outputs/latency/usb32-fblow-20261212T202630Z/README.md`. Feedback pair
+at 32 channels: 48 kHz 368 on ten opens and 800 loaded, unchanged;
+44.1 kHz 352 or 395–396, decided at the prime (first two blocks under
+250 µs apart at depth 117–118 read one block late), six opens of ten.
+That is the late prime of item 1 below at another rate: `--prime-pair`
+is 96 kHz only and `--prime-return` 88.2 only, so a rate-general cure
+for the close first pair is the next design question; show it before
+building. Still not run: the pair's 16-channel control (needs a 16-channel
+mode in `setup-usb-aoip-32-fb`, the operator's password once). Six owner
+logs are root-owned in `/dev/shm` (44%).
+
 **Update 2026-12-12 20:24 UTC.** Read the last handoff entry and
 `outputs/latency/usb32-startio-20261212T195900Z/README.md`. The start-of-IO
 event did not recur: 0 in 24 opens over four fresh 88.2 kHz sessions, 0 in
