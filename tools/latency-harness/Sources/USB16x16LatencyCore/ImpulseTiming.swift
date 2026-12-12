@@ -43,6 +43,13 @@ public struct ImpulseTimingTrace: Codable, Equatable, Sendable {
     public var peakCallbackDurationNanoseconds: UInt64 = 0
     public var peakCallbackIndex: Int?
     public var peakCallbackEntryFrame: Int?
+    /// Duration of the first impulse's `append` to the impulse-time array.
+    public var firstMarkerAppendNanoseconds: UInt64?
+    /// Start of that append less entry of the callback it ran in.
+    public var firstMarkerAppendSinceEntryNanoseconds: UInt64?
+    /// Longest append over all impulses, and which impulse (0-based).
+    public var peakAppendNanoseconds: UInt64?
+    public var peakAppendMarkerIndex: Int?
 
     public init() {}
 }
@@ -60,6 +67,7 @@ public struct ImpulseTimingRecorder: Sendable {
     private var currentEntryNanoseconds: UInt64 = 0
     private var currentEntryFrame = 0
     private var currentWroteMarker = false
+    private var markersWritten = 0
 
     public init() {}
 
@@ -83,8 +91,20 @@ public struct ImpulseTimingRecorder: Sendable {
         }
     }
 
-    public mutating func markerWritten() {
+    /// An impulse was written; the two times bracket its `append`.
+    public mutating func markerWritten(appendStartNanoseconds: UInt64, appendEndNanoseconds: UInt64) {
         if trace.firstMarkerCallbackIndex == nil { currentWroteMarker = true }
+        let span = elapsed(from: appendStartNanoseconds, to: appendEndNanoseconds) ?? 0
+        if trace.firstMarkerAppendNanoseconds == nil {
+            trace.firstMarkerAppendNanoseconds = span
+            trace.firstMarkerAppendSinceEntryNanoseconds =
+                elapsed(from: currentEntryNanoseconds, to: appendStartNanoseconds)
+        }
+        if trace.peakAppendMarkerIndex == nil || span > (trace.peakAppendNanoseconds ?? 0) {
+            trace.peakAppendNanoseconds = span
+            trace.peakAppendMarkerIndex = markersWritten
+        }
+        markersWritten += 1
     }
 
     public mutating func end(exitNanoseconds: UInt64) {

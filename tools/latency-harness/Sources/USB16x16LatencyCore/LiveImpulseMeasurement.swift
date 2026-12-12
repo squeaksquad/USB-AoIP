@@ -245,8 +245,17 @@ private final class MeasurementState: @unchecked Sendable {
                 if impulseFrames.contains(absoluteFrame) {
                     samples[frame * outputChannels + configuration.outputChannel - 1] =
                         configuration.impulseAmplitude
-                    impulseOutputSampleTimes.append(outputSampleTime + Double(frame))
-                    if traceEnabled { timing.markerWritten() }
+                    if traceEnabled {
+                        let appendStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                        impulseOutputSampleTimes.append(outputSampleTime + Double(frame))
+                        let appendEnd = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                        timing.markerWritten(
+                            appendStartNanoseconds: appendStart,
+                            appendEndNanoseconds: appendEnd
+                        )
+                    } else {
+                        impulseOutputSampleTimes.append(outputSampleTime + Double(frame))
+                    }
                 } else if Self.impulseLength > 1,
                           (1..<Self.impulseLength).contains(where: { impulseFrames.contains(absoluteFrame - $0) }) {
                     samples[frame * outputChannels + configuration.outputChannel - 1] =

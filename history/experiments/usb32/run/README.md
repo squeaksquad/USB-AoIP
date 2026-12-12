@@ -96,3 +96,13 @@ default 0–20 ms window screens candidates by read time. It does not
 measure receiver latency. Check per-channel lengths, spacing and frame
 offsets directly before attributing an event. A missing match alone
 cannot establish where a dropout originated.
+
+### Feedback-pair gadget without a password
+
+Since 2026-12-12 the Pi has `/usr/local/sbin/setup-usb-aoip-32-fb`
+(93d34662, NOPASSWD): the installed `setup-usb-aoip-32` with the
+`u_audio` pin a1fcd6ab and `STAGING` at
+`~/usb-16x16-work/feedback-pair-YPnmgh`. Start with
+`sudo -n /usr/local/sbin/setup-usb-aoip-32-fb start hb624 4`; roll back
+with `setup-usb-aoip-32 rollback`. A copy is in
+`outputs/latency/usb32-span882-20261212T175847Z/`.

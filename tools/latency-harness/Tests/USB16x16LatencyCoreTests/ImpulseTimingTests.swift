@@ -19,13 +19,13 @@ import Testing
     // Callback 1: frame 32, output jumps +3, marker written, 400 ns.
     r.begin(entryNanoseconds: 2_000, entryFrame: 32)
     r.discontinuity(.output, deltaSamples: 3)
-    r.markerWritten()
+    r.markerWritten(appendStartNanoseconds: 2_100, appendEndNanoseconds: 2_130)
     r.end(exitNanoseconds: 2_400)
     // Callback 2: frame 64, input slips -32, a second output jump, another marker, 900 ns.
     r.begin(entryNanoseconds: 3_500, entryFrame: 64)
     r.discontinuity(.input, deltaSamples: -32)
     r.discontinuity(.output, deltaSamples: 7)
-    r.markerWritten()
+    r.markerWritten(appendStartNanoseconds: 3_600, appendEndNanoseconds: 3_610)
     r.end(exitNanoseconds: 4_400)
     // Callback 3: shorter, does not displace the peak.
     r.begin(entryNanoseconds: 5_000, entryFrame: 96)
@@ -46,6 +46,57 @@ import Testing
     #expect(t.peakCallbackDurationNanoseconds == 900)
     #expect(t.peakCallbackIndex == 2)
     #expect(t.peakCallbackEntryFrame == 64)
+    #expect(t.firstMarkerAppendNanoseconds == 30)
+    #expect(t.firstMarkerAppendSinceEntryNanoseconds == 100)
+    #expect(t.peakAppendNanoseconds == 30)
+    #expect(t.peakAppendMarkerIndex == 0)
+}
+
+@Test func recorderKeepsFirstAppendSpanAndPeakOverMarkers() {
+    var r = ImpulseTimingRecorder()
+    // Callback 0: no marker.
+    r.begin(entryNanoseconds: 1_000, entryFrame: 0)
+    r.end(exitNanoseconds: 1_050)
+    // Callback 1: marker 0 (append 2_200..2_250) and marker 1 (2_300..2_310).
+    r.begin(entryNanoseconds: 2_000, entryFrame: 32)
+    r.markerWritten(appendStartNanoseconds: 2_200, appendEndNanoseconds: 2_250)
+    r.markerWritten(appendStartNanoseconds: 2_300, appendEndNanoseconds: 2_310)
+    r.end(exitNanoseconds: 2_400)
+    // Callback 2: marker 2 is the longest append (800 ns).
+    r.begin(entryNanoseconds: 3_000, entryFrame: 64)
+    r.markerWritten(appendStartNanoseconds: 3_100, appendEndNanoseconds: 3_900)
+    r.end(exitNanoseconds: 4_000)
+    // Callback 3: marker 3 ties the peak and does not displace it.
+    r.begin(entryNanoseconds: 5_000, entryFrame: 96)
+    r.markerWritten(appendStartNanoseconds: 5_010, appendEndNanoseconds: 5_810)
+    r.end(exitNanoseconds: 5_900)
+
+    let t = r.trace
+    #expect(t.firstMarkerCallbackIndex == 1)
+    #expect(t.firstMarkerAppendNanoseconds == 50)
+    #expect(t.firstMarkerAppendSinceEntryNanoseconds == 200)
+    #expect(t.peakAppendNanoseconds == 800)
+    #expect(t.peakAppendMarkerIndex == 2)
+}
+
+@Test func appendSpanClampsWhenClockGoesBack() {
+    var r = ImpulseTimingRecorder()
+    r.begin(entryNanoseconds: 1_000, entryFrame: 0)
+    // Append starts before entry and ends before it starts: both clamp to 0.
+    r.markerWritten(appendStartNanoseconds: 900, appendEndNanoseconds: 800)
+    r.end(exitNanoseconds: 1_100)
+    let t = r.trace
+    #expect(t.firstMarkerAppendNanoseconds == 0)
+    #expect(t.firstMarkerAppendSinceEntryNanoseconds == 0)
+    #expect(t.peakAppendNanoseconds == 0)
+    #expect(t.peakAppendMarkerIndex == 0)
+}
+
+@Test func traceWithoutMarkersEncodesNoAppendKeys() throws {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    let json = String(decoding: try encoder.encode(ImpulseTimingTrace()), as: UTF8.self)
+    #expect(!json.contains("Append"))
 }
 
 @Test func discontinuityOnFirstCallbackHasNoPrevious() {
@@ -59,6 +110,8 @@ import Testing
     #expect(r.trace.peakCallbackDurationNanoseconds == 0)
     #expect(r.trace.peakCallbackIndex == 0)
     #expect(r.trace.firstMarkerCallbackIndex == nil)
+    #expect(r.trace.firstMarkerAppendNanoseconds == nil)
+    #expect(r.trace.peakAppendMarkerIndex == nil)
 }
 
 @Test func optionsOffKeepConfigurationJSONKeys() throws {
