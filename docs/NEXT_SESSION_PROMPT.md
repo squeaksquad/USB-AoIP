@@ -159,7 +159,14 @@ mockup has nothing left unbuilt that this section knows of.
    Linux host); (b) one open in ten a gadget period late (728), the prime's; (c) `hb16`
    at 96 and 32 / 48 with these options, not run, so 48 kHz is still not re-measured on
    2 x 672; (d) the option without `--tie-pitch`, to say which of the two is needed.
-   After it: 44.1 and 88.2, a preset, the service gadget and
+   MEASURED 2026-12-12 03:05 UTC: (d) both are needed (the floor alone anchors the level
+   at 630 but the zero-run storm returns and grows; tied, no storm). `hb16` at 96 with
+   both: 666 on eight opens, 762 on two. And FOUND: the 2 x 672 module (9044acd0) breaks
+   32 channels at 48 kHz with any owner options (two microframes lost about every 0.7 s);
+   the same owner reads 368 x100 on the `1x` module, plain and with both options. Every
+   96 kHz figure since 20:50 UTC on 2026-12-11 was on 2 x 672. Next: put 2 x 624
+   (9e62451d) back (the operator's password once) and repeat 32 / 96 and 32 / 48 with
+   both options there; then the late prime (728 / 762) and the stall. After it: 44.1 and 88.2, a preset, the service gadget and
    module installer with rollback, the full battery. The far loop is eight wide: a
    32-channel soak through Dante judges eight channels.
 
