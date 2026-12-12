@@ -145,7 +145,10 @@
 // at most the 1 ms tick; starve.hpp), so a late block is committed as usual
 // and a stopped host is still caught before the transmit thread's read-ahead
 // runs out. Under N it is today's path (idle, the capture drain). Only that
-// one wait is shortened; every other wait is the tick.
+// one wait is shortened; every other wait is the tick. With --starve-wait38
+// (experiment, off by default; only at 96 kHz with --starve-floor 41) the stop
+// test is the same but that wait is aimed at a depth of 38, with no 50 us
+// minimum (starve.hpp, starve_decide_wait38).
 //
 // With --impulse-trace (diagnostic, off by default) the loop finds impulse
 // onsets on channel 1 (above a quarter of half scale, as the host-driver
@@ -403,6 +406,8 @@ struct Options {
     bool tie_pitch{false};
     // Experiment (2026-12-11): an empty wake is starved only under this Inferno depth (starve.hpp). 0 is off.
     long starve_floor{0};
+    // Experiment (2026-12-12): with --starve-floor 41 at 96 kHz, aim the ride-through wait at 38 (starve.hpp).
+    bool starve_wait38{false};
     // Experiment (2026-12-12): defer a prime taken on a close pair once (prime_pair.hpp).
     bool prime_pair{false};
     // Touch this many kilobytes of the loop thread's stack before it turns real-time, so the
@@ -430,7 +435,7 @@ struct Options {
                "                     [--dante-tx-file PATH] [--dante-tx-status PATH] [--no-dante-tx]\n"
                "                     [--dante-rx-channels 16] [--dante-tx-channels 16]\n"
                "                     [--gap-trace MICROSECONDS] [--event-trace] [--seq-check N] [--chan-holes N] [--open-phase] [--impulse-trace] [--prime-drop D]\n"
-               "                     [--flow-trace] [--capture-drain] [--tie-pitch] [--starve-floor FRAMES]\n"
+               "                     [--flow-trace] [--capture-drain] [--tie-pitch] [--starve-floor FRAMES] [--starve-wait38]\n"
                "                     [--stack-prefault KILOBYTES]\n"
                "                     [--no-mlock] [--no-rt]\n"
                "  --no-usb    network half only: silence out, capture discarded, the gadget never opened\n"
@@ -499,6 +504,8 @@ struct Options {
                "  --starve-floor  experiment: a host that sends nothing counts as stopped only under this Inferno\n"
                "                depth (32..1024 frames; 0 or absent: under one gadget period + 16); over it the next\n"
                "                wait ends when the clock brings the depth down to it\n"
+               "  --starve-wait38  experiment: with --starve-floor 41 at --rate 96000 only, that wait ends when the\n"
+               "                clock brings the depth down to 38 (no 50 us minimum); the stop test stays under 41\n"
                "  --prime-pair  experiment: a prime on the second block of a close pair (depth within 8 of the\n"
                "                lead, the return queue high) is deferred once to the next block; only at --rate 96000\n"
                "                --usb-period 96 --prime-drop 96 --tx-lead 256 --rx-queue 192 --capture-drain --tie-pitch\n"
@@ -533,6 +540,7 @@ Options parse_options(int argc, char** argv) {
         if (a == "--capture-drain") { o.capture_drain = true; continue; }
         if (a == "--tie-pitch") { o.tie_pitch = true; continue; }
         if (a == "--prime-pair") { o.prime_pair = true; continue; }
+        if (a == "--starve-wait38") { o.starve_wait38 = true; continue; }
         if (a == "--no-monitor") { o.no_monitor = true; continue; }
         if (a == "--no-usb-return") { o.no_usb_return = true; continue; }
         if (a == "--no-dante-tx") { o.no_dante_tx = true; continue; }
@@ -612,6 +620,9 @@ Options parse_options(int argc, char** argv) {
     if (o.dante_rx_channels < 1 || o.dante_rx_channels > usb16x16::kMaxDanteRx ||
         o.dante_tx_channels < 1 || o.dante_tx_channels > usb16x16::kMaxDanteTx) {
         usage("--dante-rx-channels and --dante-tx-channels must be 1 to 32");
+    }
+    if (o.starve_wait38 && !usb16x16::owner::starve_wait38_config_ok(o.rate, static_cast<std::int64_t>(o.starve_floor))) {
+        usage("--starve-wait38 needs --rate 96000 --starve-floor 41");
     }
     if (o.prime_pair && !usb16x16::owner::prime_pair_config_ok(o.rate, static_cast<std::int64_t>(o.usb_period), o.prime_drop,
                                                                static_cast<std::int64_t>(o.tx_lead),
@@ -2177,6 +2188,7 @@ struct UsbHalf {
     // only when on), and the end of the next wait for the gadget capture after a ride-through
     // (0: the tick). The loop takes the deadline at each wait, so it shortens that one wait only.
     std::int64_t starve_floor{0};
+    bool starve_wait38{false};   // --starve-wait38: the ride-through wait aimed at 38 (starve_decide_wait38)
     unsigned starve_rate{48000};
     std::int64_t starve_now{0};
     std::int64_t tx_wait_deadline{0};
@@ -2787,8 +2799,9 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
         // --starve-floor: in flow, the depth against the floor decides instead (starve.hpp).
         const bool floor_rule = usb.starve_floor != 0 && usb.tx == TxState::flow;
         const usb16x16::owner::StarveDecision floor_decision =
-            floor_rule ? usb16x16::owner::starve_decide(depth, usb.starve_floor, usb.starve_rate, kTickNs)
-                       : usb16x16::owner::StarveDecision{};
+            !floor_rule         ? usb16x16::owner::StarveDecision{}
+            : usb.starve_wait38 ? usb16x16::owner::starve_decide_wait38(depth, usb.starve_rate, kTickNs)
+                                : usb16x16::owner::starve_decide(depth, usb.starve_floor, usb.starve_rate, kTickNs);
         const bool starved = floor_rule ? floor_decision.starved
                                         : usb.tx == TxState::flow &&
                                               depth < static_cast<std::int64_t>(handles.capture.period + kResyncMargin);
@@ -2807,7 +2820,7 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
                 if (rc < 0) detach_usb(usb, rc, t);
             }
         } else if (floor_rule) {
-            // Still in flow: look again no later than the clock takes the depth to the floor.
+            // Still in flow: use the selected wait target for this wake only.
             usb.tx_wait_deadline = usb.starve_now + floor_decision.timeout_ns;
             if (usb.flow_trace) flow_out(usb, t, FlowKind::wait_short, 0, depth, flow_since(usb, usb.flow_out_block));
         }
@@ -3386,8 +3399,13 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, on_signal);
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
 
-    char starve_floor_text[48] = "";
+    char starve_floor_text[64] = "";
     if (options.starve_floor != 0) std::snprintf(starve_floor_text, sizeof starve_floor_text, " starve_floor=%ld", options.starve_floor);
+    // And the 38-frame wait, only when on (appended likewise).
+    if (options.starve_wait38) {
+        const std::size_t used = std::strlen(starve_floor_text);
+        std::snprintf(starve_floor_text + used, sizeof starve_floor_text - used, " starve_wait38=1");
+    }
     // And the paired prime, only when on (appended to the same text, so the format is unchanged).
     if (options.prime_pair) {
         const std::size_t used = std::strlen(starve_floor_text);
@@ -3470,6 +3488,7 @@ int main(int argc, char** argv) {
     usb.prime_drop = options.prime_drop;
     usb.capture_drain = options.capture_drain;
     usb.starve_floor = options.starve_floor;
+    usb.starve_wait38 = options.starve_wait38;
     usb.starve_rate = options.rate;
     usb.prime_pair = options.prime_pair;
     usb.rx_target = static_cast<std::int64_t>(options.rx_queue);

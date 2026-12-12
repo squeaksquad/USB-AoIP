@@ -49,4 +49,30 @@ struct StarveDecision {
     return {false, ns};
 }
 
+// --starve-wait38 (experiment, 2026-12-12; handoff, FOUND 2026-12-12 05:06-05:08 UTC and
+// outputs/latency/usb32-pair-20261212T044244Z/floor41-model.txt). Only at 96 kHz with
+// --starve-floor 41. The stop test is starve_decide's (under 41 the host has stopped), but the
+// wait after a ride-through is aimed at 38 frames, not at the floor, and has no 50 us minimum:
+// aimed at the floor, a frame of ALSA's rounding or of wake latency decided whether there was one
+// more wait (open 5 at 61 rode through, open 11 at 62 went idle). A block arriving before this deadline
+// can still be committed below 41 if the 32-frame read-ahead holds. In the stopped-host model, the wake before saw 41 (the true depth over 40), waited 3
+// frames (31.25 us) and woke up to 30 us late, about 34.1 frames.
+inline constexpr unsigned kStarveWait38Rate = 96000;
+inline constexpr std::int64_t kStarveWait38Floor = 41;
+inline constexpr std::int64_t kStarveWait38Target = 38;
+
+[[nodiscard]] constexpr bool starve_wait38_config_ok(unsigned rate, std::int64_t floor) noexcept {
+    return rate == kStarveWait38Rate && floor == kStarveWait38Floor;
+}
+
+// The wait is the time (depth - 38) frames take at `rate`, rounded down to the nanosecond, at
+// most max_ns; starved under kStarveWait38Floor (or with no rate).
+[[nodiscard]] constexpr StarveDecision starve_decide_wait38(std::int64_t depth, unsigned rate,
+                                                            std::int64_t max_ns) noexcept {
+    if (depth < kStarveWait38Floor || rate == 0) return {true, 0};
+    std::int64_t ns = (depth - kStarveWait38Target) * 1000000000LL / static_cast<std::int64_t>(rate);
+    if (ns > max_ns) ns = max_ns;
+    return {false, ns};
+}
+
 }  // namespace usb16x16::owner

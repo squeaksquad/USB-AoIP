@@ -51,12 +51,13 @@ of 23:26-23:40 UTC (`--starve-floor`), and the two MEASURED entries of 2026-12-1
 (03:05-03:48 and 03:59-04:21 UTC). They are the starting point.
 `docs/design/dante/TIED_PITCH_DESIGN.md` is the tied-pitch design.
 
-**Stopped 2026-12-12 04:57 UTC on a contradiction.** At 32 / 96 on `hb624`,
-candidate `b7508461` with `--prime-pair` and both earlier options: open 11
-went idle at 40 after a short wait at 62 and primed again, 734 x100.
-No close pair in eleven opens, so the new rule has no hardware verdict.
-Read the last MEASURED before continuing. The remaining opens, 16-channel
-control, OUT trace and 44.1 / 88.2 are outstanding.
+**Stopped 2026-12-12 05:30 UTC.** Read the last MEASURED first.
+Candidate 9ba04b21 adds `--starve-wait38` to the 04:50 options. Fifteen
+complete opens on hb624 at 32 / 96, fourteen at 631–632. Open 12 read
+665 after a full block at depth 30 triggered `reprime_low`. No empty
+wake there. Neither the close-pair rule nor the early stall wait was
+exercised. See the trace before changing the floor. The 16-channel
+control, endpoint trace and fractional rates are outstanding.
 
 ### Where it stands
 
@@ -291,6 +292,9 @@ mockup has nothing left unbuilt that this section knows of.
    2026-12-12 04:57 UTC: paused in (1). Candidate b7508461 adds opt-in
    `--prime-pair`. No eligible pair yet. Floor 41 failed to ride through
    the stall on open 11, a second prime and 734 x100. See handoff.
+   05:30 UTC: 9ba04b21 adds opt-in `--starve-wait38` at 96 with floor 41.
+   Stopped again, open 12 of 15 complete at 665 after `reprime_low` at
+   30 with a full block. No early empty wake, no close pair. See above.
 
 ## Pickup — 2026-11-24: phase 3 and the idle-phase owner are ACCEPTED, folded into the tree and merged to `main` (history; the Pi's state in it is superseded by the 2026-12-11 section, its rules still hold).
 

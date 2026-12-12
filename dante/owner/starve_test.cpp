@@ -3,6 +3,7 @@
 // (one line)
 #include "starve.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +11,8 @@
 
 using usb16x16::owner::kStarveMinWaitNs;
 using usb16x16::owner::starve_decide;
+using usb16x16::owner::starve_decide_wait38;
+using usb16x16::owner::starve_wait38_config_ok;
 
 namespace {
 
@@ -164,6 +167,74 @@ void test_found_cases() {
     }
 }
 
+// --starve-wait38 (2026-12-12): at 96 kHz, floor 41, the wait aimed at 38 with no 50 us minimum.
+void test_wait38_figures() {
+    check(starve_wait38_config_ok(96000, 41), "wait38: 96 kHz, floor 41");
+    check(!starve_wait38_config_ok(48000, 41) && !starve_wait38_config_ok(96000, 40) &&
+              !starve_wait38_config_ok(96000, 48) && !starve_wait38_config_ok(96000, 0),
+          "wait38: refused at any other rate or floor");
+    check(!starve_decide_wait38(41, 96000, kTickNs).starved, "wait38: 41 rides through");
+    check(starve_decide_wait38(41, 96000, kTickNs).timeout_ns == 31250, "wait38: 41, 3 frames, 31.25 us (no 50 us minimum)");
+    check(starve_decide_wait38(40, 96000, kTickNs).starved, "wait38: 40 is starved");
+    check(starve_decide_wait38(40, 96000, kTickNs).timeout_ns == 0, "wait38: starved, no wait");
+    check(starve_decide_wait38(100, 0, kTickNs).starved, "wait38: no rate, starved");
+    check(starve_decide_wait38(61, 96000, kTickNs).timeout_ns == 239583, "wait38: 61, 23 frames, 239.583 us");
+    check(starve_decide_wait38(62, 96000, kTickNs).timeout_ns == 250000, "wait38: 62, 24 frames, 250 us");
+    check(starve_decide_wait38(134, 96000, kTickNs).timeout_ns == kTickNs, "wait38: 96 frames, one tick");
+    check(starve_decide_wait38(300, 96000, kTickNs).timeout_ns == kTickNs, "wait38: far over, the tick clamp");
+    // The old rule is unchanged beside it (floor 41): 61 and 62 aim at the floor.
+    check(starve_decide(61, 41, 96000, kTickNs).timeout_ns == 208333, "floor 41 unchanged: 61, 208.333 us");
+    check(starve_decide(62, 41, 96000, kTickNs).timeout_ns == 218750, "floor 41 unchanged: 62, 218.750 us");
+    check(starve_decide(42, 41, 96000, kTickNs).timeout_ns == kStarveMinWaitNs, "floor 41 unchanged: the 50 us minimum");
+}
+
+// The 2026-12-12 opens 5 and 11: the empty wake found 61 or 62, a block 233 us later (a prior
+// typical arrival interval, not the discarded block's measured time). Wait38 waits past it, so the
+// block wakes the wait while the direction is still in flow, at any wake latency.
+void test_wait38_found_cases() {
+    for (const std::int64_t depth : {61, 62}) {
+        const auto d = starve_decide_wait38(depth, 96000, kTickNs);
+        check(!d.starved && d.timeout_ns > 233000, "wait38: 61 / 62, the 233 us block comes within the first wait");
+    }
+    // Under the old aim at 41, 62 waits 218.750 us, short of 233 us, and the next wake decides.
+    check(starve_decide(62, 41, 96000, kTickNs).timeout_ns < 233000, "floor 41: 62's wait ends before the block");
+}
+
+// A stopped host under wait38: the first empty wake finds the true depth `start - deficit`
+// (deficit 0..0.99 frames), ALSA rounds it up; the clock runs at 96 kHz, no commit; each wait
+// ends at its limit and the wake is `latency_ns` late. The depth at detection, never under the
+// bound of floor41-model.txt (34.12) and so always over the read-ahead (32).
+double wait38_stopped(std::int64_t start, double deficit, std::int64_t latency_ns) {
+    std::int64_t t = 0;
+    while (t < 1000000000LL) {
+        const double exact = static_cast<double>(start) - deficit - static_cast<double>(t) * 96000 / 1e9;
+        const auto seen = static_cast<std::int64_t>(std::ceil(exact - 1e-9));
+        const auto decision = starve_decide_wait38(seen, 96000, kTickNs);
+        if (decision.starved) return exact;
+        t += decision.timeout_ns + latency_ns;
+    }
+    return -1000.0;
+}
+
+void test_wait38_stopped_host() {
+    double lowest = 1e9;
+    for (std::int64_t start = 41; start <= 300; ++start) {
+        for (int deficit_hundredths = 0; deficit_hundredths <= 99; ++deficit_hundredths) {
+            for (std::int64_t latency = 0; latency <= 30000; latency += 1000) {
+                const double depth = wait38_stopped(start, deficit_hundredths / 100.0, latency);
+                if (depth < lowest) lowest = depth;
+                if (depth < 34.12 || depth < static_cast<double>(kPacketFrames)) {
+                    std::printf("FAIL: wait38 start %lld deficit 0.%02d latency %lld: starved at %.3f\n",
+                                static_cast<long long>(start), deficit_hundredths, static_cast<long long>(latency), depth);
+                    ++failures;
+                }
+            }
+        }
+    }
+    // floor41-model.txt: minimum 34.13 over this grid, the limit 34.12 as the deficit nears a frame.
+    check(lowest >= 34.12 && lowest < 34.14, "wait38: lowest depth at detection 34.13 over the model's grid");
+}
+
 }  // namespace
 
 int main() {
@@ -171,6 +242,9 @@ int main() {
     test_figures();
     test_stopped_host();
     test_found_cases();
+    test_wait38_figures();
+    test_wait38_found_cases();
+    test_wait38_stopped_host();
     if (failures != 0) {
         std::printf("starve_test: %d failure(s)\n", failures);
         return EXIT_FAILURE;
