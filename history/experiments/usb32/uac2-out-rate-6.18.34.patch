@@ -1,0 +1,144 @@
+--- a/drivers/usb/gadget/function/u_audio.c
++++ b/drivers/usb/gadget/function/u_audio.c
+@@ -57,6 +57,10 @@
+ 	struct usb_request *req_fback; /* Feedback endpoint request */
+ 	bool fb_ep_enabled; /* if the ep is enabled */
+ 
++	/* OUT length at the active rate (uac_out_rate_*), 0: not used */
++	unsigned int out_rate_len;
++	int out_rate_srate; /* the srate out_rate_len was computed for */
++
+   /* Volume/Mute controls and their state */
+   int fu_id; /* Feature Unit ID */
+   struct snd_ctl_elem_id snd_kctl_volume_id;
+@@ -161,6 +165,100 @@
+ 	*(__le32 *)buf = cpu_to_le32(ff);
+ }
+ 
++/* BEGIN uac_out_rate (USB-AoIP experiment, history/experiments/usb32) */
++/*
++ * The length to arm an OUT request with on a high-bandwidth (mult > 1)
++ * high-speed asynchronous OUT endpoint: the bytes the active rate can bring in
++ * one service interval, with the same feedback headroom f_uac2's
++ * get_max_bw_for_bint() sizes the descriptor with, rounded up to whole
++ * transactions and never more than uac_ep_request_bytes() (maxpacket * mult).
++ * Only the armed length changes: the buffers keep their full stride.
++ *
++ * Why: dwc2 programs DIV_ROUND_UP(length, maxpacket) transactions for an OUT
++ * request. Armed for two 672-byte transactions at 48 kHz / 32 channels, a
++ * request the host fills with one full 672-byte packet is not ended by a short
++ * packet and expires with -ENODATA. At 48 kHz the rate needs one transaction,
++ * so arming one ends the request on that packet. A 624-byte endpoint still
++ * needs two (672 > 624) and 96 kHz needs the full length on either.
++ *
++ * Anything this cannot judge (not high speed, mult 1, no feedback endpoint,
++ * bInterval outside 1..4, a rate or format of zero or less, an overflow)
++ * gives the full length, which is what the request had before.
++ */
++static bool uac_out_rate_applies(const struct g_audio *audio_dev,
++				 const struct usb_ep *ep)
++{
++	return audio_dev->in_ep_fback && ep->mult > 1 && ep->desc &&
++	       ep->maxpacket && audio_dev->gadget &&
++	       audio_dev->gadget->speed == USB_SPEED_HIGH;
++}
++
++static unsigned int uac_out_rate_length(const struct g_audio *audio_dev,
++					const struct usb_ep *ep, int srate)
++{
++	const struct uac_params *params = &audio_dev->params;
++	unsigned int full = uac_ep_request_bytes(ep);
++	unsigned int bint, per_interval, chans;
++	u64 rate, frames, bytes;
++
++	if (!uac_out_rate_applies(audio_dev, ep))
++		return full;
++	bint = ep->desc->bInterval;
++	chans = num_channels(params->c_chmask);
++	if (bint < 1 || bint > 4 || srate <= 0 || params->fb_max < 0 ||
++	    params->c_ssize <= 0 || chans == 0)
++		return full;
++
++	/* get_max_bw_for_bint(): srate * (1000 + fb_max) / 1000 ... */
++	rate = (u64)srate * (1000 + (u64)params->fb_max);
++	do_div(rate, 1000);
++	/* ... DIV_ROUND_UP(srate, 8000 / (1 << (bint - 1))) frames ... */
++	per_interval = 8000 / (1 << (bint - 1));
++	frames = DIV_ROUND_UP_ULL(rate, per_interval);
++	if (frames >= full)
++		return full;
++	/* ... of c_ssize * num_channels(c_chmask) bytes */
++	bytes = frames * (u64)params->c_ssize * chans;
++	if (bytes == 0 || bytes >= full)
++		return full;
++	bytes = DIV_ROUND_UP_ULL(bytes, ep->maxpacket) * ep->maxpacket;
++	return bytes < full ? (unsigned int)bytes : full;
++}
++
++/* u_audio_start_capture(): the length every OUT request is queued with. */
++static void uac_out_rate_start(struct uac_rtd_params *prm,
++			       const struct g_audio *audio_dev,
++			       const struct usb_ep *ep)
++{
++	int srate = READ_ONCE(prm->srate);
++
++	prm->out_rate_srate = srate;
++	prm->out_rate_len = uac_out_rate_applies(audio_dev, ep) ?
++		uac_out_rate_length(audio_dev, ep, srate) : 0;
++}
++
++/*
++ * OUT completion, before the requeue: the cached length, recomputed only when
++ * the active rate moved since it was computed. Not used (0): nothing changes.
++ */
++static void uac_out_rate_requeue(struct uac_rtd_params *prm,
++				 const struct g_audio *audio_dev,
++				 const struct usb_ep *ep,
++				 struct usb_request *req)
++{
++	int srate;
++
++	if (!prm->out_rate_len)
++		return;
++	srate = READ_ONCE(prm->srate);
++	if (unlikely(srate != prm->out_rate_srate)) {
++		prm->out_rate_len = uac_out_rate_length(audio_dev, ep, srate);
++		prm->out_rate_srate = srate;
++	}
++	req->length = prm->out_rate_len;
++}
++/* END uac_out_rate */
++
+ static void u_audio_iso_complete(struct usb_ep *ep, struct usb_request *req)
+ {
+ 	unsigned int pending;
+@@ -190,6 +288,10 @@
+ 	if (status)
+ 		pr_debug("%s: iso_complete status(%d) %d/%d\n",
+ 			__func__, status, req->actual, req->length);
++
++	/* every path below requeues req: arm it for the active rate */
++	if (prm == &uac->c_prm)
++		uac_out_rate_requeue(prm, uac->audio_dev, ep, req);
+ 
+ 	substream = prm->ss;
+ 
+@@ -640,6 +742,8 @@
+ 		dev_err(dev, "usb_ep_enable failed for out_ep (%d)\n", ret);
+ 		return ret;
+ 	}
++
++	uac_out_rate_start(prm, audio_dev, ep);
+ 
+ 	for (i = 0; i < params->req_number; i++) {
+ 		if (!prm->reqs[i]) {
+@@ -655,6 +759,9 @@
+ 			req->complete = u_audio_iso_complete;
+ 			req->buf = prm->rbuf + i * uac_ep_request_bytes(ep);
+ 		}
++		/* reused requests too: a previous start may have shortened them */
++		prm->reqs[i]->length = prm->out_rate_len ?
++			prm->out_rate_len : (unsigned int)req_len;
+ 
+ 		if (usb_ep_queue(ep, prm->reqs[i], GFP_ATOMIC))
+ 			dev_err(dev, "%s:%d Error!\n", __func__, __LINE__);

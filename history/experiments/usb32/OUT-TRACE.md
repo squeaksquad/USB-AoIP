@@ -151,6 +151,24 @@ on an expired 48 kHz request?), success span against `actual` (equal, over,
 under, as `actual->span` counts; what arrived at 96 kHz), and the spans of
 each expired run beside its count.
 
+## Active-rate OUT length
+
+Apply `uac2-out-rate-6.18.34.patch` with `patch -p5` in the function
+source directory after either high-bandwidth patch. For measurement apply
+the v1 trace first, then the rate patch. Omit the span patch. In a trace,
+read the row's `length` for the armed bytes. The header's `req_bytes`
+still describes the endpoint capacity.
+
+At 32 channels and 48 kHz, seven frames fit in one 672-byte transaction.
+Arming two leaves dwc2 waiting for a second transaction when the first
+one fills exactly. The patch arms one here and two on 624. It uses the
+active rate plus the descriptor's feedback allowance, cached until the
+rate changes. Requests already queued retain their length until requeued.
+The 96 kHz case still needs two transactions on both splits.
+
+Run `OUT_RATE_BASE=/path/to/highband/u_audio.c python3 test_out_rate.py`
+from this directory. Without the base source the application checks skip.
+
 ## Removing it
 
 Stop the candidate owner, run `sudo -n /usr/local/sbin/setup-usb-aoip-32 rollback`

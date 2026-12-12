@@ -65,7 +65,10 @@ requests were all 576 bytes. See the handoff and `history/experiments/usb32/OUT-
 The controller zeroes the failed requests' byte counts.
 At 06:13 the span instrument showed 1152 then 0 bytes in each expired
 pair at 96 and 672 then 0 at 48. The gadget discarded a payload in both.
-The active-rate OUT request fix is for 48 only.
+At 06:26 the active-rate OUT patch after trace v1 passed all six 672-byte
+packets at 48 on 2 x 672. Second open had one discontinuity each way.
+Both splits showed the first 16377 delay at 48 without expiry. At 96
+the request length stays full and the cause of the expiry is still open.
 
 ### Where it stands
 
@@ -306,6 +309,8 @@ mockup has nothing left unbuilt that this section knows of.
    06:02 UTC: OUT trace bd7537f8, first 16377 / 16378 expire at 96.
    At 48 on 2 x 672 only 576-byte successes. The span run at 06:13
    found 672 bytes in each first expired request at 48 and 1152 at 96.
+   06:26 UTC: uac2-out-rate after trace fixed the seven-frame loss at 48.
+   One discontinuity each way on the second 672 open. Keep hb624.
 
 ## Pickup — 2026-11-24: phase 3 and the idle-phase owner are ACCEPTED, folded into the tree and merged to `main` (history; the Pi's state in it is superseded by the 2026-12-11 section, its rules still hold).
 
