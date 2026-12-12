@@ -1,0 +1,114 @@
+# OUT completion trace (experiment, never installed)
+
+`uac2-out-trace-6.18.34.patch` (GPL-2.0-only, `LICENSING.md`) adds a
+read-only trace of the gadget's OUT endpoint (host to gadget, the capture side)
+to `u_audio`. It goes on top of either high-bandwidth patch
+(`uac2-high-bandwidth-6.18.34.patch` or `-624-`; their `u_audio.c` hunks are
+the same), with the same `patch -p5` as the others, and changes `u_audio.ko`
+only. The completion handler also copies a few words into a preallocated array.
+This adds work to every OUT completion and can affect timing.
+
+Preimage: `u_audio.c` after the four installed patches, `uac2-channels32` and a
+high-bandwidth patch, sha256 `7120b26e...b0a6`; after this patch `e4a8e7ec...fb07`.
+Both builds on the Pi gave `u_audio.ko` `bd7537f8`. Keep the trace reader's
+headers after the last export. Including them at the top changed the symbol
+CRCs and hence the dependent module. With the headers at the end,
+`usb_f_uac2.ko` matches the control byte for byte for both packet sizes.
+
+## What it records
+
+At every `u_audio_start_capture()` (the host setting OUT alt 1) the trace is
+reset and a new generation starts. The first 40,000 OUT completions (about
+5 s at one per microframe) are kept; later ones are only counted. The trace
+stays after `u_audio_stop_capture()` until the next start, including the
+completions of the teardown itself (dequeued requests). One trace for the
+module: with two gadgets loaded they would share it.
+
+Per completion, taken at entry, before any early exit:
+
+| column | meaning |
+|---|---|
+| `gen` | generation (one per start) |
+| `idx` | index in this generation |
+| `mono_ns` | `ktime_get_ns()` (CLOCK_MONOTONIC) at entry to the completion |
+| `frame` | `req->frame_number` as the UDC left it (dwc2: target microframe, 14 bits) |
+| `length`, `actual` | `req->length`, `req->actual` in bytes |
+| `status` | `req->status`, signed (e.g. -18 EXDEV, -104 ECONNRESET, -108 ESHUTDOWN) |
+| `qret` | `usb_ep_queue()`'s result when the request was queued again |
+| `req` | the request's slot (0 to req_number-1), -1 unknown |
+| `hw_ptr` | capture ring byte offset after the copy, -1 if nothing was copied |
+| `flags` | 0x1 ep_disabled (freed), 0x2 shutdown (not queued again), 0x4 no substream, 0x8 not running, 0x10 copied, 0x20 period elapsed, 0x40 requeued |
+
+No audio bytes. In the completion: one spinlock (irqsave) around a 40-byte
+copy, no allocation, no printk, no sleeping. The 1.6 MB array is allocated at
+module load (`vzalloc`); the module refuses to load if it cannot be.
+
+## Reading it
+
+`/proc/usb_aoip_out_trace`, mode 0444, readable by the normal user over ssh:
+
+```bash
+# while the stream runs, ~7 s after the open (the 40,000 are in by ~5 s)
+ssh -o HostKeyAlias=audio-dev.local bdimaio@192.168.1.201 \
+  cat /proc/usb_aoip_out_trace > out-trace-$(date -u +%Y%m%dT%H%M%SZ).tsv
+```
+
+Use the wlan0 address during a measurement: the file is about 1.8 MB and eth0
+carries the Dante flows. The header and the row count are taken when the file
+is opened, so an early read is a consistent prefix. If a new start resets the
+trace while it is being read, the read ends with `# end truncated gen=N
+reset_by_gen=M` instead of `# end complete`; read again.
+
+Format (TSV after `#` header lines):
+
+```
+# usb_aoip_out_trace v1
+# gen=3 cap=40000 count=40000 total=56012 errors=0 qerrors=0
+# start_mono_ns=... start_real_ns=... stop_mono_ns=0
+# read_mono_ns=... read_real_ns=...
+# srate=96000 maxpacket=624 mult=2 req_bytes=1248 req_number=4 binterval=1 ssize=3 channels=32 speed=3
+# flags: 0x1 ep_disabled ...
+gen	idx	mono_ns	frame	length	actual	status	qret	req	hw_ptr	flags
+3	0	123456789	4711	1248	1152	0	0	0	1152	0x50
+...
+# end complete gen=3 count=40000
+```
+
+`total`, `errors` and `qerrors` count the whole generation, past the cap too.
+`stop_mono_ns` is 0 while the stream runs. `start_real_ns` is the wall clock
+taken with `start_mono_ns`: wall = start_real + (mono - start_mono), which is
+how the analyzer lines the trace up with the owner's `wall=` lines.
+
+## Analyzer
+
+```bash
+python3 out-trace.py out-trace-....tsv [--owner-log owner.log] [--json] [--list N] \
+  [--maxpacket B] [--frame-mod M] [--window S]
+python3 test_out_trace.py      # its tests
+```
+
+It reports status, requeue and flag counts and the `actual` distribution (in
+frames), then frame gaps (consecutive completions whose `frame` differs by
+other than the service interval, modulo 16384 at high speed; wraps are not
+gaps) and time gaps (more than 1.5 intervals apart), and tests the
+full-transaction hypothesis: a packet whose last transaction is full
+(`actual > 0` and `actual % maxpacket == 0`, so 624 or 1248 on 2 x 624, 672 or
+1344 on 2 x 672; `--maxpacket` overrides the header). H1: every frame gap
+follows such a packet. H2: every such packet is followed by a frame gap. Each
+is HOLDS / FAILS with counterexamples, beside the 2 x 2 counts. With
+`--owner-log`, the owner's FLOWTRACE lines within `--window` s (default 0.05)
+of each gap are printed under it. Teardown completions and those after the
+stop are counted but kept out of the gap analysis.
+
+In the Pi's 6.18.34 dwc2 gadget driver, the non-descriptor DMA path
+assigns `target_frame` to both successful and expired requests. Consecutive
+numbers can include failed transfers. Inspect signed status and actual bytes
+as well as the gap report. The driver sets `actual` to zero when completing
+expired requests with `-ENODATA`. These records alone cannot establish what
+the host sent on the wire. Timing gaps can also include interrupt latency.
+
+## Removing it
+
+Stop the candidate owner, run `sudo -n /usr/local/sbin/setup-usb-aoip-32 rollback`
+and start the studio service again. Verify that the proc file is gone, both
+installed module versions are back and the service start check passes.

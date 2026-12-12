@@ -59,6 +59,11 @@ wake there. Neither the close-pair rule nor the early stall wait was
 exercised. See the trace before changing the floor. The 16-channel
 control, endpoint trace and fractional rates are outstanding.
 
+**OUT trace 2026-12-12 06:02 UTC.** The first 16377 / 16378 pair
+expired in all three 96 kHz snapshots. At 48 on 2 x 672 the successful
+requests were all 576 bytes. See the handoff and `history/experiments/usb32/OUT-TRACE.md`.
+The controller zeroes the failed requests' byte counts.
+
 ### Where it stands
 
 USB 32 x 32 on the high-bandwidth gadget, candidate owner `eba27765`
@@ -295,6 +300,8 @@ mockup has nothing left unbuilt that this section knows of.
    05:30 UTC: 9ba04b21 adds opt-in `--starve-wait38` at 96 with floor 41.
    Stopped again, open 12 of 15 complete at 665 after `reprime_low` at
    30 with a full block. No early empty wake, no close pair. See above.
+   06:02 UTC: OUT trace bd7537f8, first 16377 / 16378 expire at 96.
+   At 48 on 2 x 672 only 576-byte successes. See the handoff for limits.
 
 ## Pickup — 2026-11-24: phase 3 and the idle-phase owner are ACCEPTED, folded into the tree and merged to `main` (history; the Pi's state in it is superseded by the 2026-12-11 section, its rules still hold).
 

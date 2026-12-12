@@ -1,0 +1,396 @@
+--- a/drivers/usb/gadget/function/u_audio.c
++++ b/drivers/usb/gadget/function/u_audio.c
+@@ -110,8 +110,139 @@
+ static unsigned int uac_ep_request_bytes(const struct usb_ep *ep)
+ {
+ 	return ep->maxpacket * (ep->mult ? ep->mult : 1);
++}
++
++/*
++ * OUT trace (experiment, history/experiments/usb32/OUT-TRACE.md): the first
++ * OUT_TRACE_CAP completions of the OUT endpoint after each
++ * u_audio_start_capture(), metadata only, kept after the stop until the next
++ * start, read from /proc/usb_aoip_out_trace. One trace for the module.
++ *
++ * The completion handler copies a few words into a preallocated array under
++ * out_trace.lock and nothing else: no allocation, no printk, no sleeping. The
++ * reader takes the same lock only to copy one header or one entry, never while
++ * formatting, and stops with a "truncated" trailer if a new start reset the
++ * trace under it.
++ */
++#define OUT_TRACE_CAP		40000
++#define OUT_TRACE_NAME		"usb_aoip_out_trace"
++
++#define OT_EP_DISABLED	0x01	/* interface shutting down: request freed */
++#define OT_SHUTDOWN	0x02	/* -ESHUTDOWN: returned, not queued again */
++#define OT_NO_SS	0x04	/* no ALSA substream */
++#define OT_NOT_RUNNING	0x08	/* substream there but not running */
++#define OT_COPIED	0x10	/* copied into the capture ring */
++#define OT_PERIOD	0x20	/* snd_pcm_period_elapsed() called */
++#define OT_REQUEUED	0x40	/* usb_ep_queue() called, qret is its result */
++
++struct out_trace_ent {
++	u64 mono_ns;	/* ktime_get_ns() at entry to the completion */
++	u32 frame;	/* req->frame_number as the UDC left it */
++	u32 length;	/* req->length */
++	u32 actual;	/* req->actual */
++	s32 status;	/* req->status, before any early exit */
++	s32 hw_ptr;	/* capture ring byte offset after the copy, -1: no copy */
++	s16 qret;	/* usb_ep_queue() result (OT_REQUEUED) */
++	s16 req;	/* request slot in c_prm.rbuf, -1: unknown */
++	u8 flags;	/* OT_* */
++};
++
++struct out_trace_hdr {
++	u32 gen;		/* one more at every u_audio_start_capture() */
++	u32 count;		/* entries held, at most OUT_TRACE_CAP */
++	u64 total;		/* completions this generation, past the cap too */
++	u64 errors;		/* of them, with a nonzero status */
++	u64 qerrors;		/* usb_ep_queue() failures */
++	u64 start_mono_ns;	/* the reset, CLOCK_MONOTONIC */
++	u64 start_real_ns;	/* the same moment, CLOCK_REALTIME */
++	u64 stop_mono_ns;	/* u_audio_stop_capture(), 0: not stopped */
++	u32 srate, maxpacket, mult, req_bytes, req_number, binterval;
++	u32 ssize, channels, speed;
++};
++
++static struct {
++	spinlock_t lock;
++	struct out_trace_hdr h;
++	struct out_trace_ent *ent;	/* OUT_TRACE_CAP entries, from module init */
++} out_trace = {
++	.lock = __SPIN_LOCK_UNLOCKED(out_trace.lock),
++};
++
++static struct proc_dir_entry *out_trace_proc;
++
++/* the request's slot: u_audio_start_capture() places them request bytes apart */
++static s16 out_trace_req(const struct uac_rtd_params *prm,
++			 const struct usb_ep *ep, const struct usb_request *req)
++{
++	unsigned int bytes = ep->maxpacket * (ep->mult ? ep->mult : 1);
++	unsigned long off;
++
++	if (!bytes || !prm->rbuf || (u8 *)req->buf < (u8 *)prm->rbuf)
++		return -1;
++	off = ((u8 *)req->buf - (u8 *)prm->rbuf) / bytes;
++	return off < S16_MAX ? (s16)off : -1;
++}
++
++/* any context: a new OUT stream (alt 1) */
++static void out_trace_start(struct g_audio *audio_dev, struct usb_ep *ep,
++			    int srate)
++{
++	struct uac_params *params = &audio_dev->params;
++	struct out_trace_hdr *h = &out_trace.h;
++	unsigned long flags;
++
++	if (!out_trace.ent)
++		return;
++	spin_lock_irqsave(&out_trace.lock, flags);
++	h->gen++;
++	h->count = 0;
++	h->total = 0;
++	h->errors = 0;
++	h->qerrors = 0;
++	h->start_mono_ns = ktime_get_ns();
++	h->start_real_ns = ktime_get_real_ns();
++	h->stop_mono_ns = 0;
++	h->srate = srate;
++	h->maxpacket = ep->maxpacket;
++	h->mult = ep->mult;
++	h->req_bytes = ep->maxpacket * (ep->mult ? ep->mult : 1);
++	h->req_number = params->req_number;
++	h->binterval = ep->desc ? ep->desc->bInterval : 0;
++	h->ssize = params->c_ssize;
++	h->channels = num_channels(params->c_chmask);
++	h->speed = audio_dev->gadget ? audio_dev->gadget->speed : 0;
++	spin_unlock_irqrestore(&out_trace.lock, flags);
+ }
+ 
++static void out_trace_stop(void)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&out_trace.lock, flags);
++	if (out_trace.h.gen && !out_trace.h.stop_mono_ns)
++		out_trace.h.stop_mono_ns = ktime_get_ns();
++	spin_unlock_irqrestore(&out_trace.lock, flags);
++}
++
++/* completion context: one entry, bounded, no allocation */
++static void out_trace_add(const struct out_trace_ent *e)
++{
++	struct out_trace_hdr *h = &out_trace.h;
++	unsigned long flags;
++
++	if (!out_trace.ent)
++		return;
++	spin_lock_irqsave(&out_trace.lock, flags);
++	h->total++;
++	if (e->status)
++		h->errors++;
++	if ((e->flags & OT_REQUEUED) && e->qret)
++		h->qerrors++;
++	if (h->count < OUT_TRACE_CAP)
++		out_trace.ent[h->count++] = *e;
++	spin_unlock_irqrestore(&out_trace.lock, flags);
++}
++
+ static void u_audio_set_fback_frequency(enum usb_device_speed speed,
+ 					struct usb_ep *out_ep,
+ 					unsigned long long freq,
+@@ -173,15 +304,36 @@
+ 	unsigned int frames, p_pktsize;
+ 	unsigned long long pitched_rate_mil, p_pktsize_residue_mil,
+ 			residue_frames_mil, div_result;
++	bool trace = prm == &uac->c_prm;
++	struct out_trace_ent ot = { .hw_ptr = -1 };
++	int qret;
+ 
++	if (trace) {
++		ot.mono_ns = ktime_get_ns();
++		ot.frame = req->frame_number;
++		ot.length = req->length;
++		ot.actual = req->actual;
++		ot.status = status;
++		ot.req = out_trace_req(prm, ep, req);
++	}
++
+ 	/* i/f shutting down */
+ 	if (!prm->ep_enabled) {
++		if (trace) {
++			ot.flags |= OT_EP_DISABLED;
++			out_trace_add(&ot);
++		}
+ 		usb_ep_free_request(ep, req);
+ 		return;
+ 	}
+ 
+-	if (req->status == -ESHUTDOWN)
++	if (req->status == -ESHUTDOWN) {
++		if (trace) {
++			ot.flags |= OT_SHUTDOWN;
++			out_trace_add(&ot);
++		}
+ 		return;
++	}
+ 
+ 	/*
+ 	 * We can't really do much about bad xfers.
+@@ -194,14 +346,17 @@
+ 	substream = prm->ss;
+ 
+ 	/* Do nothing if ALSA isn't active */
+-	if (!substream)
++	if (!substream) {
++		ot.flags |= OT_NO_SS;
+ 		goto exit;
++	}
+ 
+ 	snd_pcm_stream_lock(substream);
+ 
+ 	runtime = substream->runtime;
+ 	if (!runtime || !snd_pcm_running(substream)) {
+ 		snd_pcm_stream_unlock(substream);
++		ot.flags |= OT_NOT_RUNNING;
+ 		goto exit;
+ 	}
+ 
+@@ -283,12 +438,22 @@
+ 	prm->hw_ptr = (hw_ptr + req->actual) % runtime->dma_bytes;
+ 	hw_ptr = prm->hw_ptr;
+ 	snd_pcm_stream_unlock(substream);
+-
+-	if ((hw_ptr % snd_pcm_lib_period_bytes(substream)) < req->actual)
++	ot.flags |= OT_COPIED;
++	ot.hw_ptr = hw_ptr;
++
++	if ((hw_ptr % snd_pcm_lib_period_bytes(substream)) < req->actual) {
++		ot.flags |= OT_PERIOD;
+ 		snd_pcm_period_elapsed(substream);
++	}
+ 
+ exit:
+-	if (usb_ep_queue(ep, req, GFP_ATOMIC))
++	qret = usb_ep_queue(ep, req, GFP_ATOMIC);
++	if (trace) {
++		ot.flags |= OT_REQUEUED;
++		ot.qret = clamp_t(int, qret, S16_MIN, S16_MAX);
++		out_trace_add(&ot);
++	}
++	if (qret)
+ 		dev_err(uac->card->dev, "%d Error!\n", __LINE__);
+ }
+ 
+@@ -633,6 +798,8 @@
+ 	}
+ 
+ 	req_len = uac_ep_request_bytes(ep);
++
++	out_trace_start(audio_dev, ep, prm->srate);
+ 
+ 	prm->ep_enabled = true;
+ 	ret = usb_ep_enable(ep);
+@@ -716,6 +883,7 @@
+ {
+ 	struct snd_uac_chip *uac = audio_dev->uac;
+ 
++	out_trace_stop();
+ 	set_active(&uac->c_prm, false);
+ 	if (audio_dev->in_ep_fback)
+ 		free_ep_fback(&uac->c_prm, audio_dev->in_ep_fback);
+@@ -1619,7 +1787,153 @@
+ 	kfree(uac);
+ }
+ EXPORT_SYMBOL_GPL(g_audio_cleanup);
++
++/* Keep trace-only includes after the exports to preserve their genksyms CRCs. */
++#include <linux/overflow.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/timekeeping.h>
++#include <linux/vmalloc.h>
++
++/* /proc/usb_aoip_out_trace: header (pos 0), entries (1..count), trailer */
++struct out_trace_iter {
++	struct out_trace_hdr h;		/* snapshot at open */
++	u64 read_mono_ns, read_real_ns;
++	u32 reset_gen;			/* 0, or the generation that cut the read */
++};
++
++static void *out_trace_pos(struct out_trace_iter *it, loff_t *pos)
++{
++	loff_t last = (loff_t)it->h.count + 1;
++
++	if (it->reset_gen && *pos >= 1 && *pos < last)
++		*pos = last;
++	if (*pos > last)
++		return NULL;
++	return (void *)(unsigned long)(*pos + 1);
++}
++
++static void *out_trace_seq_start(struct seq_file *m, loff_t *pos)
++{
++	return out_trace_pos(m->private, pos);
++}
+ 
++static void *out_trace_seq_next(struct seq_file *m, void *v, loff_t *pos)
++{
++	++*pos;
++	return out_trace_pos(m->private, pos);
++}
++
++static void out_trace_seq_stop(struct seq_file *m, void *v)
++{
++}
++
++static int out_trace_seq_show(struct seq_file *m, void *v)
++{
++	struct out_trace_iter *it = m->private;
++	const struct out_trace_hdr *h = &it->h;
++	unsigned long i = (unsigned long)v - 1, flags;
++	struct out_trace_ent e = { 0 };
++	u32 gen;
++
++	if (i == 0) {
++		seq_puts(m, "# usb_aoip_out_trace v1\n");
++		seq_printf(m, "# gen=%u cap=%u count=%u total=%llu errors=%llu qerrors=%llu\n",
++			   h->gen, OUT_TRACE_CAP, h->count, h->total, h->errors,
++			   h->qerrors);
++		seq_printf(m, "# start_mono_ns=%llu start_real_ns=%llu stop_mono_ns=%llu\n",
++			   h->start_mono_ns, h->start_real_ns, h->stop_mono_ns);
++		seq_printf(m, "# read_mono_ns=%llu read_real_ns=%llu\n",
++			   it->read_mono_ns, it->read_real_ns);
++		seq_printf(m, "# srate=%u maxpacket=%u mult=%u req_bytes=%u req_number=%u binterval=%u ssize=%u channels=%u speed=%u\n",
++			   h->srate, h->maxpacket, h->mult, h->req_bytes,
++			   h->req_number, h->binterval, h->ssize, h->channels,
++			   h->speed);
++		seq_puts(m, "# flags: 0x1 ep_disabled 0x2 shutdown 0x4 no_substream 0x8 not_running 0x10 copied 0x20 period 0x40 requeued\n");
++		seq_puts(m, "gen\tidx\tmono_ns\tframe\tlength\tactual\tstatus\tqret\treq\thw_ptr\tflags\n");
++		return 0;
++	}
++	if (i > it->h.count) {
++		if (it->reset_gen)
++			seq_printf(m, "# end truncated gen=%u reset_by_gen=%u\n",
++				   h->gen, it->reset_gen);
++		else
++			seq_printf(m, "# end complete gen=%u count=%u\n",
++				   h->gen, h->count);
++		return 0;
++	}
++
++	spin_lock_irqsave(&out_trace.lock, flags);
++	gen = out_trace.h.gen;
++	if (gen == h->gen)
++		e = out_trace.ent[i - 1];
++	spin_unlock_irqrestore(&out_trace.lock, flags);
++	if (gen != h->gen) {
++		it->reset_gen = gen;
++		return SEQ_SKIP;
++	}
++
++	seq_printf(m, "%u\t%lu\t%llu\t%u\t%u\t%u\t%d\t%d\t%d\t%d\t0x%x\n",
++		   h->gen, i - 1, e.mono_ns, e.frame, e.length, e.actual,
++		   e.status, e.qret, e.req, e.hw_ptr, e.flags);
++	return 0;
++}
++
++static const struct seq_operations out_trace_seq_ops = {
++	.start	= out_trace_seq_start,
++	.next	= out_trace_seq_next,
++	.stop	= out_trace_seq_stop,
++	.show	= out_trace_seq_show,
++};
++
++static int out_trace_open(struct inode *inode, struct file *file)
++{
++	struct out_trace_iter *it;
++	unsigned long flags;
++
++	it = __seq_open_private(file, &out_trace_seq_ops, sizeof(*it));
++	if (!it)
++		return -ENOMEM;
++	spin_lock_irqsave(&out_trace.lock, flags);
++	it->h = out_trace.h;
++	spin_unlock_irqrestore(&out_trace.lock, flags);
++	it->read_mono_ns = ktime_get_ns();
++	it->read_real_ns = ktime_get_real_ns();
++	return 0;
++}
++
++static const struct proc_ops out_trace_proc_ops = {
++	.proc_open	= out_trace_open,
++	.proc_read	= seq_read,
++	.proc_lseek	= seq_lseek,
++	.proc_release	= seq_release_private,
++};
++
++static int __init u_audio_init(void)
++{
++	out_trace.ent = vzalloc(array_size(OUT_TRACE_CAP,
++					   sizeof(*out_trace.ent)));
++	if (!out_trace.ent)
++		return -ENOMEM;
++	out_trace_proc = proc_create(OUT_TRACE_NAME, 0444, NULL,
++				     &out_trace_proc_ops);
++	if (!out_trace_proc) {
++		vfree(out_trace.ent);
++		out_trace.ent = NULL;
++		return -ENOMEM;
++	}
++	return 0;
++}
++module_init(u_audio_init);
++
++static void __exit u_audio_exit(void)
++{
++	proc_remove(out_trace_proc);
++	vfree(out_trace.ent);
++	out_trace.ent = NULL;
++}
++module_exit(u_audio_exit);
++
+ MODULE_LICENSE("GPL");
+ MODULE_DESCRIPTION("USB gadget \"ALSA sound card\" utilities");
+ MODULE_AUTHOR("Ruslan Bilovol");
