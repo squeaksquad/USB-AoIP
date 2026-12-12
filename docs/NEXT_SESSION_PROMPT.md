@@ -3,7 +3,7 @@
 ## Start here — Mac first impulse callback at 88.2 kHz
 
 **Update 2026-12-12 20:50 UTC.** Read the last handoff entry and
-`outputs/latency/usb32-fblow-20261212T202630Z/README.md`. Feedback pair
+`outputs/latency/usb32-fblow-20261212T202636Z/README.md`. Feedback pair
 at 32 channels: 48 kHz 368 on ten opens and 800 loaded, unchanged;
 44.1 kHz 352 or 395–396, decided at the prime (first two blocks under
 250 µs apart at depth 117–118 read one block late), six opens of ten.
