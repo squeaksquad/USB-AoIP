@@ -166,7 +166,14 @@ mockup has nothing left unbuilt that this section knows of.
    the same owner reads 368 x100 on the `1x` module, plain and with both options. Every
    96 kHz figure since 20:50 UTC on 2026-12-11 was on 2 x 672. Next: put 2 x 624
    (9e62451d) back (the operator's password once) and repeat 32 / 96 and 32 / 48 with
-   both options there; then the late prime (728 / 762) and the stall. After it: 44.1 and 88.2, a preset, the service gadget and
+   both options there; then the late prime (728 / 762) and the stall. DONE 04:00 UTC:
+   `setup-usb-aoip-32 start hb624` (2 x 624, 9e62451d; `hb` and `hb16` stay 2 x 672).
+   On it with `--tie-pitch --starve-floor 41`: 48 kHz 368 x100 on ten opens; 96 kHz 630
+   on eight opens and 726 on two, 800 loaded impulses 630 x799, no storm. Use `hb624`
+   from here on. Open, in order: (1) the late prime (five seen, each with the lead found
+   at 251-254 and the first two blocks under 50 us apart); (2) the host's stall early in
+   each 96 kHz open, with an instrumented module logging OUT request lengths (it also
+   tests the full-transaction guess about 2 x 672); (3) 44.1 and 88.2. After it: 44.1 and 88.2, a preset, the service gadget and
    module installer with rollback, the full battery. The far loop is eight wide: a
    32-channel soak through Dante judges eight channels.
 

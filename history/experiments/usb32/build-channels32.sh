@@ -17,7 +17,13 @@
 #                three transactions (wMaxPacketSize bits 12:11), and u_audio sizes
 #                its requests by them, so 32 channels fit at 88.2 / 96 kHz (1248
 #                bytes as 2 x 624). A gadget that fits one transaction gets the
-#                descriptor it had. Both modules change. Never installed.
+#                descriptor it had. Both modules change. Never installed. Since
+#                2026-12-11 20:50 UTC that patch sizes each transaction in whole
+#                frames (2 x 672).
+#   highband624/ the same with the patch as it was before that (2 x 624:
+#                uac2-high-bandwidth-624-6.18.34.patch), kept because 2 x 672
+#                loses two microframes at each 7-frame packet at 48 kHz
+#                (PROJECT_HANDOFF.md, MEASURED 2026-12-12 03:05 UTC).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -32,7 +38,8 @@ installed_f_uac2_sha256=505c6ad0bad44f92f5487988d2f192efd9bd7018b7fc60e45e86c900
 
 [ "$(uname -r)" = "$expected_kernel_release" ] || { echo "kernel is $(uname -r), not $expected_kernel_release" >&2; exit 3; }
 patch_hb=uac2-high-bandwidth-6.18.34.patch
-for f in $installed_patches $patch32 $patch_hb; do
+patch_hb624=uac2-high-bandwidth-624-6.18.34.patch
+for f in $installed_patches $patch32 $patch_hb $patch_hb624; do
   [ -r "$here/$f" ] || { echo "missing $here/$f" >&2; exit 2; }
 done
 
@@ -88,3 +95,11 @@ patch -s -p5 -d "$here/build/highband" < "$here/$patch_hb"
 make -s -C "$kdir" M="$here/build/highband" modules >"$here/build/highband.log" 2>&1 || { tail -20 "$here/build/highband.log"; exit 5; }
 if grep -E 'warning|error' "$here/build/highband.log"; then echo "the build has warnings; see build/highband.log" >&2; exit 6; fi
 report "$here/build/highband"
+
+echo "highband624 build ($patch32 + $patch_hb624)"
+prepare "$here/build/highband624"
+patch -s -p5 -d "$here/build/highband624" < "$here/$patch32"
+patch -s -p5 -d "$here/build/highband624" < "$here/$patch_hb624"
+make -s -C "$kdir" M="$here/build/highband624" modules >"$here/build/highband624.log" 2>&1 || { tail -20 "$here/build/highband624.log"; exit 5; }
+if grep -E 'warning|error' "$here/build/highband624.log"; then echo "the build has warnings; see build/highband624.log" >&2; exit 6; fi
+report "$here/build/highband624"

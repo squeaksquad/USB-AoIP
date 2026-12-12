@@ -10,7 +10,7 @@ set -euo pipefail
 # `rollback` or a reboot brings the installed module and the service's gadget back.
 #
 # Usage:
-#   sudo ./setup-usb-aoip-32 start [1x|hb|hb16] [REQ_NUMBER]
+#   sudo ./setup-usb-aoip-32 start [1x|hb|hb624|hb16] [REQ_NUMBER]
 #       Stops usb-16x16.service, swaps the modules for the candidate's, makes the
 #       gadget and waits for the host. A failure after the swap rolls back by
 #       itself. REQ_NUMBER defaults to 4.
@@ -93,6 +93,19 @@ set_mode() {
 			EXPECTED_PACKET="2 x 672 bytes a microframe expected"
 			CHMASK=4294967295; PRODUCT='USB-AoIP 32'; SERIAL=AUDDEV032; WIDTH=32
 			;;
+		hb624)
+			# The high-bandwidth patch as it was before 2026-12-11 20:50 UTC: 2 x 624. Kept
+			# beside hb because 2 x 672 loses two microframes at each 7-frame packet at
+			# 48 kHz (PROJECT_HANDOFF.md, MEASURED 2026-12-12 03:05 UTC). u_audio is hb's.
+			STAGING=$BUILD/highband624
+			RATES=48000,44100,88200,96000
+			CANDIDATE_F_UAC2=9e62451d873b6102dbecbe3221fafbd39d313a2c13d79f772a5d9d32a9b2bd4f
+			CANDIDATE_SRCVERSION=13D601B32A9DDD7D20A3C8B
+			CANDIDATE_U_AUDIO=221fbf10faec413c1abf4f116021dbd566ee36c7bcb318f5fb6c093aea1d654a
+			CANDIDATE_U_AUDIO_SRCVERSION=00DC26E8687455704B1B901
+			EXPECTED_PACKET="2 x 624 bytes a microframe expected"
+			CHMASK=4294967295; PRODUCT='USB-AoIP 32'; SERIAL=AUDDEV032; WIDTH=32
+			;;
 		hb16)
 			STAGING=$BUILD/highband
 			RATES=48000,44100,88200,96000
@@ -103,7 +116,7 @@ set_mode() {
 			EXPECTED_PACKET="624 bytes in one transaction expected"
 			CHMASK=65535; PRODUCT='USB-AoIP HB16'; SERIAL=AUDDEV16HB; WIDTH=16
 			;;
-		*) die "MODE must be 1x, hb or hb16" 2 ;;
+		*) die "MODE must be 1x, hb, hb624 or hb16" 2 ;;
 	esac
 }
 
@@ -323,7 +336,7 @@ case "$ACTION" in
 		status
 		;;
 	*)
-		echo "Usage: $0 {start [1x|hb|hb16] [REQ_NUMBER]|rollback|status}" >&2
+		echo "Usage: $0 {start [1x|hb|hb624|hb16] [REQ_NUMBER]|rollback|status}" >&2
 		exit 2
 		;;
 esac
