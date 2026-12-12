@@ -2,6 +2,17 @@
 
 ## Start here — Mac first impulse callback at 88.2 kHz
 
+**Update 2026-12-12 19:30 UTC.** Read the last handoff entry and
+`outputs/latency/usb32-default882-20261212T192258Z/README.md`. With the
+reserving build (e14741c9) one 88.2 kHz USB32 first open had a clean
+first impulse (append 209 ns) and a different event: +40 samples between
+callbacks 0 and 1, HAL overload 54 ms after IOWorkLoopInit, a matched
+40-frame zero run on ch2–8. It is at the start of IO, not in the harness
+callback. Next: how often it happens (first opens after a rate change
+against later opens) before anything is changed. `/dev/shm` is clear
+(7%); older owner logs are in `~/usb-16x16-work/owner-shm-archive/`.
+The "six root-owned logs" note below no longer applies.
+
 **Update 2026-12-12 18:31 UTC.** Read the last handoff entry and
 `outputs/latency/usb32-span882-20261212T175847Z/README.md`. Six first
 opens at 750 ms: the unreserved first timestamp append takes 224–250 µs
