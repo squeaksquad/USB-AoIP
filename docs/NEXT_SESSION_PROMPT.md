@@ -73,6 +73,10 @@ the request length stays full and the cause of the expiry is still open.
 **Fractional rates, original hb624, eba27765 with both options.**
 44.1 kHz at 06:43 UTC gave 351–352 on nine opens, 395 on open 5.
 All 800 loaded impulses at 352. No re-prime or return hole.
+88.2 kHz at 06:58 UTC gave 627–628 on six opens, 715–718 on four.
+Loaded 608 x63 then 616 x737, discontinuities 1 / 1 and 17- and 18-frame
+holes on the Inferno return channels 2–8. No 40-frame event. See the
+last two MEASURED entries. Installed 16 x 16 back at 48, check ok.
 
 ### Where it stands
 
@@ -316,6 +320,8 @@ mockup has nothing left unbuilt that this section knows of.
    06:26 UTC: uac2-out-rate after trace fixed the seven-frame loss at 48.
    One discontinuity each way on the second 672 open. Keep hb624.
    06:43 UTC: 44.1 on hb624, nine at 351–352, one 395, loaded 352 x800.
+   06:58 UTC: 88.2 on hb624, six at 627–628, four at 715–718, loaded
+   608 x63 then 616 x737, discontinuities both ways, back_holes=2/18.
 
 ## Pickup — 2026-11-24: phase 3 and the idle-phase owner are ACCEPTED, folded into the tree and merged to `main` (history; the Pi's state in it is superseded by the 2026-12-11 section, its rules still hold).
 
