@@ -1,0 +1,296 @@
+--- a/inferno_aoip/src/device_server/flows_tx.rs
++++ b/inferno_aoip/src/device_server/flows_tx.rs
+@@ -112,7 +112,25 @@
+   },
+ }
+ 
++// Experimental build only. No environment lookup on the audio thread.
++const ORDERED_TX: bool = matches!(option_env!("INFERNO_ORDERED_TX"), Some(_));
++
++// Compare signed distances from the same wake, including across clock wrap.
++// A pass sends all ties in slot order before considering a newer timestamp.
++fn oldest_due(now: Clock, stamps: impl Iterator<Item = Clock>) -> Option<ClockDiff> {
++  stamps.map(|stamp| wrapped_diff(now, stamp)).filter(|&lag| lag >= 0).max()
++}
++
++#[derive(Default, Debug)]
++struct TxTiming {
++  due_wakes: u64,
++  late_wakes: u64, // at least one sample late
++  catchup_wakes: u64, // at least two packets due on one flow
++  peak_lag_samples: ClockDiff,
++}
++
+ struct FlowsTransmitterInternal<P: ProxyToSamplesBuffer> {
++  timing: TxTiming,
+   commands_receiver: mpsc::Receiver<Command>,
+   clock_recv: RealTimeBoxReceiver<Option<ClockOverlay>>,
+   sample_rate: u32,
+@@ -150,110 +168,150 @@
+     let mut max_missing_samples = 0;
+     let dither_16 = self.should_dither(16);
+     let dither_24 = self.should_dither(24);
+-    for flow in &mut self.flows.iter_mut().filter_map(|opt| opt.as_mut()) {
+-      if flow.expired.load(Ordering::Relaxed) {
+-        continue;
+-      }
+-      let channels_in_flow = flow.channel_indices.len();
+-      let stride = channels_in_flow * flow.bytes_per_sample;
+-      let lag = wrapped_diff(now as Clock, flow.next_ts as Clock);
+-      if lag > max_lag_samples as ClockDiff {
+-        error!("tx lag of {} samples detected, or media clock jumped, dropout occurs!", lag);
+-        flow.bootstrap_next_ts(now);
+-      }
+-      if lag < -(DISCONTINUITY_THRESHOLD_SAMPLES as ClockDiff) {
+-        error!("media clock jumped: {}", lag);
+-        flow.bootstrap_next_ts(now);
+-      }
+-      pbuff[9..9 + stride * flow.fpp].fill(0);
+-      while wrapped_diff(now as Clock, flow.next_ts as Clock) >= 0 {
+-        pbuff[0] = 2u8; // ???
+-        let packet_ts = flow.next_ts.wrapping_add_signed(self.clock_offset_samples) /* .wrapping_sub(flow.fpp) */; // ???
+-        let seconds = packet_ts / (sample_rate as LongClock);
+-        let subsec_samples = packet_ts % (sample_rate as LongClock);
+-        pbuff[1..5].copy_from_slice(&(seconds as u32).to_be_bytes());
+-        pbuff[5..9].copy_from_slice(&(subsec_samples as u32).to_be_bytes());
+-        let start_ts = (flow.next_ts as Clock).wrapping_add_signed(self.timestamp_shift);
+-        for (index_in_flow, &ch_opt) in flow.channel_indices.iter().enumerate() {
+-          if let Some(ch_index) = ch_opt {
+-            //(self.callback)(flow.next_ts, ch_index, &mut tmp_samples[0..flow.fpp]);
+-            // TODO remove not really necessary copy to tmp_samples, write_*_samples could read directly from ring buffer
+-            let r =
+-              self.channels_sources[ch_index].read_at(start_ts as usize, &mut tmp_samples[0..flow.fpp]);
+-            if r.useful_start_index != 0 || r.useful_end_index != flow.fpp {
+-              /* error!(
+-                  "didn't have enough samples, transmitting silence. {} {}",
+-                  r.useful_start_index,
+-                  flow.fpp - r.useful_end_index
+-              ); */
+-
+-              tmp_samples[0..r.useful_start_index].fill(0);
+-              tmp_samples[r.useful_end_index..].fill(0);
+-
+-              let missing_samples = r.useful_start_index + flow.fpp - r.useful_end_index;
+-              max_missing_samples = max_missing_samples.max(missing_samples);
+-            }
+-            let start = 9 + index_in_flow * flow.bytes_per_sample;
+-            let samples = &tmp_samples[0..flow.fpp];
+-            match flow.bytes_per_sample {
+-              2 => write_s16_samples::<_, SmallRng>(
+-                samples,
+-                &mut pbuff,
+-                start,
+-                stride,
+-                if dither_16 { Some(dither_rng) } else { None },
+-              ),
+-              3 => write_s24_samples::<_, SmallRng>(
+-                samples,
+-                &mut pbuff,
+-                start,
+-                stride,
+-                if dither_24 { Some(dither_rng) } else { None },
+-              ),
+-              4 => write_s32_samples::<_, SmallRng>(samples, &mut pbuff, start, stride, None),
+-              other => {
+-                error!("BUG: unsupported bytes per sample {}", other);
++    // Keep one clock snapshot and one watchdog budget for the entire wake.
++    let mut first = true;
++    loop {
++      let mut oldest = None;
++      if ORDERED_TX {
++        oldest = oldest_due(now as Clock, self.flows.iter().flatten()
++          .filter(|f| !f.expired.load(Ordering::Relaxed)).map(|f| f.next_ts as Clock));
++        if first {
++          if let Some(lag) = oldest {
++            self.timing.due_wakes += 1;
++            self.timing.late_wakes += u64::from(lag > 0);
++            self.timing.peak_lag_samples = self.timing.peak_lag_samples.max(lag);
++          }
++        } else if oldest.is_none() {
++          break;
++        }
++      }
++      let mut catchup = false;
++      for flow in self.flows.iter_mut().flatten() {
++        if flow.expired.load(Ordering::Relaxed) {
++          continue;
++        }
++        let channels_in_flow = flow.channel_indices.len();
++        let stride = channels_in_flow * flow.bytes_per_sample;
++        let lag = wrapped_diff(now as Clock, flow.next_ts as Clock);
++        if lag > max_lag_samples as ClockDiff {
++          error!("tx lag of {} samples detected, or media clock jumped, dropout occurs!", lag);
++          flow.bootstrap_next_ts(now);
++        }
++        if lag < -(DISCONTINUITY_THRESHOLD_SAMPLES as ClockDiff) {
++          error!("media clock jumped: {}", lag);
++          flow.bootstrap_next_ts(now);
++        }
++        let lag = wrapped_diff(now as Clock, flow.next_ts as Clock);
++        if ORDERED_TX {
++          catchup |= lag >= flow.fpp as ClockDiff;
++          if Some(lag) != oldest && lag >= 0 {
++            continue;
++          }
++        }
++        pbuff[9..9 + stride * flow.fpp].fill(0);
++        while wrapped_diff(now as Clock, flow.next_ts as Clock) >= 0 {
++          pbuff[0] = 2u8; // ???
++          let packet_ts = flow.next_ts.wrapping_add_signed(self.clock_offset_samples) /* .wrapping_sub(flow.fpp) */; // ???
++          let seconds = packet_ts / (sample_rate as LongClock);
++          let subsec_samples = packet_ts % (sample_rate as LongClock);
++          pbuff[1..5].copy_from_slice(&(seconds as u32).to_be_bytes());
++          pbuff[5..9].copy_from_slice(&(subsec_samples as u32).to_be_bytes());
++          let start_ts = (flow.next_ts as Clock).wrapping_add_signed(self.timestamp_shift);
++          for (index_in_flow, &ch_opt) in flow.channel_indices.iter().enumerate() {
++            if let Some(ch_index) = ch_opt {
++              //(self.callback)(flow.next_ts, ch_index, &mut tmp_samples[0..flow.fpp]);
++              // TODO remove not really necessary copy to tmp_samples, write_*_samples could read directly from ring buffer
++              let r =
++                self.channels_sources[ch_index].read_at(start_ts as usize, &mut tmp_samples[0..flow.fpp]);
++              if r.useful_start_index != 0 || r.useful_end_index != flow.fpp {
++                /* error!(
++                    "didn't have enough samples, transmitting silence. {} {}",
++                    r.useful_start_index,
++                    flow.fpp - r.useful_end_index
++                ); */
++
++                tmp_samples[0..r.useful_start_index].fill(0);
++                tmp_samples[r.useful_end_index..].fill(0);
++
++                let missing_samples = r.useful_start_index + flow.fpp - r.useful_end_index;
++                max_missing_samples = max_missing_samples.max(missing_samples);
++              }
++              let start = 9 + index_in_flow * flow.bytes_per_sample;
++              let samples = &tmp_samples[0..flow.fpp];
++              match flow.bytes_per_sample {
++                2 => write_s16_samples::<_, SmallRng>(
++                  samples,
++                  &mut pbuff,
++                  start,
++                  stride,
++                  if dither_16 { Some(dither_rng) } else { None },
++                ),
++                3 => write_s24_samples::<_, SmallRng>(
++                  samples,
++                  &mut pbuff,
++                  start,
++                  stride,
++                  if dither_24 { Some(dither_rng) } else { None },
++                ),
++                4 => write_s32_samples::<_, SmallRng>(samples, &mut pbuff, start, stride, None),
++                other => {
++                  error!("BUG: unsupported bytes per sample {}", other);
++                }
+               }
+             }
+           }
+-        }
+-        let to_send = 9 + stride * flow.fpp;
+-        let sent = if flow.confirm_neighbour {
+-          flow.confirm_neighbour = false;
+-          send_confirming(&flow.socket, &pbuff[0..to_send])
+-        } else {
+-          flow.socket.send(&pbuff[0..to_send])
+-        };
+-        if let Ok(written) = sent {
+-          if written == to_send {
+-            flow.next_ts = flow.next_ts.wrapping_add(flow.fpp.try_into().unwrap());
++          let to_send = 9 + stride * flow.fpp;
++          let sent = if flow.confirm_neighbour {
++            flow.confirm_neighbour = false;
++            send_confirming(&flow.socket, &pbuff[0..to_send])
+           } else {
+-            warn!("written {written}, should have {to_send}");
+-          }
+-        } else {
+-          warn!("send returned error");
+-        }
+-        iterations += 1;
+-        if (iterations % 16) == 0 {
+-          if let Some(real_now) = self.clock.wrapping_now_in_timebase(self.sample_rate as u64) {
+-            let diff = wrapped_diff(real_now.try_into().unwrap(), now as Clock);
+-            if diff > max_awake_time_samples {
+-              warn!("blocked for {diff} samples, yielding to avoid CPU lockup");
+-              std::thread::sleep(Duration::from_micros(2000));
+-              return;
++            flow.socket.send(&pbuff[0..to_send])
++          };
++          if let Ok(written) = sent {
++            if written == to_send {
++              flow.next_ts = flow.next_ts.wrapping_add(flow.fpp.try_into().unwrap());
++            } else {
++              warn!("written {written}, should have {to_send}");
+             }
+-          }
+-        }
+-      }
+-      if process_events && flow.expires.is_some() {
+-        if let Ok(_) = flow.socket.recv(&mut pbuff) {
+-          flow.keep_alive(now as Clock, sample_rate);
+-          flow.confirm_neighbour = true;
+-        } else if wrapped_diff(flow.expires.unwrap(), now as Clock) < 0 {
+-          flow.expired.store(true, Ordering::Release);
+-          info!("flow dst {:?} expired (no keepalives received)", flow.socket.peer_addr().ok());
+-        }
+-      }
++          } else {
++            warn!("send returned error");
++          }
++          iterations += 1;
++          if (iterations % 16) == 0 {
++            if let Some(real_now) = self.clock.wrapping_now_in_timebase(self.sample_rate as u64) {
++              let diff = wrapped_diff(real_now.try_into().unwrap(), now as Clock);
++              if diff > max_awake_time_samples {
++                warn!("blocked for {diff} samples, yielding to avoid CPU lockup");
++                std::thread::sleep(Duration::from_micros(2000));
++                return;
++              }
++            }
++          }
++          if ORDERED_TX {
++            break;
++          }
++        }
++        // Poll once, after this flow has drained. A future flow was already
++        // polled on the first pass, even if another flow is catching up.
++        if process_events && flow.expires.is_some()
++          && (!ORDERED_TX || ((first || lag >= 0) && wrapped_diff(now as Clock, flow.next_ts as Clock) < 0))
++        {
++          if let Ok(_) = flow.socket.recv(&mut pbuff) {
++            flow.keep_alive(now as Clock, sample_rate);
++            flow.confirm_neighbour = true;
++          } else if wrapped_diff(flow.expires.unwrap(), now as Clock) < 0 {
++            flow.expired.store(true, Ordering::Release);
++            info!("flow dst {:?} expired (no keepalives received)", flow.socket.peer_addr().ok());
++          }
++        }
++      }
++      if !ORDERED_TX || oldest.is_none() {
++        break;
++      }
++      if first && catchup {
++        self.timing.catchup_wakes += 1;
++      }
++      first = false;
+     }
+   }
+ 
+@@ -405,6 +463,9 @@
+ 
+       match command {
+         Command::Shutdown => {
++          if ORDERED_TX {
++            warn!("TXORDER {:?}", self.timing);
++          }
+           break;
+         }
+         Command::AddFlow {
+@@ -508,6 +569,7 @@
+   ) {
+     let latency: u32 = (latency_ns as u64 * sample_rate as u64 / 1_000_000_000u64).try_into().unwrap();
+     let mut internal = FlowsTransmitterInternal {
++      timing: TxTiming::default(),
+       commands_receiver: rx,
+       clock_recv,
+       sample_rate,

@@ -133,6 +133,18 @@ timestamps, reports every impulse delay plus median/p95/p99/maximum, counts inpu
 and output timestamp discontinuities, and restores the original device buffer
 frame size before exiting.
 
+Opt-in `measure` options (2026-12-12; off by default, the JSON is unchanged
+without them): `--lead-in-ms N` (0 < N <= 10000, default 500) sets the silence
+before the first impulse; `--reserve-impulse-times` reserves the impulse
+timestamp array before IO starts, so the audio thread never grows it;
+`--trace-impulse-timing` adds an `impulseTiming` object of scalars measured on
+the IOProc with `CLOCK_UPTIME_RAW` and read only after IO stopped: the callback
+that wrote the first impulse (index, entry frame, duration, time since the first
+callback), the first input and first output timestamp discontinuity (callback,
+entry frame, signed delta in samples, previous callback's duration, time since
+the previous entry) and the longest callback with its entry frame. Durations
+cover the harness's own work in the IOProc, not CoreAudio's.
+
 macOS asks once for microphone access to `USB16x16 Latency`. The measurement
 cannot begin until the user approves that operating-system privacy prompt.
 

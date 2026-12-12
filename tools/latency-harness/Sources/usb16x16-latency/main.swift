@@ -13,6 +13,9 @@ private struct Arguments {
     let otherChannelLoadAmplitude: Float
     let seconds: Int
     let loopChannels: Int?
+    let leadInMilliseconds: Double
+    let reserveImpulseTimes: Bool
+    let traceImpulseTiming: Bool
 
     init(_ values: [String]) throws {
         guard values.count >= 2 else { throw CLIError.usage }
@@ -27,6 +30,9 @@ private struct Arguments {
         var otherChannelLoadAmplitude: Float = 0
         var seconds = 60
         var loopChannels: Int?
+        var leadInMilliseconds: Double?
+        var reserveImpulseTimes = false
+        var traceImpulseTiming = false
         var index = 2
         while index < values.count {
             switch values[index] {
@@ -82,6 +88,19 @@ private struct Arguments {
                 }
                 otherChannelLoadAmplitude = parsed
                 index += 2
+            case "--lead-in-ms":
+                guard index + 1 < values.count,
+                      let parsed = MeasureOptions.parseLeadInMilliseconds(values[index + 1]) else {
+                    throw CLIError.usage
+                }
+                leadInMilliseconds = parsed
+                index += 2
+            case "--reserve-impulse-times":
+                reserveImpulseTimes = true
+                index += 1
+            case "--trace-impulse-timing":
+                traceImpulseTiming = true
+                index += 1
             default:
                 throw CLIError.unknownArgument(values[index])
             }
@@ -96,6 +115,14 @@ private struct Arguments {
         self.otherChannelLoadAmplitude = otherChannelLoadAmplitude
         self.seconds = seconds
         self.loopChannels = loopChannels
+        // Measure-only options.
+        if command != "measure",
+           leadInMilliseconds != nil || reserveImpulseTimes || traceImpulseTiming {
+            throw CLIError.usage
+        }
+        self.leadInMilliseconds = leadInMilliseconds ?? LiveMeasurementConfiguration().leadInMilliseconds
+        self.reserveImpulseTimes = reserveImpulseTimes
+        self.traceImpulseTiming = traceImpulseTiming
     }
 }
 
@@ -125,7 +152,11 @@ private enum CLIError: Error, CustomStringConvertible {
               usb16x16-latency measure [--device NAME] [--buffer-frames N]
                   [--input-channel N] [--output-channel N] [--impulses N]
                   [--maximum-lag-ms N] [--other-channel-load-amplitude 0...0.25]
+                  [--lead-in-ms N] [--reserve-impulse-times] [--trace-impulse-timing]
                   [--output FILE]
+                  --lead-in-ms: 0 < N <= 10000, default 500
+                  --reserve-impulse-times: reserve the impulse timestamps before IO starts
+                  --trace-impulse-timing: add "impulseTiming" (callback timing scalars) to the JSON
             """
         case let .unknownArgument(argument):
             return "unknown argument: \(argument)"
@@ -168,8 +199,11 @@ do {
             inputChannel: arguments.inputChannel,
             outputChannel: arguments.outputChannel,
             impulseCount: arguments.impulseCount,
+            leadInMilliseconds: arguments.leadInMilliseconds,
             maximumLagMilliseconds: arguments.maximumLagMilliseconds,
-            otherChannelLoadAmplitude: arguments.otherChannelLoadAmplitude
+            otherChannelLoadAmplitude: arguments.otherChannelLoadAmplitude,
+            reserveImpulseTimes: arguments.reserveImpulseTimes ? true : nil,
+            traceImpulseTiming: arguments.traceImpulseTiming ? true : nil
         )
         try emit(
             encoded(LiveImpulseMeasurement.run(configuration: configuration)),

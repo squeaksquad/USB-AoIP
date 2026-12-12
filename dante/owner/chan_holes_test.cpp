@@ -86,6 +86,30 @@ int main() {
         holes.observe(block.data(), 100, trace);
         expect(trace.written.load() == 0, "off when channels is 0");
     }
+    {
+        // --chan-holes-out beside --chan-holes: two checks, two rings, no crosstalk; the out
+        // check restarts its frame count at a host session (reset plus frames = 0).
+        ChanHoles<kChannels> out;
+        ChanHoles<kChannels> back;
+        out.channels = 8;
+        back.channels = 8;
+        ChanHoleTrace out_trace;
+        ChanHoleTrace back_trace;
+        auto block = signal(300);
+        zero(block, 1, 50, 27);
+        out.observe(block.data(), 300, out_trace);
+        auto clean = signal(300);
+        back.observe(clean.data(), 300, back_trace);
+        expect(out_trace.written.load() == 1 && back_trace.written.load() == 0, "each check writes its own ring");
+        out.reset();
+        out.frames = 0;
+        auto again = signal(100);
+        zero(again, 3, 20, 44);
+        out.observe(again.data(), 100, out_trace);
+        expect(out_trace.written.load() == 2 && out_trace.events[1].frame == 20 && out_trace.events[1].channel == 4 &&
+                   out_trace.events[1].frames == 44,
+               "a new session numbers frames from its first block");
+    }
     std::printf(failures ? "chan_holes_test: %d failures\n" : "chan_holes_test: ok\n", failures);
     return failures ? 1 : 0;
 }

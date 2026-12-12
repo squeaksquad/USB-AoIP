@@ -85,6 +85,13 @@
 // and the telemetry thread prints a CHANHOLE line, with the wall clock, for each
 // (chan_holes.hpp). It is the trigger for the 96 kHz catch (RATE96_PLAN.md):
 // it works with a preset running, where the SEQ check cannot.
+// With --chan-holes-out N (diagnostic, 2026-12-12, off by default and separate
+// from --chan-holes) the same check runs on channels 1..N of the outgoing
+// direction as read_gadget delivers it, before the stage and Inferno, with its
+// own trace and cursor; its lines are CHANHOLE ... point=out, numbered on their
+// own. Its frame count restarts at each host session (the first block after
+// idle) and includes the block a prime discards. history/experiments/usb32/
+// chanhole-match.py pairs them with the point=back lines offline.
 //
 // With --open-phase (diagnostic, off by default) the loop counts, from the
 // start of each stream, the frames the host has sent (gadget capture) and the
@@ -391,6 +398,8 @@ struct Options {
     unsigned seq_check{0};
     // Diagnostic: CHANHOLE lines for zero runs on channels 1..chan_holes of the return. 0 is off.
     unsigned chan_holes{0};
+    // Diagnostic: CHANHOLE point=out lines for zero runs on channels 1..N as the gadget delivers them. 0 is off.
+    unsigned chan_holes_out{0};
     // Diagnostic: an OPENPHASE line per host session (frames taken minus frames sent).
     bool open_phase{false};
     // Diagnostic: IMPULSE lines (channel 1 onsets both ways, with positions and indices).
@@ -412,6 +421,7 @@ struct Options {
     // Experiment (2026-12-12): defer a prime taken on a close pair once (prime_pair.hpp).
     bool prime_pair{false};
     bool prime_return{false};
+    bool wait_tx_summary{false};
     // Touch this many kilobytes of the loop thread's stack before it turns real-time, so the
     // loop never grows its stack (a page fault that can sleep). Experiment of 2026-10-13; on by
     // default (64 KiB) since 2026-12-10, the optimization plan's phase 4. 0 is off.
@@ -436,7 +446,7 @@ struct Options {
                "                     [--usb-return-file PATH] [--usb-return-status PATH] [--no-usb-return]\n"
                "                     [--dante-tx-file PATH] [--dante-tx-status PATH] [--no-dante-tx]\n"
                "                     [--dante-rx-channels 16] [--dante-tx-channels 16]\n"
-               "                     [--gap-trace MICROSECONDS] [--event-trace] [--seq-check N] [--chan-holes N] [--open-phase] [--impulse-trace] [--prime-drop D]\n"
+               "                     [--gap-trace MICROSECONDS] [--event-trace] [--seq-check N] [--chan-holes N] [--chan-holes-out N] [--open-phase] [--impulse-trace] [--prime-drop D]\n"
                "                     [--flow-trace] [--capture-drain] [--tie-pitch] [--starve-floor FRAMES] [--starve-wait38]\n"
                "                     [--stack-prefault KILOBYTES]\n"
                "                     [--no-mlock] [--no-rt]\n"
@@ -493,6 +503,8 @@ struct Options {
                "                (N at most 16: the first 16 channels of each direction, at --usb-channels 32 too)\n"
                "  --chan-holes  diagnostic: a CHANHOLE line for each 16+ frame zero run on channels 1..N of the return\n"
                "                (N at most 16, as --seq-check)\n"
+               "  --chan-holes-out  diagnostic: the same, point=out, on channels 1..N as the gadget delivers them\n"
+               "                (before the stage and Inferno; N at most 16; independent of --chan-holes)\n"
                "  --open-phase  diagnostic: an OPENPHASE line per host session, frames taken minus frames sent\n"
                "  --impulse-trace  diagnostic: IMPULSE lines, channel 1 onsets both ways with positions and indices\n"
                "  --flow-trace  diagnostic: FLOWTRACE lines, each direction's state changes and irregular blocks\n"
@@ -509,6 +521,7 @@ struct Options {
                "  --starve-wait38  experiment: with --starve-floor 41 at --rate 96000 only, that wait ends when the\n"
                "                clock brings the depth down to 38 (no 50 us minimum); the stop test stays under 41\n"
                "  --prime-return  experiment: align the outgoing prime to USB return frames (32 channels, 88.2 kHz direct)\n"
+               "  --wait-tx-summary  wait up to 250 ms after playback drop for the Inferno TX thread to exit\n"
                "  --prime-pair  experiment: a prime on the second block of a close pair (depth within 8 of the\n"
                "                lead, the return queue high) is deferred once to the next block; only at --rate 96000\n"
                "                --usb-period 96 --prime-drop 96 --tx-lead 256 --rx-queue 192 --capture-drain --tie-pitch\n"
@@ -543,6 +556,7 @@ Options parse_options(int argc, char** argv) {
         if (a == "--capture-drain") { o.capture_drain = true; continue; }
         if (a == "--tie-pitch") { o.tie_pitch = true; continue; }
         if (a == "--prime-return") { o.prime_return = true; continue; }
+        if (a == "--wait-tx-summary") { o.wait_tx_summary = true; continue; }
         if (a == "--prime-pair") { o.prime_pair = true; continue; }
         if (a == "--starve-wait38") { o.starve_wait38 = true; continue; }
         if (a == "--no-monitor") { o.no_monitor = true; continue; }
@@ -581,6 +595,7 @@ Options parse_options(int argc, char** argv) {
         else if (a == "--stall-ms") o.stall_ms = static_cast<unsigned>(parse_number(v, "--stall-ms"));
         else if (a == "--seq-check") o.seq_check = static_cast<unsigned>(parse_number(v, "--seq-check"));
         else if (a == "--chan-holes") o.chan_holes = static_cast<unsigned>(parse_number(v, "--chan-holes"));
+        else if (a == "--chan-holes-out") o.chan_holes_out = static_cast<unsigned>(parse_number(v, "--chan-holes-out"));
         else if (a == "--prime-drop") o.prime_drop = static_cast<long>(parse_number(v, "--prime-drop"));
         else if (a == "--idle-phase") {
             o.idle_phase_us = static_cast<long>(parse_number(v, "--idle-phase"));
@@ -651,7 +666,7 @@ Options parse_options(int argc, char** argv) {
 
 // ---- thread inventory (the probe's THREADS line) -----------------------------------
 
-unsigned thread_inventory(const char* stage, bool print) {
+unsigned thread_inventory(const char* stage, bool print, unsigned* tx_tid = nullptr) {
     DIR* directory = opendir("/proc/self/task");
     if (directory == nullptr) return 0;
     unsigned signature = 0;
@@ -673,6 +688,7 @@ unsigned thread_inventory(const char* stage, bool print) {
             if (std::fgets(name, sizeof name, f) != nullptr) name[std::strcspn(name, "\n")] = '\0';
             std::fclose(f);
         }
+        if (tx_tid && std::strcmp(name, "flows TX") == 0) *tx_tid = tid;
         long priority = -1;
         long policy = -1;
         std::snprintf(path, sizeof path, "/proc/self/task/%u/stat", tid);
@@ -702,6 +718,23 @@ unsigned thread_inventory(const char* stage, bool print) {
         std::fflush(stdout);
     }
     return signature ^ (count << 24);
+}
+
+// Inferno queues StopTransmitter asynchronously. Keep the PCM buffers alive
+// until the observed thread exits. Only the plugin's TXORDER line proves
+// that the summary was emitted.
+const char* wait_for_tx_exit(unsigned tid) {
+    if (!tid) return "missing";
+    char path[64];
+    std::snprintf(path, sizeof path, "/proc/self/task/%u", tid);
+    const std::int64_t deadline = now_ns() + 250000000;
+    while (access(path, F_OK) == 0) {
+        const std::int64_t left = deadline - now_ns();
+        if (left <= 0) return "timeout";
+        const timespec nap{0, static_cast<long>(std::min<std::int64_t>(left, 1000000))};
+        nanosleep(&nap, nullptr);
+    }
+    return errno == ENOENT ? "exited" : "error";
 }
 
 // True once a thread of this process carries the name. The plugin's transmit
@@ -962,6 +995,8 @@ struct Telemetry {
     alignas(64) FlowTrace flow_back;
     usb16x16::owner::SeqTrace seq;
     usb16x16::owner::ChanHoleTrace chan_holes;
+    // --chan-holes-out: its own ring, written by the loop, read by the telemetry thread.
+    usb16x16::owner::ChanHoleTrace chan_holes_out;
 };
 
 void store_max(std::atomic<std::int64_t>& target, std::int64_t value) noexcept {
@@ -1058,6 +1093,7 @@ void* telemetry_entry(void* argument) {
     std::uint64_t gaps_printed = 0;
     std::uint64_t seq_printed = 0;
     std::uint64_t holes_printed = 0;
+    std::uint64_t holes_out_printed = 0;
     std::uint64_t phases_printed = 0;
     std::uint64_t prime_trace_printed = 0;
     std::uint64_t flow_out_printed = 0;
@@ -1178,6 +1214,16 @@ void* telemetry_entry(void* argument) {
         for (; holes_printed < holes_written; ++holes_printed) {
             const usb16x16::owner::ChanHoleEvent& e = t.chan_holes.events[holes_printed % t.chan_holes.events.size()];
             std::printf("CHANHOLE n=%" PRIu64 " wall=%.6f point=back ch=%d frame=%" PRIu64 " frames=%u\n", holes_printed + 1,
+                        static_cast<double>(e.wall_ns) / 1e9, e.channel, e.frame, e.frames);
+            std::fflush(stdout);
+        }
+        const std::uint64_t out_written = t.chan_holes_out.written.load(std::memory_order_acquire);
+        if (out_written - holes_out_printed > t.chan_holes_out.events.size()) {
+            holes_out_printed = out_written - t.chan_holes_out.events.size();
+        }
+        for (; holes_out_printed < out_written; ++holes_out_printed) {
+            const usb16x16::owner::ChanHoleEvent& e = t.chan_holes_out.events[holes_out_printed % t.chan_holes_out.events.size()];
+            std::printf("CHANHOLE n=%" PRIu64 " wall=%.6f point=out ch=%d frame=%" PRIu64 " frames=%u\n", holes_out_printed + 1,
                         static_cast<double>(e.wall_ns) / 1e9, e.channel, e.frame, e.frames);
             std::fflush(stdout);
         }
@@ -2165,6 +2211,8 @@ struct UsbHalf {
     usb16x16::owner::SeqCheck<kChannels> seq_back;
     // --chan-holes: zero runs per channel in the return as Inferno delivers it.
     usb16x16::owner::ChanHoles<kChannels> holes_back;
+    // --chan-holes-out: zero runs per channel as the gadget delivers them (tx_scratch, 16 wide).
+    usb16x16::owner::ChanHoles<kChannels> holes_out;
     // The DSP stage on the outgoing direction; null without --dsp-preset.
     usb16x16::owner::OutDsp* dsp{nullptr};
     // The level meters; null without --meter-file.
@@ -2848,6 +2896,14 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
     observe_peaks(usb.tx_scratch.data(), frames, kChannels, t.out_peak_1, t.out_peak_2);
     observe_holes(usb.tx_scratch.data(), frames, kChannels, usb.out_zero_run, t.out_holes, t.out_hole_max);
     if (usb.seq_out.channels != 0) usb.seq_out.observe(usb.tx_scratch.data(), frames, t.seq);
+    if (usb.holes_out.channels != 0) {
+        // A new host session: a run open across the idle gap is not a hole.
+        if (usb.tx == TxState::idle) {
+            usb.holes_out.reset();
+            usb.holes_out.frames = 0;
+        }
+        usb.holes_out.observe(usb.tx_scratch.data(), frames, t.chan_holes_out);
+    }
     const auto lead = static_cast<std::int64_t>(net.lead);
     const std::int64_t ceiling = static_cast<std::int64_t>(net.playback.buffer) - static_cast<std::int64_t>(net.guard) -
                                  static_cast<std::int64_t>(net.playback.period);
@@ -3508,6 +3564,7 @@ int main(int argc, char** argv) {
     usb.seq_back.point = 1;
     usb.seq_out.channels = usb.seq_back.channels = std::min(options.seq_check, kChannels);
     usb.holes_back.channels = std::min(options.chan_holes, kChannels);
+    usb.holes_out.channels = std::min(options.chan_holes_out, kChannels);
     // The return is the gadget's width; both checks read its first 16 channels.
     usb.usb_channels = options.usb_channels;
     usb.seq_back.stride = usb.holes_back.stride = options.usb_channels;
@@ -3839,8 +3896,16 @@ int main(int argc, char** argv) {
         std::printf("FATAL the Inferno PCM reported an error; with the stock plugin this is an underrun "
                     "(run the plugin built from patches/0001 with XRUN_REPORT \"0\")\n");
     }
-    thread_inventory("before-close", true);
-    snd_pcm_drop(net.playback.handle);
+    unsigned tx_tid = 0;
+    thread_inventory("before-close", true, options.wait_tx_summary ? &tx_tid : nullptr);
+    const int drop_result = snd_pcm_drop(net.playback.handle);
+    if (options.wait_tx_summary) {
+        const auto start = now_ns();
+        const char* state = drop_result < 0 ? "drop_failed" : wait_for_tx_exit(tx_tid);
+        std::printf("TXWAIT tid=%u state=%s drop=%d waited_us=%" PRId64 "\n",
+                    tx_tid, state, drop_result, (now_ns() - start) / 1000);
+        std::fflush(stdout);
+    }
     snd_pcm_close(net.playback.handle);
     snd_pcm_drop(net.capture.handle);
     snd_pcm_close(net.capture.handle);

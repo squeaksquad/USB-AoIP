@@ -1,6 +1,29 @@
 # Next-session pickup prompt
 
-## Start here — Inferno transmit timing and Dante receiver latency
+## Start here — Mac first impulse callback at 88.2 kHz
+
+**Update 2026-12-12 17:20 UTC onward.** Read the latest handoff and
+`outputs/latency/usb32-mark882-20261212T172101Z/README.md`. With the
+lead-in moved to 750 ms, the first impulse callback lasted 827.792 µs.
+The next callback reported +80 samples both ways. The gadget and
+return traces matched. Both 500 ms opens (control and preallocated)
+were clean. Allocation remains unproven. The next proposed comparison
+is 750 ms fixed with --trace-impulse-timing throughout, alternating
+--reserve-impulse-times off and on across fresh rate transitions.
+Keep it bounded. Show proposed fixes before building and coordinate
+audio interruption. Use Opus 5.5 Medium for implementation.
+
+**Update 2026-12-12 17:02 UTC onward.** Read the final handoff entry
+and `outputs/latency/usb32-txholes882-20261212T170221Z/README.md`.
+The early 80-frame ch2–8 gap was already present in the USB gadget
+read before Inferno. Owner d898b2d7, --chan-holes-out 8 --chan-holes 8
+--wait-tx-summary, ordered plugin 15df5101. No catch-up in this open.
+Pulse confirmed 1 ms at 88.2 kHz. Three early-gap opens had Mac
+CoreAudio overloads 561–565 ms after I/O loop startup. Only the last
+has individual outgoing events. Keep the earlier one-flow packet
+reversal below separate.
+
+### Original packet investigation
 
 Investigate the intermittent 88.2 kHz return gaps. Start offline with the
 saved packets and the exact Inferno build. Keep usage low. Read the final

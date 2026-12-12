@@ -36,6 +36,11 @@ public struct LiveMeasurementConfiguration: Codable, Equatable, Sendable {
     public var maximumLagMilliseconds: Double
     public var peakSearchRadiusSamples: Int
     public var otherChannelLoadAmplitude: Float
+    /// Opt-in (`--reserve-impulse-times`): reserve the impulse timestamp array
+    /// before IO starts. Nil when off, so the JSON keeps its old keys.
+    public var reserveImpulseTimes: Bool?
+    /// Opt-in (`--trace-impulse-timing`): fill the report's `impulseTiming`.
+    public var traceImpulseTiming: Bool?
 
     public init(
         deviceName: String = "USB-AoIP",
@@ -48,7 +53,9 @@ public struct LiveMeasurementConfiguration: Codable, Equatable, Sendable {
         leadInMilliseconds: Double = 500,
         maximumLagMilliseconds: Double = 200,
         peakSearchRadiusSamples: Int = 8,
-        otherChannelLoadAmplitude: Float = 0
+        otherChannelLoadAmplitude: Float = 0,
+        reserveImpulseTimes: Bool? = nil,
+        traceImpulseTiming: Bool? = nil
     ) {
         self.deviceName = deviceName
         self.bufferFrames = bufferFrames
@@ -61,6 +68,8 @@ public struct LiveMeasurementConfiguration: Codable, Equatable, Sendable {
         self.maximumLagMilliseconds = maximumLagMilliseconds
         self.peakSearchRadiusSamples = peakSearchRadiusSamples
         self.otherChannelLoadAmplitude = otherChannelLoadAmplitude
+        self.reserveImpulseTimes = reserveImpulseTimes
+        self.traceImpulseTiming = traceImpulseTiming
     }
 }
 
@@ -95,6 +104,8 @@ public struct LiveMeasurementReport: Codable, Equatable, Sendable {
     /// device-timeline lag plus this: 188 at 32 frames, 252 at 64 on the gadget.
     public let ioOffsetMinimumSamples: Int
     public let ioOffsetMaximumSamples: Int
+    /// Present only with `--trace-impulse-timing`; omitted from the JSON otherwise.
+    public let impulseTiming: ImpulseTimingTrace?
 }
 
 private final class MeasurementState: @unchecked Sendable {
@@ -132,6 +143,8 @@ private final class MeasurementState: @unchecked Sendable {
     private var expectedOutputSampleTime: Double?
     private var completionSignaled = false
     private var channelLoad = DeterministicChannelLoad()
+    let traceEnabled: Bool
+    private(set) var timing = ImpulseTimingRecorder()
     static let impulseLength: Int = Int(ProcessInfo.processInfo.environment["USB16X16_IMPULSE_LEN"] ?? "1") ?? 1
 
     init(
@@ -140,7 +153,6 @@ private final class MeasurementState: @unchecked Sendable {
         inputChannels: Int,
         outputChannels: Int
     ) {
-        callbackCount += 1
         self.configuration = configuration
         self.sampleRate = sampleRate
         self.inputChannels = inputChannels
@@ -163,6 +175,7 @@ private final class MeasurementState: @unchecked Sendable {
             calculatedLeadFrames + $0 * calculatedIntervalFrames
         }
         impulseFrames = Set(markers)
+        traceEnabled = configuration.traceImpulseTiming == true
         let calculatedTotalFrames =
             (markers.last ?? calculatedLeadFrames) +
             calculatedMaximumLagFrames +
@@ -172,6 +185,10 @@ private final class MeasurementState: @unchecked Sendable {
             repeating: 0,
             count: calculatedTotalFrames + calculatedMaximumLagFrames
         )
+        // After every stored property is set; still before IO starts.
+        if configuration.reserveImpulseTimes == true {
+            impulseOutputSampleTimes.reserveCapacity(markers.count)
+        }
     }
 
     func process(
@@ -181,6 +198,13 @@ private final class MeasurementState: @unchecked Sendable {
         outputTime: UnsafePointer<AudioTimeStamp>,
         frameCountHint: Int
     ) {
+        if traceEnabled {
+            timing.begin(
+                entryNanoseconds: clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
+                entryFrame: outputFrameCounter
+            )
+        }
+        callbackCount += 1
         let outputBuffers = UnsafeMutableAudioBufferListPointer(outputData)
         for buffer in outputBuffers {
             if let data = buffer.mData {
@@ -193,6 +217,9 @@ private final class MeasurementState: @unchecked Sendable {
         if let expectedOutputSampleTime,
            abs(outputSampleTime - expectedOutputSampleTime) > 0.5 {
             outputDiscontinuities += 1
+            if traceEnabled {
+                timing.discontinuity(.output, deltaSamples: outputSampleTime - expectedOutputSampleTime)
+            }
         }
 
         var renderedFrames = frameCountHint
@@ -219,6 +246,7 @@ private final class MeasurementState: @unchecked Sendable {
                     samples[frame * outputChannels + configuration.outputChannel - 1] =
                         configuration.impulseAmplitude
                     impulseOutputSampleTimes.append(outputSampleTime + Double(frame))
+                    if traceEnabled { timing.markerWritten() }
                 } else if Self.impulseLength > 1,
                           (1..<Self.impulseLength).contains(where: { impulseFrames.contains(absoluteFrame - $0) }) {
                     samples[frame * outputChannels + configuration.outputChannel - 1] =
@@ -245,6 +273,9 @@ private final class MeasurementState: @unchecked Sendable {
         if let expectedInputSampleTime,
            abs(inputSampleTime - expectedInputSampleTime) > 0.5 {
             inputDiscontinuities += 1
+            if traceEnabled {
+                timing.discontinuity(.input, deltaSamples: inputSampleTime - expectedInputSampleTime)
+            }
         }
 
         if let base = inputBaseSampleTime,
@@ -281,6 +312,9 @@ private final class MeasurementState: @unchecked Sendable {
         if !completionSignaled, outputFrameCounter >= totalFrames {
             completionSignaled = true
             finished.signal()
+        }
+        if traceEnabled {
+            timing.end(exitNanoseconds: clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
         }
     }
 }
@@ -481,7 +515,8 @@ public enum LiveImpulseMeasurement {
             capturedPeak: state.capture.map(abs).max() ?? 0,
             correlation: correlation,
             ioOffsetMinimumSamples: Int(state.ioOffsetMinimum.rounded()),
-            ioOffsetMaximumSamples: Int(state.ioOffsetMaximum.rounded())
+            ioOffsetMaximumSamples: Int(state.ioOffsetMaximum.rounded()),
+            impulseTiming: state.traceEnabled ? state.timing.trace : nil
         )
     }
 
