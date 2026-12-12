@@ -2,8 +2,8 @@
 
 ## Start here — Mac first impulse callback at 88.2 kHz
 
-**Update 2026-12-12 21:20 UTC.** Read the last handoff entry (FOUND
-21:20). The late open at 44.1 and 96 kHz is located from the existing flow
+**Update 2026-12-12 22:16 UTC.** Read the last handoff entry (FOUND
+22:16). The late open at 44.1 and 96 kHz is located from the existing flow
 traces: the return's start and the outgoing prime are both taken on the
 idle grid and normally cancel; when they land on different ticks the
 return queue starts a block deep and tied pitch keeps it. The sum of
