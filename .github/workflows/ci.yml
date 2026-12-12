@@ -56,7 +56,7 @@ jobs:
         working-directory: dante/owner
         run: |
           mkdir -p "$RUNNER_TEMP/owner"
-          for t in servo chan_holes seq_check rate_check net_mix usb_return dante_tx starve prime_pair; do
+          for t in servo chan_holes seq_check rate_check net_mix usb_return dante_tx starve prime_pair prime_return; do
             c++ $CXXFLAGS_STRICT -I ../../dsp-core/include -o "$RUNNER_TEMP/owner/${t}_test" "${t}_test.cpp"
             "$RUNNER_TEMP/owner/${t}_test"
           done

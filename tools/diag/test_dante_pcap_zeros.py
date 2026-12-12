@@ -57,6 +57,35 @@ class RateTests(unittest.TestCase):
     def tearDown(self):
         self.directory.cleanup()
 
+    def channel_report(self, *extra):
+        tool = os.path.join(HERE, "..", "analysis", "channel-zeros.py")
+        return subprocess.run([sys.executable, "-I", tool, self.path, "--min", "2", *extra],
+                              capture_output=True, text=True)
+
+    def test_channel_reader_crosses_88200_on_first_step(self):
+        write_capture(self.path, 88200, 88192, 4, hole_every=2)
+        result = self.channel_report()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("rate 88200", result.stdout)
+        self.assertIn("16 frames a packet, 64 frames, 0 timestamp breaks", result.stdout)
+        self.assertEqual(result.stdout.count("length 2"), 4)
+        self.assertIn("stamp 1000+88192", result.stdout)
+        self.assertNotEqual(self.channel_report("--rate", "48000").returncode, 0)
+
+    def test_channel_reader_does_not_join_across_missing_packet(self):
+        with open(self.path, "wb") as f:
+            f.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
+            for start in (0, 32, 48, 64):
+                audio = bytes(48) if start < 48 else b"X" * 48
+                data = frame(PI, FAR, b"\x02" + struct.pack(">II", 1000, start) + audio)
+                f.write(struct.pack("<IIII", 1000, start, len(data), len(data)) + data)
+        result = self.channel_report("--rate", "88200")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("delta 32 expected 16", result.stdout)
+        self.assertIn(f"Pi sends {PI}:4321 -> {FAR}:4322", result.stdout)
+        self.assertIn("stamp 1000+32 length 16", result.stdout)
+        self.assertNotIn("length 32", result.stdout)
+
     def test_48k_read_from_the_capture(self):
         write_capture(self.path, 48000, 48000 - 800, 200, hole_every=10)
         result = run(self.path)

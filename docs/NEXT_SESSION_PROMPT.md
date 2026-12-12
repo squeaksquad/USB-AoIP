@@ -1,5 +1,40 @@
 # Next-session pickup prompt
 
+## Start here — Inferno transmit timing and Dante receiver latency
+
+Investigate the intermittent 88.2 kHz return gaps. Start offline with the
+saved packets and the exact Inferno build. Keep usage low. Read the final
+16:04 UTC entry in `PROJECT_HANDOFF.md` and the evidence summary below
+before consulting older notes. The older gadget tasks are background.
+
+- **Evidence** — `outputs/latency/usb32-wire882-20261212T161221Z/README.md`
+  and its `timing.txt`, `offsets.txt` and owner log in evidence commit
+  `ff495b1b`. Run `python3 outputs/latency/usb32-wire882-20261212T161221Z/timing.py`
+  from the main checkout. The two combined.pcap files are local and
+  gitignored. The clean comparison is `usb32-wire882-20261212T160437Z`.
+- **Observed** — On open 5, channels 2–4 were valid at Pi TX and zero for
+  32 frames in the Ferrofish return 128 frames later. Channels 5–8
+  returned intact. All four TX flows hit their latest relative send time
+  at the same Dante stamp. The affected packet was 556 µs behind its
+  median and 190 µs behind the intact packet. Those are Pi capture times.
+  The receiver deadline and physical arrival times remain unknown.
+- **Next investigation** — Check `dante/SOURCES.lock`, the applied
+  `dante/patches/` and the active plugin build. Trace how `flows_tx.rs`
+  schedules and sends each flow. Verify the actual Pulse receiver latency
+  and distinguish it from the Pi receive queue. Compare the event with
+  the clean capture. Explain the proposed fix and a reversible test
+  before building. Avoid attributing the earlier uncaptured channels 2–8
+  gaps to this cause without evidence.
+- **Starting state** — Studio restored at 16:19 UTC to USB 16 × 16,
+  Dante 32 × 32, 48 kHz, check ok with zero restarts. Recheck before
+  live work. Owner dd87533a with `--prime-return` and feedback pair
+  a1fcd6ab on hb624 are experimental only. Keep the installed baseline
+  intact. On-Pi capture can disturb playback. Keep transfers on Wi-Fi,
+  limit diagnostics and restore 48 kHz after any test.
+
+## Historical notes
+
+
 > **Layout note, 2026-11-10.** The repository was laid out for packaging
 > (handoff entry of that date; `work/MOVED.md`, `EVIDENCE.md`). Paths in the
 > current section below are the new ones; the Pi's staging directory
@@ -34,7 +69,7 @@
 > in the open lists below is closed except the access point's own cure.
 > Next: `docs/install/TO-VERIFY.md` items 1-7 and 23 on the development unit.
 
-## Current pickup — 2026-12-12: USB 32 x 32, three things left at the gadget. Start here.
+## Earlier USB 32 × 32 experiments — 2026-12-12
 
 This section is the prompt for the next session, as the operator asked for it. What is
 installed has not changed since the 2026-12-11 section below, which still describes it.
@@ -50,6 +85,25 @@ Read in full the FOUND of 22:05-22:20 UTC (the stall and the `starved` rule), th
 of 23:26-23:40 UTC (`--starve-floor`), and the two MEASURED entries of 2026-12-12
 (03:05-03:48 and 03:59-04:21 UTC). They are the starting point.
 `docs/design/dante/TIED_PITCH_DESIGN.md` is the tied-pitch design.
+
+**2026-12-12 15:16 UTC.** Read the latest MEASURED in the handoff.
+The off-by-default --prime-return owner dd87533a with the hb624 feedback
+pair a1fcd6ab reduced 88.2 kHz short-open spread to 658–659. Loaded
+800 held 658. Compare the prior 657–749 set. Keep this experimental.
+It assumes this Mac's return prefill and start timing. At 96 kHz the
+feedback pair alone held 668 for 1800 impulses, with a playback -32
+between opens 3 and 4.
+
+**2026-12-12 16:18 UTC.** Read the latest MEASURED and
+`outputs/latency/usb32-wire882-20261212T161221Z/README.md`. A new
+32-frame gap on channels 2–4 was already zeros in the Pulse return.
+The Pi captured valid outgoing samples. All TX flows were unusually
+late at that packet. The original ch2–8 events have no capture. Next
+check the Inferno TX scheduling and send timing against the receiver
+latency before changing USB startup again. A mirrored switch port
+would separate Pi egress from arrival without loading the Pi. Capture
+runs are diagnostic only. Keep bulk transfers off eth0. The 16-channel
+control and feedback-pair checks at 44.1 and 48 kHz remain open.
 
 **Stopped 2026-12-12 05:30 UTC.** Read the last MEASURED first.
 Candidate 9ba04b21 adds `--starve-wait38` to the 04:50 options. Fifteen

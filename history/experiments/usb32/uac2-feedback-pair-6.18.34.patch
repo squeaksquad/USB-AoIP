@@ -1,0 +1,144 @@
+--- a/drivers/usb/gadget/function/u_audio.c
++++ b/drivers/usb/gadget/function/u_audio.c
+@@ -54,7 +54,6 @@
+ 
+ 	struct usb_request **reqs;
+ 
+-	struct usb_request *req_fback; /* Feedback endpoint request */
+ 	bool fb_ep_enabled; /* if the ep is enabled */
+ 
+   /* Volume/Mute controls and their state */
+@@ -300,16 +299,11 @@
+ 	struct g_audio *audio_dev = uac->audio_dev;
+ 	int status = req->status;
+ 
+-	/* i/f shutting down */
+-	if (!prm->fb_ep_enabled) {
+-		kfree(req->buf);
+-		usb_ep_free_request(ep, req);
+-		return;
+-	}
++	/* The endpoint owns queued requests until giveback, including disable. */
++	if (!READ_ONCE(prm->fb_ep_enabled) || status == -ESHUTDOWN ||
++	    status == -ECONNRESET)
++		goto release;
+ 
+-	if (req->status == -ESHUTDOWN)
+-		return;
+-
+ 	/*
+ 	 * We can't really do much about bad xfers.
+ 	 * Afterall, the ISOCH xfers could fail legitimately.
+@@ -322,8 +316,12 @@
+ 				    prm->srate, prm->pitch,
+ 				    req->buf);
+ 
+-	if (usb_ep_queue(ep, req, GFP_ATOMIC))
+-		dev_err(uac->card->dev, "%d Error!\n", __LINE__);
++	if (!usb_ep_queue(ep, req, GFP_ATOMIC))
++		return;
++	dev_err_ratelimited(uac->card->dev, "feedback requeue failed\n");
++release:
++	kfree(req->buf);
++	usb_ep_free_request(ep, req);
+ }
+ 
+ static int uac_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
+@@ -492,16 +490,9 @@
+ 	if (!prm->fb_ep_enabled)
+ 		return;
+ 
+-	if (prm->req_fback) {
+-		if (usb_ep_dequeue(ep, prm->req_fback)) {
+-			kfree(prm->req_fback->buf);
+-			usb_ep_free_request(ep, prm->req_fback);
+-		}
+-		prm->req_fback = NULL;
+-	}
++	/* Disable gives every outstanding request back to its callback. */
++	WRITE_ONCE(prm->fb_ep_enabled, false);
+ 
+-	prm->fb_ep_enabled = false;
+-
+ 	if (usb_ep_disable(ep))
+ 		dev_err(uac->card->dev, "%s:%d Error!\n", __func__, __LINE__);
+ }
+@@ -673,42 +664,47 @@
+ 		return ret; // TODO: Clean up out_ep
+ 	}
+ 
+-	prm->fb_ep_enabled = true;
+ 	ret = usb_ep_enable(ep_fback);
+-	if (ret < 0) {
+-		dev_err(dev, "usb_ep_enable failed for in_ep_fback (%d)\n", ret);
+-		return ret; // TODO: Clean up out_ep
+-	}
++	if (ret < 0)
++		goto stop_capture;
++	WRITE_ONCE(prm->fb_ep_enabled, true);
+ 	req_len = ep_fback->maxpacket;
++	prm->pitch = 1000000;
+ 
+-	req_fback = usb_ep_alloc_request(ep_fback, GFP_ATOMIC);
+-	if (req_fback == NULL)
+-		return -ENOMEM;
+-
+-	prm->req_fback = req_fback;
+-	req_fback->zero = 0;
+-	req_fback->context = prm;
+-	req_fback->length = req_len;
+-	req_fback->complete = u_audio_iso_fback_complete;
+-
+-	req_fback->buf = kzalloc(req_len, GFP_ATOMIC);
+-	if (!req_fback->buf)
+-		return -ENOMEM;
+-
+-	/*
+-	 * Configure the feedback endpoint's reported frequency.
+-	 * Always start with original frequency since its deviation can't
+-	 * be meauserd at start of playback
++	/*
++	 * Keep a successor queued through the initial -ENODATA giveback.
++	 * Otherwise dwc2 re-enters its empty-queue frame advance from the
++	 * callback and advances again in the enclosing IN NAK handler.
+ 	 */
+-	prm->pitch = 1000000;
+-	u_audio_set_fback_frequency(audio_dev->gadget->speed, ep,
+-				    prm->srate, prm->pitch,
+-				    req_fback->buf);
+-
+-	if (usb_ep_queue(ep_fback, req_fback, GFP_ATOMIC))
+-		dev_err(dev, "%s:%d Error!\n", __func__, __LINE__);
+-
++	for (i = 0; i < 2; i++) {
++		req_fback = usb_ep_alloc_request(ep_fback, GFP_ATOMIC);
++		if (!req_fback) {
++			ret = -ENOMEM;
++			goto stop_capture;
++		}
++		req_fback->zero = 0;
++		req_fback->context = prm;
++		req_fback->length = req_len;
++		req_fback->complete = u_audio_iso_fback_complete;
++		req_fback->buf = kzalloc(req_len, GFP_ATOMIC);
++		if (!req_fback->buf) {
++			ret = -ENOMEM;
++			goto free_request;
++		}
++		u_audio_set_fback_frequency(gadget->speed, ep, prm->srate,
++					    prm->pitch, req_fback->buf);
++		ret = usb_ep_queue(ep_fback, req_fback, GFP_ATOMIC);
++		if (ret)
++			goto free_request;
++	}
+ 	return 0;
++
++free_request:
++	kfree(req_fback->buf);
++	usb_ep_free_request(ep_fback, req_fback);
++stop_capture:
++	u_audio_stop_capture(audio_dev);
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(u_audio_start_capture);
+ 

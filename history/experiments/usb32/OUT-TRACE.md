@@ -174,3 +174,40 @@ from this directory. Without the base source the application checks skip.
 Stop the candidate owner, run `sudo -n /usr/local/sbin/setup-usb-aoip-32 rollback`
 and start the studio service again. Verify that the proc file is gone, both
 installed module versions are back and the service start check passes.
+
+## Feedback queue and IRQ timing (2026-12-12)
+
+Run `sudo ./trace-irq.sh` on audio-dev with the candidate active and the
+host idle. Start one host open on READY. Redirect stdout to a trace and
+stderr to a separate stats file. The private tracefs instance records five
+seconds of CPU 0 USB IRQ entry/exit and gadget givebacks. Verify the IRQ
+affinity and zero overruns. The two handlers share IRQ 34, so pair each
+entry with its own exit, including unhandled calls. No payload is recorded.
+The helper waits 15 seconds after capture before dumping the trace for a
+50-impulse open. Use the management interface for the dump, or redirect
+it locally on the Pi and retrieve it once the host closes the stream.
+
+The control's longest handler took 216 us. Its only giveback was ep2in
+(4-byte feedback), 2 us after entry. The next handled IRQ expired two
+ep1out and two ep3in requests. The OUT-only trace misses the preceding
+feedback callback and both IN expiries.
+
+In the Pi's 6.18.34 dwc2 gadget driver, the initial IN NAK loop gives
+back an expired head before advancing its target. With one request,
+the callback queues onto an empty endpoint. The queue path advances the
+elapsed target, then the outer loop advances it again. At feedback interval
+8, this leaves the target one interval ahead. At current frame 16376 the
+target has already wrapped to 0. Successful IN completion advances it to
+8, clearing frame_overrun. The empty-queue loop now sees 8 as elapsed
+and advances 2047 times to wrap again. Subsequent cycles are aligned.
+This is a source-based model (`python3 test_feedback_pair.py`), not an
+instrumented count of iterations.
+
+Apply `uac2-feedback-pair-6.18.34.patch` with `patch -p5` in a copy of
+the highband624 function build directory, without the trace, span or
+active-rate patches. Rebuild both modules with build-channels32.sh's
+make command. Only u_audio should change. Keep the original four audio
+requests. The second feedback request keeps the queue nonempty at the
+first giveback. Each request owns its buffer until disable or a queue
+failure. Feedback changes can reach the host one poll later. Check both
+pitch tracking and repeated shutdown/startup before considering promotion.

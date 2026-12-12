@@ -248,6 +248,7 @@
 #include "servo.hpp"
 #include "starve.hpp"
 #include "prime_pair.hpp"
+#include "prime_return.hpp"
 
 #include <dirent.h>
 #include <poll.h>
@@ -410,6 +411,7 @@ struct Options {
     bool starve_wait38{false};
     // Experiment (2026-12-12): defer a prime taken on a close pair once (prime_pair.hpp).
     bool prime_pair{false};
+    bool prime_return{false};
     // Touch this many kilobytes of the loop thread's stack before it turns real-time, so the
     // loop never grows its stack (a page fault that can sleep). Experiment of 2026-10-13; on by
     // default (64 KiB) since 2026-12-10, the optimization plan's phase 4. 0 is off.
@@ -506,6 +508,7 @@ struct Options {
                "                wait ends when the clock brings the depth down to it\n"
                "  --starve-wait38  experiment: with --starve-floor 41 at --rate 96000 only, that wait ends when the\n"
                "                clock brings the depth down to 38 (no 50 us minimum); the stop test stays under 41\n"
+               "  --prime-return  experiment: align the outgoing prime to USB return frames (32 channels, 88.2 kHz direct)\n"
                "  --prime-pair  experiment: a prime on the second block of a close pair (depth within 8 of the\n"
                "                lead, the return queue high) is deferred once to the next block; only at --rate 96000\n"
                "                --usb-period 96 --prime-drop 96 --tx-lead 256 --rx-queue 192 --capture-drain --tie-pitch\n"
@@ -539,6 +542,7 @@ Options parse_options(int argc, char** argv) {
         if (a == "--flow-trace") { o.flow_trace = true; continue; }
         if (a == "--capture-drain") { o.capture_drain = true; continue; }
         if (a == "--tie-pitch") { o.tie_pitch = true; continue; }
+        if (a == "--prime-return") { o.prime_return = true; continue; }
         if (a == "--prime-pair") { o.prime_pair = true; continue; }
         if (a == "--starve-wait38") { o.starve_wait38 = true; continue; }
         if (a == "--no-monitor") { o.no_monitor = true; continue; }
@@ -623,6 +627,12 @@ Options parse_options(int argc, char** argv) {
     }
     if (o.starve_wait38 && !usb16x16::owner::starve_wait38_config_ok(o.rate, static_cast<std::int64_t>(o.starve_floor))) {
         usage("--starve-wait38 needs --rate 96000 --starve-floor 41");
+    }
+    if (o.prime_return && (o.rate != 88200 || o.usb_channels != 32 || o.usb_period != 96 || o.prime_drop != 72 ||
+                           o.tx_lead != 256 || o.rx_queue != 192 || o.idle_phase_us != 60 || !o.capture_drain ||
+                           !o.tie_pitch || !o.dsp_preset.empty())) {
+        usage("--prime-return needs direct 32 USB channels, 88200 Hz, period 96, drop 72, TX lead 256, "
+              "RX queue 192, idle phase 60, capture drain and tied pitch");
     }
     if (o.prime_pair && !usb16x16::owner::prime_pair_config_ok(o.rate, static_cast<std::int64_t>(o.usb_period), o.prime_drop,
                                                                static_cast<std::int64_t>(o.tx_lead),
@@ -781,12 +791,13 @@ enum class FlowKind : int {
     wait_short,         // --starve-floor: an empty wake over the floor, the direction stays in flow
     pair_defer,         // --prime-pair: a close pair with the return queue high, this block discarded
     pair_pass,          // --prime-pair: a close pair by depth, the return queue not high, primed as usual
+    return_prime,       // frames: drop, count: IN written, rx_queue: withheld silence
 };
 constexpr const char* kFlowKindNames[] = {
     "armed", "prime", "reprime_resync", "reprime_low", "reprime_high", "idle_starved", "idle_wakes", "idle_fault",
     "idle_detach", "block_frames", "block_late", "block_early", "flowing", "stop_idle", "stop_slack", "stop_fault",
-    "stop_detach", "pull_late", "pull_early", "pull_big", "wait_short", "pair_defer", "pair_pass"};
-static_assert(std::size(kFlowKindNames) == static_cast<std::size_t>(FlowKind::pair_pass) + 1,
+    "stop_detach", "pull_late", "pull_early", "pull_big", "wait_short", "pair_defer", "pair_pass", "return_prime"};
+static_assert(std::size(kFlowKindNames) == static_cast<std::size_t>(FlowKind::return_prime) + 1,
               "every FlowKind has a name");
 struct FlowEntry {
     std::atomic<std::int64_t> kind{0};
@@ -1020,6 +1031,8 @@ void print_flow(FlowTrace& ring, const char* dir, std::uint64_t& printed, std::i
         const bool pair = kind == static_cast<std::int64_t>(FlowKind::pair_defer) ||
                           kind == static_cast<std::int64_t>(FlowKind::pair_pass);
         char pair_text[40] = "";
+        if (kind == static_cast<std::int64_t>(FlowKind::return_prime))
+            std::snprintf(pair_text, sizeof pair_text, " held=%" PRId64, rx_queue);
         if (pair) std::snprintf(pair_text, sizeof pair_text, " rx_queue=%" PRId64, rx_queue);
         std::printf("FLOWTRACE dir=%s kind=%s t=%.6f wall=%.6f %s=%.3f frames=%" PRId64 " %s=%" PRId64
                     " interval_us=%" PRId64 " count=%" PRId64 "%s\n",
@@ -2195,6 +2208,8 @@ struct UsbHalf {
     // --prime-pair: on; the next armed block is the first since idle -> armed; the frames idle
     // discarded; and this wake deferred a prime, so the end-of-wake idle top-up is skipped.
     bool prime_pair{false};
+    bool prime_return{false};
+    usb16x16::owner::ReturnPrime return_prime;
     bool tx_pair_first{false};
     std::int64_t tx_idle_block{0};
     bool tx_hold_pointer{false};
@@ -2327,6 +2342,7 @@ void trace_returned(UsbHalf& usb, const std::int32_t* frames, long n, std::int64
 void set_tx_state(UsbHalf& usb, TxState state, Telemetry& t) noexcept {
     usb.tx = state;
     if (state == TxState::idle) usb.out_count = 0;
+    if (state != TxState::armed) usb.return_prime = {};
     t.tx_state.store(static_cast<int>(state), std::memory_order_relaxed);
     usb.tx_filter.restart();
     if (usb.tie_pitch) {
@@ -2841,6 +2857,7 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
         trace_wake(usb, net, frames, depth, true);
         usb.tx_pair_first = usb.prime_pair;
         usb.tx_idle_block = frames;
+        usb.return_prime.armed = usb.prime_return && usb.rx_primed && usb.rx_flowing && frames == 99;
         set_tx_state(usb, TxState::armed, t);
         return true;
     }
@@ -2913,7 +2930,14 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
         if (usb.prime_drop >= 0) {
             // A constant drop, committed at the pointer as it stands; silence only if that
             // would leave too little before the next block arrives.
-            take = frames - std::min<std::int64_t>(usb.prime_drop, frames);
+            const bool align = usb.return_prime.armed && usb.rx_flowing && usb.rx_primed && !resynced &&
+                               frames == 99 && usb.out_count == 198;
+            const auto drop = align ? usb.return_prime.drop(usb.in_written) : usb.prime_drop;
+            take = frames - std::min<std::int64_t>(drop, frames);
+            if (usb.prime_return && usb.flow_trace) {
+                flow_record(t.flow_out, FlowKind::return_prime, usb.flow_now, usb.flow_now - usb.flow_out_ref,
+                            drop, depth, usb.flow_out_interval, usb.in_written, usb.return_prime.held);
+            }
             const std::int64_t floor = static_cast<std::int64_t>(handles.capture.period) + kPacketFrames +
                                        static_cast<std::int64_t>(kResyncMargin);
             skip = std::max<std::int64_t>(0, floor - (depth + take));
@@ -3350,7 +3374,13 @@ bool service(NetHalf& net, UsbHalf& usb, UsbHandles& handles, const Options& o, 
     const bool hold_pointer = usb.tx_hold_pointer;
     usb.tx_hold_pointer = false;
     if (usb.tx != TxState::flow && !hold_pointer && depth < static_cast<std::int64_t>(net.lead)) {
-        const auto top_up = static_cast<snd_pcm_uframes_t>(static_cast<std::int64_t>(net.lead) - depth);
+        auto top_up = static_cast<snd_pcm_uframes_t>(static_cast<std::int64_t>(net.lead) - depth);
+        if (usb.return_prime.armed) {
+            if (!usb.rx_primed || !usb.rx_flowing || resynced || usb.out_count != 99) usb.return_prime = {};
+            usb.return_prime.top_up(usb.in_written, static_cast<std::int64_t>(top_up));
+            top_up -= static_cast<snd_pcm_uframes_t>(usb.return_prime.held);
+            if (top_up == 0) return true;
+        }
         if (net_mixing(usb, net)) {
             if (!usb.net_rendering) {
                 // Starting from silence: no tail of the last host session, and the monitor rises from silence.
@@ -3491,6 +3521,7 @@ int main(int argc, char** argv) {
     usb.starve_wait38 = options.starve_wait38;
     usb.starve_rate = options.rate;
     usb.prime_pair = options.prime_pair;
+    usb.prime_return = options.prime_return;
     usb.rx_target = static_cast<std::int64_t>(options.rx_queue);
     TelemetryContext telemetry_context{&telemetry, options.log_every, options.no_usb, options.event_trace,
                                        options.flow_trace};
