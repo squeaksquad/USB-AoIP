@@ -1,6 +1,20 @@
 # Next-session pickup prompt
 
-## Start here — Mac first impulse callback at 88.2 kHz
+## Start here — playback underrun during delayed Mac close
+
+**Update 2026-12-13 01:32 UTC.** Read the last two handoff entries and
+`outputs/latency/usb32-anchor-close-20261213/README.md`. Both idle -32s
+coincide with 251 ms from Mac IN abort to input manager deinit. The
+owner had already re-primed to 96 in both cases. No first-pull decision
+or long wake gap explains the loss. A bounded 20-close run at 48 with
+unchanged e30b5639 had no fault. Four canceled IN requests explain the
+ordinary 24-frame flow. A burst of expired IN callbacks during delayed
+teardown could drain 96, still unconfirmed. Keep the anchor. Next useful
+evidence is a frozen gadget trace on an actual slow close, with operator
+coordination for downtime. No fix built. Studio restored at 48 kHz,
+check ok. Prior latency work below.
+
+## Earlier pickup — Mac first impulse callback at 88.2 kHz
 
 **Update 2026-12-13 01:20 UTC.** Read the last two handoff entries and
 `outputs/latency/usb32-anchor3-20261213T003854Z/README.md`. `--prime-anchor` now corrects the outgoing landing for
