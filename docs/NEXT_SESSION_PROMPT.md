@@ -2,6 +2,16 @@
 
 ## Start here — playback underrun during delayed Mac close
 
+**Update 2026-12-13 02:05 UTC.** Read the last two handoff entries and
+`outputs/latency/usb32-in-close-live-20261213/README.md`. Guard d762b10b
+at 48 kHz passed 20 closes including one 255 ms Mac stop. All 80 IN
+cancellations present, zero extra return flows, zero playback faults.
+353–355 samples, no block-late start. No expired-request burst on that
+slow close. It was the last open. Historical cause still unconfirmed.
+The evidence supports skipping cancellations. Consider isolating that
+change before retaining the 2 ms silence heuristic. No promotion.
+Studio restored at 48 kHz, check ok. Coordinate any further downtime.
+
 **Update 2026-12-13 01:50 UTC.** Read the last handoff entry and
 `outputs/latency/usb32-in-close-20261213/README.md`. Experimental
 `history/experiments/usb32/uac2-in-close-6.18.34.patch` on plain hb624
