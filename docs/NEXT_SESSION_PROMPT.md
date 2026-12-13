@@ -2,6 +2,17 @@
 
 ## Start here — playback underrun during delayed Mac close
 
+**Update 2026-12-13 01:50 UTC.** Read the last handoff entry and
+`outputs/latency/usb32-in-close-20261213/README.md`. Experimental
+`history/experiments/usb32/uac2-in-close-6.18.34.patch` on plain hb624
+built in `~/usb-16x16-work/in-close-Hmv9y0` (u_audio d762b10b, original
+usb_f_uac2 9e62451d). No owner change. Skips canceled IN requests and
+protects running playback against stale expiries after 2 ms without
+success. Synthetic delayed bursts passed. No hardware proof, no install.
+Coordinate downtime before any trial. Use temporary staging, leave loader
+pins alone, capture a slow Mac close with IN statuses and check the next
+anchored start. A real midstream gap may also trigger silence.
+
 **Update 2026-12-13 01:32 UTC.** Read the last two handoff entries and
 `outputs/latency/usb32-anchor-close-20261213/README.md`. Both idle -32s
 coincide with 251 ms from Mac IN abort to input manager deinit. The
