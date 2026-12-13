@@ -9,6 +9,7 @@
 #include <initializer_list>
 
 using usb16x16::owner::anchor_land;
+using usb16x16::owner::anchor_return_correction;
 using usb16x16::owner::anchor_return_limit;
 using usb16x16::owner::AnchorLanding;
 
@@ -83,6 +84,52 @@ void test_land_measured() {
     }
 }
 
+void test_correction() {
+    // 48 kHz, target 96, gadget period 48: the evidence.
+    check(anchor_return_correction(84, 240000, 48000, 96, 48) == 0, "queue 84, 240 us: D 95.52, no correction");
+    check(anchor_return_correction(76, 438000, 48000, 96, 48) == -1, "queue 76, 438 us: D 97.02, -1");
+    // D either side of 92.5: 12.500016 and 12.499968 frames since the write.
+    check(anchor_return_correction(80, 260417, 48000, 96, 48) == 3, "D 92.500016: +3");
+    check(anchor_return_correction(80, 260416, 48000, 96, 48) == 4, "D 92.499968: +4");
+    // Rounding, both signs: exact halves away from zero, otherwise to the nearest.
+    check(anchor_return_correction(94, 0, 48000, 96, 48) == 2, "D 94: +2");
+    check(anchor_return_correction(98, 0, 48000, 96, 48) == -2, "D 98: -2");
+    check(anchor_return_correction(95, 31250, 48000, 96, 48) == -1, "D 96.5: -1 (half, away from zero)");
+    check(anchor_return_correction(94, 31250, 48000, 96, 48) == 1, "D 95.5: +1 (half, away from zero)");
+    check(anchor_return_correction(96, 10000, 48000, 96, 48) == 0, "D 96.48: 0");
+    check(anchor_return_correction(96, 11000, 48000, 96, 48) == -1, "D 96.528: -1");
+    check(anchor_return_correction(95, 10000, 48000, 96, 48) == 1, "D 95.48: +1");
+    check(anchor_return_correction(95, 11000, 48000, 96, 48) == 0, "D 95.528: 0");
+    // Guards.
+    check(anchor_return_correction(84, -1, 48000, 96, 48) == 0, "negative time: 0");
+    check(anchor_return_correction(84, 2000000, 48000, 96, 48) == 0, "2 ms after the write: D 180, over half a period: 0");
+    check(anchor_return_correction(4, 2000000, 48000, 96, 48) == -4, "two periods exactly (2 ms): D 100, -4");
+    check(anchor_return_correction(4, 2000001, 48000, 96, 48) == 0, "over two periods: 0");
+    check(anchor_return_correction(72, 0, 48000, 96, 48) == 24, "half a period: applied");
+    check(anchor_return_correction(71, 0, 48000, 96, 48) == 0, "over half a period: 0");
+    check(anchor_return_correction(120, 0, 48000, 96, 48) == -24, "half a period shallower: applied");
+    check(anchor_return_correction(121, 0, 48000, 96, 48) == 0, "over half a period shallower: 0");
+    check(anchor_return_correction(84, 240000, 0, 96, 48) == 0, "no rate: 0");
+    check(anchor_return_correction(84, 240000, 48000, 96, 0) == 0, "no period: 0");
+    // 96 kHz, period 96: the same remainder in frames of the faster clock.
+    check(anchor_return_correction(180, 120000, 96000, 192, 96) == 0, "96 kHz, period 96: D 191.52, 0");
+    check(anchor_return_correction(176, 120000, 96000, 192, 96) == 4, "96 kHz, period 96: D 187.52, +4");
+}
+
+void test_land_corrected() {
+    // lead 128 and a 49-frame block found at depth 112.
+    AnchorLanding l = anchor_land(49, 112, 128 + 3);
+    check(l.take == 19 && l.skip == 0 && 112 + l.take == 131, "+3: three frames deeper");
+    l = anchor_land(49, 112, 128 - 1);
+    check(l.take == 15 && l.skip == 0 && 112 + l.take == 127, "-1: one frame shallower");
+    l = anchor_land(49, 70, 128 + 24);
+    check(l.take == 49 && l.skip == 33 && 70 + l.skip + l.take == 152, "+24 over a short room: skip then the block");
+    l = anchor_land(49, 126, 128 - 2);
+    check(l.take == 0 && l.skip == 0, "lead + correction at the depth: nothing committed");
+    l = anchor_land(49, 126, 128 - 3);
+    check(l.take == 0 && l.skip == 0, "lead + correction under the depth: nothing committed");
+}
+
 }  // namespace
 
 int main() {
@@ -90,6 +137,8 @@ int main() {
     test_return_measured();
     test_land();
     test_land_measured();
+    test_correction();
+    test_land_corrected();
     if (failures != 0) {
         std::printf("prime_anchor_test: %d failure(s)\n", failures);
         return 1;

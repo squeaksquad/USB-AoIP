@@ -833,7 +833,8 @@ enum class FlowKind : int {
     wait_short,         // --starve-floor: an empty wake over the floor, the direction stays in flow
     pair_defer,         // --prime-pair: a close pair with the return queue high, this block discarded
     pair_pass,          // --prime-pair: a close pair by depth, the return queue not high, primed as usual
-    return_prime,       // frames: drop, count: IN written, rx_queue: withheld silence
+    return_prime,       // frames: drop, count: IN written, rx_queue: withheld silence; --prime-anchor:
+                        // frames: correction, count: return queue, rx_queue (held=): us since its last write
 };
 constexpr const char* kFlowKindNames[] = {
     "armed", "prime", "reprime_resync", "reprime_low", "reprime_high", "idle_starved", "idle_wakes", "idle_fault",
@@ -2267,6 +2268,11 @@ struct UsbHalf {
     bool prime_pair{false};
     bool prime_return{false};
     bool prime_anchor{false};   // --prime-anchor (prime_anchor.hpp)
+    // --prime-anchor: the start of this wake, and of the last wake on which service_rx wrote. Wake
+    // starts, not the times of the queue reads: the work between a wake and its read varies by tens
+    // of microseconds (four frames at 96 kHz, 2026-12-13), and the frames written are a wake's newest.
+    std::int64_t wake_ns{0};
+    std::int64_t rx_write_ns{0};
     usb16x16::owner::ReturnPrime return_prime;
     bool tx_pair_first{false};
     std::int64_t tx_idle_block{0};
@@ -2995,7 +3001,26 @@ bool service_tx(UsbHalf& usb, UsbHandles& handles, NetHalf& net, std::int64_t& d
         std::int64_t skip = room - take;
         if (usb.prime_anchor) {
             // --prime-anchor: the same landing from the tested rule; the constant drop is not used.
-            const usb16x16::owner::AnchorLanding land = usb16x16::owner::anchor_land(frames, depth, lead);
+            // With the return flowing, moved by its remainder: this capture wake is on the host's
+            // microframes, so the queue read now shows the fraction the first-pull wake could not.
+            std::int64_t land_at = lead;
+            if (usb.rx_primed && usb.rx_flowing && !resynced) {
+                const snd_pcm_sframes_t available = snd_pcm_avail(handles.playback.handle);
+                // An error is left to service_rx, which meets it on this wake: no correction.
+                if (available >= 0) {
+                    const std::int64_t since_write = usb.wake_ns - usb.rx_write_ns;
+                    const std::int64_t queue_now = static_cast<std::int64_t>(handles.playback.buffer) - available;
+                    const std::int64_t correction = usb16x16::owner::anchor_return_correction(
+                        queue_now, since_write, static_cast<std::int64_t>(usb.flow_rate), usb.rx_target,
+                        static_cast<std::int64_t>(handles.playback.period));
+                    land_at = lead + correction;
+                    if (usb.flow_trace) {
+                        flow_record(t.flow_out, FlowKind::return_prime, usb.flow_now, usb.flow_now - usb.flow_out_ref,
+                                    correction, depth, usb.flow_out_interval, queue_now, since_write / 1000);
+                    }
+                }
+            }
+            const usb16x16::owner::AnchorLanding land = usb16x16::owner::anchor_land(frames, depth, land_at);
             take = land.take;
             skip = land.skip;
         } else if (usb.prime_drop >= 0) {
@@ -3138,6 +3163,8 @@ void service_rx(UsbHalf& usb, UsbHandles& handles, const Options& o, const std::
             playback_fault(usb, handles, rc, t);
             return;
         }
+        // (No host pulls before the start, so the queue is the target as of now.)
+        if (usb.prime_anchor) usb.rx_write_ns = usb.wake_ns;
         usb.rx_primed = true;
         usb.rx_last_after = target;
         usb.in_written = target;
@@ -3220,6 +3247,7 @@ void service_rx(UsbHalf& usb, UsbHandles& handles, const Options& o, const std::
         }
         t.usb_rx_frames.fetch_add(static_cast<std::uint64_t>(take), std::memory_order_relaxed);
         usb.in_written += take;
+        if (usb.prime_anchor) usb.rx_write_ns = usb.wake_ns;
     }
     usb.rx_last_after = queue + take;
     if (usb.rx_flowing) {
@@ -3335,6 +3363,7 @@ bool service(NetHalf& net, UsbHalf& usb, UsbHandles& handles, const Options& o, 
              std::int64_t* marks) noexcept {
     if (usb.flow_trace) usb.flow_now = now;
     if (usb.starve_floor != 0) usb.starve_now = now;
+    if (usb.prime_anchor) usb.wake_ns = now;
     // The gadget arrives and leaves through the owner word.
     const bool loop_owns = t.usb_owner.load(std::memory_order_acquire) == static_cast<int>(UsbOwner::loop);
     if (loop_owns && !usb.attached) {

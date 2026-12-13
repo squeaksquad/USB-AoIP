@@ -11,7 +11,8 @@
 //   - return: on the wake that first sees the host pull, the limit stays the
 //     target, so only what the host pulled is written (newest frames kept);
 //   - outgoing: the prime lands exactly at the lead (skip, then the block's
-//     newest frames), the rule the owner used before --prime-drop.
+//     newest frames), the rule the owner used before --prime-drop, moved by the
+//     return's remainder (anchor_return_correction).
 // Apart from ALSA, so prime_anchor_test.cpp builds and runs on the Mac.
 #pragma once
 
@@ -40,6 +41,28 @@ struct AnchorLanding {
     const std::int64_t room = lead - depth;
     const std::int64_t take = std::min(frames, room);
     return {take, room - take};
+}
+
+// The return's anchor is short of the target by the host's unseen fraction: the first-pull
+// wake writes what the gadget's pointer shows pulled, and the pointer moves in whole
+// microframes. At the outgoing prime (a capture wake, on the host's microframes) the
+// return stands at D = queue_now + rate * since_write / 1e9; land the outgoing side
+// target - D frames deeper (negative: shallower), rounded to the nearest frame, so the
+// sum of the two depths is the one chosen. 0 (no correction) for a time not of this
+// open (negative, or more than two periods since the last write), and for a figure over
+// half a period, which is not a sub-microframe remainder.
+[[nodiscard]] constexpr std::int64_t anchor_return_correction(std::int64_t queue_now, std::int64_t since_write_ns,
+                                                              std::int64_t rate, std::int64_t target,
+                                                              std::int64_t period) noexcept {
+    constexpr std::int64_t kNs = 1000000000;
+    if (rate <= 0 || period <= 0 || since_write_ns < 0) return 0;
+    if (since_write_ns > 2 * period * kNs / rate) return 0;
+    // (target - D) in nanoframes; at most a few hundred frames times 1e9, well inside 64 bits.
+    const std::int64_t num = (target - queue_now) * kNs - rate * since_write_ns;
+    const std::int64_t rounded = num >= 0 ? (num + kNs / 2) / kNs : -((-num + kNs / 2) / kNs);
+    const std::int64_t magnitude = rounded < 0 ? -rounded : rounded;
+    if (2 * magnitude > period) return 0;
+    return rounded;
 }
 
 }  // namespace usb16x16::owner

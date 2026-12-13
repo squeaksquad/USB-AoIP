@@ -2,6 +2,18 @@
 
 ## Start here — Mac first impulse callback at 88.2 kHz
 
+**Update 2026-12-13 01:20 UTC.** Read the last two handoff entries and
+`outputs/latency/usb32-anchor3-20261213T003854Z/README.md`. `--prime-anchor` now corrects the outgoing landing for
+the return anchor's remainder (candidate e30b5639, development line, not
+installed): 48 kHz 353–354, 44.1 kHz 347–348, 96 kHz 642–644, no late
+open in 33. Not exact as 368 was; the last sample is the correction's
+rounding. Open: a gadget playback underrun just after a close, twice in
+five owner starts with the anchored return and never with the constant
+drop; one 44.1 open at 330 with the first form, not located; the 96 kHz
+late phase still not met; 88.2 and 16 channels not run; no battery.
+`/dev/shm` on the Pi is at 73% with root-owned owner logs (copies on
+disk); a flow trace at 44.1 is about 150 MB, at 48 and 96 under 1 MB.
+
 **Update 2026-12-12 23:50 UTC.** Read the last two handoff entries and
 `outputs/latency/usb32-anchor-20261212T230759Z/README.md`. `--prime-anchor` is built (candidate 01ee5956, development
 line, not installed) and measured at 32 channels: no late open in 33
