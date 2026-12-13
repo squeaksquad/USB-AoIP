@@ -1,0 +1,17 @@
+--- a/drivers/usb/gadget/function/u_audio.c
++++ b/drivers/usb/gadget/function/u_audio.c
+@@ -191,6 +191,14 @@
+ 		pr_debug("%s: iso_complete status(%d) %d/%d\n",
+ 			__func__, status, req->actual, req->length);
+ 
++	/*
++	 * Playback request dequeued by free_ep(): never sent, so no PCM was
++	 * consumed. Skip the accounting only; exit requeues it exactly as
++	 * the unpatched path does, so the request's lifetime is unchanged.
++	 */
++	if (prm == &uac->p_prm && status == -ECONNRESET)
++		goto exit;
++
+ 	substream = prm->ss;
+ 
+ 	/* Do nothing if ALSA isn't active */

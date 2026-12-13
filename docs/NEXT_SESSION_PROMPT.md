@@ -2,6 +2,17 @@
 
 ## Start here — playback underrun during delayed Mac close
 
+**Update 2026-12-13 02:32 UTC.** Read the last two handoff entries and
+`outputs/latency/usb32-cancel-only-20261213/README.md`. Cancellation-only
+`uac2-in-cancel-6.18.34.patch` on plain hb624 (0e914bed) passed 20 closes
+at 48 kHz, 353–354 samples, 80 IN cancellations and no extra return flow.
+Prefer this candidate for further testing. No 251 ms input teardown this
+time. The 77 ms stop on open 7 had its long wait before IN abort and
+the big expiry burst was on OUT. The original -32 remains unproven.
+A discriminating run would catch a delayed IN close and the next start
+on cancellation only. Coordinate downtime first. Restored at 48 kHz,
+check ok. Nothing installed.
+
 **Update 2026-12-13 02:05 UTC.** Read the last two handoff entries and
 `outputs/latency/usb32-in-close-live-20261213/README.md`. Guard d762b10b
 at 48 kHz passed 20 closes including one 255 ms Mac stop. All 80 IN
