@@ -24,7 +24,14 @@ Three tabs.
   `/api/meters`: from the computer, to the network, from the network. Each
   bar has a peak hold; a clip light stays on until "Clear clip lights".
   Connected with no level data, the row says why; not connected, it says so.
-  The page no longer draws made-up movement.
+  The page no longer draws made-up movement. On a 32-channel device (web
+  1.17.1, 2026-12-14) the header and System's Device panel say 32 in, 32 out
+  (health's `audio.inputs` / `outputs`, which the web service sets from the
+  owner's `usb 32`), the network audio card shows the Dante widths
+  (`device.danteRx` / `danteTx`), and the two network rows are 32 meters wide.
+  "From the computer" stays sixteen: the owner's `usb-capture` tap is the
+  programme (USB 1-16, before the processing), and its note says USB 17-32
+  pass it direct.
 - **Processor.** The preset being edited, with Undo and Redo, "Change
   speaker layout" and "New preset".
   - *Outputs*: a row per output in use with name, level, delay (0 to 10 ms),
@@ -45,7 +52,10 @@ Three tabs.
     are not delay-aligned. USB 17-32 are the device's patch, not the
     preset's (the model stays sixteen wide): `usb-wide.mjs` holds them
     beside the draft and sends one 32-entry map, so applying a preset never
-    silences them. At 16 the views are what they were.
+    silences them. At 16 the views are what they were. Checked on
+    `audio-dev` at 32 x 32 on 2026-12-14 (handoff, "INSTALLED and CHECKED"):
+    a preset Apply, a live edit, and a 32-entry return map (USB 17 on Dante
+    receive 1) written as `USB_RETURN v=2` and measured through.
   - *Speakers & headphones*: the speaker set and the headphones, add or
     remove headphones, what they are fed from.
   - *Bass management*: redirection on or off, a crossover for all speakers,
