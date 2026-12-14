@@ -26,12 +26,20 @@ pi_build="$pi_dir/bridge-build"
 camilladsp="/home/bdimaio/usb-16x16-work/camilladsp-v4.1.3/camilladsp"
 offline="$pi_build/usb16x16-dsp-offline"
 
+# The Pi: Wi-Fi first, then eth0. USB16X16_PI=user@host reaches one host only (another
+# unit or SD card), USB16X16_PI_KEYALIAS the name its SSH host key is recorded under.
+pi_alias=${USB16X16_PI_KEYALIAS:-audio-dev.local}
+pi_hosts=(${=USB16X16_PI:-bdimaio@192.168.1.201 bdimaio@169.254.92.97})
 pi() {
-  ssh -o BatchMode=yes -o ConnectTimeout=8 -o HostKeyAlias=audio-dev.local bdimaio@192.168.1.201 "$@" 2>/dev/null ||
-  ssh -o BatchMode=yes -o ConnectTimeout=8 -o HostKeyAlias=audio-dev.local bdimaio@169.254.92.97 "$@"
+  if (( ${#pi_hosts} > 1 )); then
+    ssh -o BatchMode=yes -o ConnectTimeout=8 -o HostKeyAlias=$pi_alias ${pi_hosts[1]} "$@" 2>/dev/null ||
+    ssh -o BatchMode=yes -o ConnectTimeout=8 -o HostKeyAlias=$pi_alias ${pi_hosts[2]} "$@"
+  else
+    ssh -o BatchMode=yes -o ConnectTimeout=8 -o HostKeyAlias=$pi_alias ${pi_hosts[1]} "$@"
+  fi
 }
 put() {
-  scp -q -o HostKeyAlias=audio-dev.local "$1" bdimaio@192.168.1.201:"$2" ||
+  scp -q -o HostKeyAlias=$pi_alias "$1" ${pi_hosts[1]}:"$2" ||
     { print -r -- "exit=4"; exit 4; }
 }
 

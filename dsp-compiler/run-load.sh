@@ -27,9 +27,17 @@ out_dir="$repo_root/outputs/dsp-verify/${label}-${timestamp}"
 pi_dir="/home/bdimaio/usb-16x16-work/dsp-verify"
 camilladsp="/home/bdimaio/usb-16x16-work/camilladsp-v4.1.3/camilladsp"
 
+# The Pi: Wi-Fi first, then eth0. USB16X16_PI=user@host reaches one host only (another
+# unit or SD card), USB16X16_PI_KEYALIAS the name its SSH host key is recorded under.
+pi_alias=${USB16X16_PI_KEYALIAS:-audio-dev.local}
+pi_hosts=(${=USB16X16_PI:-bdimaio@192.168.1.201 bdimaio@169.254.92.97})
 pi() {
-  ssh -o BatchMode=yes -o ConnectTimeout=8 -o HostKeyAlias=audio-dev.local bdimaio@192.168.1.201 "$@" 2>/dev/null ||
-  ssh -o BatchMode=yes -o ConnectTimeout=8 -o HostKeyAlias=audio-dev.local bdimaio@169.254.92.97 "$@"
+  if (( ${#pi_hosts} > 1 )); then
+    ssh -o BatchMode=yes -o ConnectTimeout=8 -o HostKeyAlias=$pi_alias ${pi_hosts[1]} "$@" 2>/dev/null ||
+    ssh -o BatchMode=yes -o ConnectTimeout=8 -o HostKeyAlias=$pi_alias ${pi_hosts[2]} "$@"
+  else
+    ssh -o BatchMode=yes -o ConnectTimeout=8 -o HostKeyAlias=$pi_alias ${pi_hosts[1]} "$@"
+  fi
 }
 
 print -r -- "=== DSP load ($timestamp)"
@@ -62,11 +70,11 @@ for point in $points; do
 done
 
 pi "mkdir -p $pi_dir"
-scp -q -o HostKeyAlias=audio-dev.local "$repo_root/dsp-compiler/measure-load.py" \
-    bdimaio@192.168.1.201:"$pi_dir/" || { print -r -- "exit=4"; exit 4; }
+scp -q -o HostKeyAlias=$pi_alias "$repo_root/dsp-compiler/measure-load.py" \
+    ${pi_hosts[1]}:"$pi_dir/" || { print -r -- "exit=4"; exit 4; }
 for file in "$out_dir"/*-*-{short,long}.yml; do
-  scp -q -o HostKeyAlias=audio-dev.local "$file" \
-      bdimaio@192.168.1.201:"$pi_dir/" || { print -r -- "exit=4"; exit 4; }
+  scp -q -o HostKeyAlias=$pi_alias "$file" \
+      ${pi_hosts[1]}:"$pi_dir/" || { print -r -- "exit=4"; exit 4; }
 done
 
 for point in $points; do

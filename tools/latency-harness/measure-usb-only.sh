@@ -6,8 +6,10 @@ repo_root=${script_dir:h:h}
 app_binary="$script_dir/.build/USB16x16 Latency.app/Contents/MacOS/usb16x16-latency"
 # The Mac's name for the gadget (USB 16x16 until 2026-10-30); USB16X16_DEVICE overrides it.
 device=${USB16X16_DEVICE:-USB-AoIP}
-pi_target=${USB16X16_PI_TARGET:-bdimaio@192.168.1.201}
-pi_alias=${USB16X16_PI_HOST_KEY_ALIAS:-audio-dev.local}
+# The Pi and its SSH host key's name: USB16X16_PI / USB16X16_PI_KEYALIAS as in
+# dante/measure-candidate.sh (the older USB16X16_PI_TARGET / USB16X16_PI_HOST_KEY_ALIAS still work).
+pi_target=${USB16X16_PI:-${USB16X16_PI_TARGET:-bdimaio@192.168.1.201}}
+pi_alias=${USB16X16_PI_KEYALIAS:-${USB16X16_PI_HOST_KEY_ALIAS:-audio-dev.local}}
 loopback_usec=${1:-80000}
 coreaudio_frames=${2:-64}
 impulse_count=${3:-20}
