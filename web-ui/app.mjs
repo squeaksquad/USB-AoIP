@@ -124,7 +124,7 @@ let editedSinceLoad = false;
 // open on the tab. None of it is part of the draft, a preset or undo.
 let monitor = null, monitorReading = false, crModel = null, lastMonitorFp = '';
 const overlay = new Overlay();
-let crKeys = false, crRefOpen = {}, crGroups = readGroups(), crGroupEdit = null, knobDrag = null, stepHold = null, suppressStepClick = false;
+let crKeys = false, crSourceTrimsOpen = false, crRefOpen = {}, crGroups = readGroups(), crGroupEdit = null, knobDrag = null, stepHold = null, suppressStepClick = false;
 let meterCache = null;
 // What the Level safety and Clock timestamps panels say after their last request; null for nothing.
 let safetyNote = null, ptpTsNote = null;
@@ -1116,7 +1116,7 @@ function controlHtml() {
   crModel = controlRoom({model: monitor, values: monitorValues(monitor, overlay), labels: setLabels(monitor.sets, operator ? presetForLiveProfile(health)?.document : null),
     meters: outputMeters(freshMeters()?.['to-network'] || null, liveDanteTxMap()), keysOpen: crKeys, refOpen: crRefOpen, groups: crGroups, groupEdit: crGroupEdit, busy: busyNow(),
     preMeters: Boolean(freshPre()), overview: prefs.overview, canStore: operator, danteRx: Math.max(1, Math.min(32, Number(health?.device?.danteRx) || 16))});
-  return controlRoomView(crModel);
+  return controlRoomView(crModel, {sourceTrimsOpen: crSourceTrimsOpen});
 }
 
 function renderControl() {
@@ -1327,6 +1327,7 @@ function controlClick(spec, event) {
   const values = monitorValues(monitor, overlay), c = cardOf(a), additive = event.metaKey || event.ctrlKey;
   const outs = text => String(text).split(',').map(Number).filter(Number.isInteger);
   switch (op) {
+    case 'source-trims': crSourceTrimsOpen = !crSourceTrimsOpen; break;
     case 'keys': crKeys = !crKeys; break;
     // The monitor role never draws the button; the check here keeps it so.
     case 'edit-sources': if (!operatorRole(role)) return; tab = 'processor'; ptab = 'sources'; render(); return;

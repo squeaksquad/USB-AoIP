@@ -548,6 +548,7 @@ body.big .src-card .src-level-ctl > button { flex-basis: 34px; width: 34px; }
 .cr-src-hint { margin: 0; font-size: 12px; }
 .cr-net { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--accent); }
 .cr-net .dot { flex: none; }
+.cr-trims-toggle { display: none; }
 .cr-src-scroll { overflow-x: auto; }
 .cr-src-grid { --cols: 1; display: flex; flex-direction: column; min-width: calc(330px + var(--cols) * 104px); }
 .cr-src-grid.cols-2 { --cols: 2; } .cr-src-grid.cols-3 { --cols: 3; } .cr-src-grid.cols-4 { --cols: 4; }
@@ -810,21 +811,6 @@ body.big .cr-tb-trim .step, body.big .cr-tb-trim .cr-num { min-height: 36px; hei
   .cr-loose .cr-tile { width: calc(50% - 3px); grid-template-columns: minmax(0, 1fr) 40px 40px; }
   .cr-loose .cr-tile button { min-height: 40px; height: auto; font-size: 13px; }
   .cr-loose .cr-tile .cr-s, .cr-loose .cr-tile .cr-m { min-width: 40px; }
-  .cr-src-grid { min-width: calc(120px + var(--cols) * 102px); }
-  .cr-src-grid.cols-1, .cr-src-grid.cols-2 { min-width: 0; }
-  .cr-src-row { grid-template-columns: minmax(0, 1.15fr) repeat(var(--cols), minmax(0, 1fr)); row-gap: 8px; column-gap: 6px; padding: 10px 2px; }
-  .cr-src-grid:not(.cols-1):not(.cols-2) .cr-src-row { grid-template-columns: minmax(120px, 1.15fr) repeat(var(--cols), minmax(94px, 1fr)); }
-  .cr-src-head { padding: 0 2px 6px; }
-  .cr-src-head > .muted:nth-child(2) { display: none; }
-  .cr-src-toggles { gap: 3px; }
-  .cr-src-toggles button, body.big .cr-src-toggles button { min-height: 32px; padding: 2px 6px; font-size: 11px; }
-  .cr-src-meter { grid-template-columns: minmax(28px, 1fr) auto; gap: 6px; }
-  .cr-src-trim, body.big .cr-src-trim { grid-row: 2; grid-column: 1 / -1; grid-template-columns: auto 36px 76px 36px; justify-content: start; gap: 6px; padding-top: 2px; }
-  .cr-src-trim::before { content: "Trim"; font-size: 12px; color: var(--muted); padding-right: 4px; }
-  .cr-src-trim .step, .cr-src-trim .cr-num { min-height: 36px; height: 36px; }
-  .cr-src-pick { min-height: 38px; padding: 0 8px; gap: 5px; }
-  .cr-talkback { grid-template-columns: 96px minmax(0, 1fr); }
-  .cr-tb-trim, body.big .cr-tb-trim { grid-column: 1 / -1; grid-template-columns: auto 36px 76px 36px; }
 }
 @media (max-width: 600px) {
   .band-chips { grid-template-columns: repeat(8, minmax(0, 1fr)); }
@@ -857,12 +843,100 @@ body.big .cr-tb-trim .step, body.big .cr-tb-trim .cr-num { min-height: 36px; hei
   .cr-room .cr-tile { grid-template-columns: minmax(0, 1fr) 44px 44px; }
   .cr-room .cr-tile button, .cr-loose .cr-tile button { min-height: 44px; }
   .cr-room .cr-tile .cr-s, .cr-room .cr-tile .cr-m, .cr-loose .cr-tile .cr-s, .cr-loose .cr-tile .cr-m { min-width: 44px; }
-  .cr-src-toggles button, body.big .cr-src-toggles button { padding: 2px 6px; font-size: 11px; }
-  .cr-src-row { grid-template-columns: minmax(0, 1.15fr) repeat(var(--cols), minmax(0, 1fr)); }
-  .cr-src-grid:not(.cols-1):not(.cols-2) .cr-src-row { grid-template-columns: minmax(120px, 1.15fr) repeat(var(--cols), minmax(94px, 1fr)); }
-  .cr-src-trim { grid-template-columns: auto 36px 76px 36px; }
 }
 @media (hover: none) and (pointer: coarse) {
   .cr-keys-btn { display: none; }
+}
+/* Phone: the Sources matrix. Each source is one band: name and badge, its
+   meter, and its trim stacked in the first column, and one routing button per set
+   beside them, so every pad lines up under its column's header. With more than
+   two sets the matrix scrolls sideways and the source column stays put. Placed
+   last so it wins over the coarse-pointer sizes above at the same specificity. */
+@media (max-width: 640px) {
+  /* Keep the level controls together even when the meters could squeeze
+     alongside them. Reference actions use the space below the dial. */
+  main:has(> #view[data-tab="control"]) { padding: 12px 8px 24px; }
+  #view[data-tab="control"] { gap: 10px; }
+  .cr-cards { gap: 8px; }
+  .cr-card { display: grid; grid-template-columns: 112px minmax(0, 1fr); gap: 6px 8px; padding: 8px; }
+  .cr-knob-box { grid-area: 1 / 1 / 3 / 2; }
+  .cr-controls { display: contents; }
+  .cr-head, .cr-level, .cr-buttons { grid-column: 2; }
+  .cr-ref-buttons { grid-area: 3 / 1; border: 0; padding: 0; margin: 0; }
+  .cr-side, .cr-trims, .cr-folds, .cr-refrow { grid-column: 1 / -1; min-width: 0; }
+  .cr-card .cr-controls .cr-level { font-size: 18px; min-height: 44px; }
+  .cr-card .cr-controls .cr-state { white-space: normal; }
+  .cr-buttons button, .cr-ref-buttons button { min-height: 44px; }
+  .cr-side { gap: 4px; }
+  .cr-sources, .cr-room-panel { padding: 8px; gap: 6px; }
+  .cr-sources > .row-head { flex-wrap: nowrap; align-items: flex-start; gap: 8px; }
+  .cr-sources > .row-head > .cr-room-title { flex: 1 1 auto; }
+  .cr-sources > .row-head > .toolbar { flex: none; }
+  .cr-room-panel > .row-head { gap: 6px 8px; }
+  .cr-edit-sources, body.big .cr-edit-sources { min-height: 36px; padding: 0 10px; }
+  /* Share the source edge with Talkback. The two destination columns
+     split the remaining space after the two 6px gutters. */
+  .cr-sources { --source-width: max(152px, calc((100% - 12px) * 3 / 7)); }
+  .cr-src-grid, .cr-src-grid.cols-1, .cr-src-grid.cols-2 { min-width: 0; }
+  .cr-src-grid:not(.cols-1):not(.cols-2) { min-width: calc(152px + var(--cols) * 100px); }
+  .cr-src-row, body.big .cr-src-row { grid-template-columns: minmax(152px, 1.5fr) repeat(var(--cols), minmax(0, 1fr)); column-gap: 6px; row-gap: 0; padding: 7px 0; }
+  .cr-src-grid.cols-2 .cr-src-row { grid-template-columns: var(--source-width) repeat(2, minmax(0, 1fr)); }
+  .cr-src-grid .cr-src-head { align-items: start; padding: 0 0 6px; row-gap: 4px; }
+  .cr-src-head > .muted:nth-child(2) { display: none; }
+  .cr-trims-toggle { align-self: stretch; display: inline-flex; align-items: center; justify-content: center; min-height: 36px; padding: 0 10px; font-size: 12px; }
+  .cr-trims-toggle[aria-expanded="true"] { color: var(--accent); border-color: currentColor; }
+  .cr-src-grid:has(.cr-trims-toggle[aria-expanded="false"]) .cr-src-trim { display: none; }
+  .cr-src-grid:has(.cr-trims-toggle[aria-expanded="false"]) .cr-src-name { padding-bottom: 0; justify-content: center; }
+  .cr-src-name { grid-row: 1; grid-column: 1; gap: 4px; padding-bottom: 5px; }
+  .cr-src-label { justify-content: space-between; gap: 2px 4px; }
+  .cr-src-name strong { white-space: normal; overflow-wrap: anywhere; line-height: 16px; }
+  .cr-src-name .tag { flex: 0 0 auto; max-width: 100%; padding: 0 4px; }
+  .cr-src-meter { grid-template-columns: minmax(24px, 1fr) auto; gap: 6px; max-width: none; }
+  .cr-src-trim, body.big .cr-src-trim { grid-row: 2; grid-column: 1; grid-template-columns: 40px minmax(48px, 1fr) 40px; gap: 4px; padding: 0; }
+  .cr-src-trim .step, .cr-src-trim .cr-num, body.big .cr-src-trim .step, body.big .cr-src-trim .cr-num { min-height: 40px; height: 40px; }
+  .cr-src-trim .cr-num { padding: 0 2px; font-size: 13px; }
+  .cr-src-cell { grid-row: 1 / span 2; align-self: stretch; align-items: center; }
+  /* Extend the tap area to 44px without stretching the button with the trim row. */
+  .cr-src-pick { position: relative; width: clamp(56px, 86%, 108px); min-height: 36px; padding: 0 4px; gap: 5px; }
+  .cr-src-pick::after { content: ""; position: absolute; inset: -5px 0; }
+  body.big .cr-src-pick { width: 100%; min-height: 44px; }
+  body.big .cr-src-pick::after { content: none; }
+  .cr-src-col, .cr-src-head > .muted:first-child {
+    display: grid; grid-row: 1 / span 3; grid-template-rows: subgrid;
+    grid-template-columns: minmax(0, 1fr); align-items: center;
+  }
+  .cr-src-head > .muted:first-child { font-weight: 700; color: var(--text); line-height: 15px; }
+  .cr-src-col strong, .cr-src-sum { justify-self: center; }
+  .cr-src-col strong { font-size: 12px; white-space: normal; overflow-wrap: anywhere; line-height: 15px; }
+  .cr-src-sum { white-space: normal; }
+  .cr-src-toggles { flex-wrap: wrap; align-self: stretch; gap: 3px; }
+  .cr-src-toggles button, body.big .cr-src-toggles button { flex: 1 0 auto; min-height: 36px; padding: 0 4px; font-size: 11px; }
+  .cr-src-grid:not(.cols-1):not(.cols-2) .cr-src-name, .cr-src-grid:not(.cols-1):not(.cols-2) .cr-src-trim,
+  .cr-src-grid:not(.cols-1):not(.cols-2) .cr-src-head > :first-child { position: sticky; left: 0; z-index: 1; align-self: stretch; background: #141C20; box-shadow: 6px 0 6px -6px rgba(0, 0, 0, .7); }
+  .cr-src-hint { font-size: 11px; line-height: 15px; }
+  .cr-cue, body.big .cr-cue { flex-basis: 100%; grid-template-columns: minmax(0, 1fr) 40px 72px 40px; }
+  .cr-cue .step, .cr-cue .cr-num, body.big .cr-cue .step, body.big .cr-cue .cr-num { min-height: 40px; height: 40px; }
+  .cr-talkback, body.big .cr-talkback { grid-template-columns: minmax(100px, 1fr) minmax(160px, 1.5fr); gap: 6px; padding-top: 8px; }
+  .cr-sources:has(.cols-2) .cr-talkback { grid-template-columns: var(--source-width) minmax(0, 1fr); }
+  .cr-tb-btn, .cr-tb-in, body.big .cr-tb-btn, body.big .cr-tb-in { min-height: 44px; height: 44px; line-height: 42px; }
+  .cr-tb-in, body.big .cr-tb-in { width: 100%; min-width: 0; padding: 0 20px; text-align: center; text-align-last: center; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .cr-talkback .cr-tb-btn, body.big .cr-talkback .cr-tb-btn { grid-row: span 2; height: 100%; padding: 0 4px; }
+  .cr-tb-trim, body.big .cr-tb-trim { justify-self: stretch; grid-template-columns: auto 40px minmax(72px, 1fr) 40px; gap: 4px; }
+  .cr-tb-trim .step, .cr-tb-trim .cr-num, body.big .cr-tb-trim .step, body.big .cr-tb-trim .cr-num { min-height: 40px; height: 40px; }
+}
+@media (max-width: 397px) {
+  .cr-tb-trim > .muted { display: none; }
+  .cr-tb-trim, body.big .cr-tb-trim { grid-template-columns: 40px 1fr 40px; }
+}
+@media (max-width: 359px) {
+  .cr-tb-in, body.big .cr-tb-in { padding-left: 6px; font-size: 12px; }
+  .cr-sources { --source-width: 148px; }
+  .cr-src-grid.cols-2 .cr-src-row { grid-template-columns: 148px minmax(0, 1fr) minmax(0, 1.2fr); column-gap: 4px; }
+  .cr-src-col strong { font-size: 11px; }
+  .cr-sources:has(.cols-2) .cr-talkback { column-gap: 4px; }
+  .cr-tb-trim, body.big .cr-tb-trim { grid-template-columns: 34px 1fr 34px; gap: 2px; }
+  .cr-card { grid-template-columns: 96px minmax(0, 1fr); gap: 6px; }
+  .cr-knob-box { justify-self: center; transform: scale(.85); }
+  .cr-buttons { grid-template-columns: 1fr 1fr 1.15fr 1.3fr; }
 }
 @media (prefers-reduced-motion: reduce) { #toast { transition: none; } }

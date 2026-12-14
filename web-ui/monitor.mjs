@@ -578,7 +578,7 @@ export function controlRoom({model, values, labels, meters = null, keysOpen = fa
       on: Boolean(values.talk.on),
       in: values.talk.in,
       db: values.talk.db,
-      options: Array.from({length: rxCount}, (_, n) => ({n, label: `Dante in ${n + 1}`, selected: n === values.talk.in})),
+      options: Array.from({length: rxCount}, (_, n) => ({n, label: `Dante Input ${n + 1}`, selected: n === values.talk.in})),
       title: values.talk.on ? 'The microphone is in the headphones and the speakers are dimmed.' : 'Sends the microphone to the headphones and dims the speakers.',
       aria: values.talk.on ? 'Stop talkback. The microphone is in the headphones and the speakers are dimmed.' : 'Start talkback. Sends the microphone to the headphones and dims the speakers.',
     };

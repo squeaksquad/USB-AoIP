@@ -667,7 +667,7 @@ test('Talkback (version 3): stateLine, LED ring, keyList, overlay and danteRx op
   assert.equal(C.talkback.on, true);
   assert.equal(C.talkback.options.length, 32);
   assert.equal(C.talkback.options[19].selected, true);
-  assert.equal(C.talkback.options[0].label, 'Dante in 1');
+  assert.equal(C.talkback.options[0].label, 'Dante Input 1');
   const main = C.cards.find(c => c.isMain);
   const phones = C.cards.find(c => c.kind === 'headphones');
   assert.equal(main.talkDim, true);

@@ -87,7 +87,7 @@ function talkbackBar(C) {
 // and headphones. One source plays in a set unless its Sum is on; headphones
 // follow the speakers until Follow is switched off, and then, with Sum, each
 // source has a level of its own in them (the cue mix).
-function sourcesGrid(C) {
+function sourcesGrid(C, sourceTrimsOpen) {
   const S = C.sources;
   if (!S) return '';
   const head = S.columns.map(col => `<div class="cr-src-col kind-${esc(col.kind)}" role="columnheader">
@@ -115,7 +115,8 @@ function sourcesGrid(C) {
       : '<span class="muted">what each set of speakers and headphones listens to</span>'}</div>
       ${C.canStore ? `<div class="toolbar"><button type="button" class="cr-edit-sources" ${cr('edit-sources')} title="Processor, Sources: which sources the preset has and who they are offered to">Edit sources</button></div>` : ''}</div>
     <div class="cr-src-scroll"><div class="cr-src-grid cols-${S.columns.length}" role="table" aria-label="Sources and where they play">
-      <div class="cr-src-row cr-src-head" role="row"><div role="columnheader" class="muted">Source</div><div role="columnheader" class="muted">Trim</div>${head}</div>
+      <div class="cr-src-row cr-src-head" role="row"><div role="columnheader" class="muted">Source
+        <button type="button" class="cr-trims-toggle" ${cr('source-trims')} aria-expanded="${sourceTrimsOpen}" aria-label="Source trims">Trim</button></div><div role="columnheader" class="muted">Trim</div>${head}</div>
       ${rows}</div></div>
     ${cues}
     <p class="muted cr-src-hint">Click to switch what a column hears. A dash means the source is not offered there${C.canStore ? ' (Edit sources)' : ''}.</p>
@@ -166,7 +167,7 @@ function room(C, r) {
   </section>`;
 }
 
-export function controlRoomView(C) {
+export function controlRoomView(C, {sourceTrimsOpen = false} = {}) {
   const head = `<section class="cr-header" aria-label="Control Room">
     <div class="row-head"><div class="toolbar"><strong class="title">Control Room</strong>
       <button type="button" class="quiet cr-keys-btn" ${cr('keys')} aria-expanded="${C.keysOpen}">Keyboard shortcuts</button></div>
@@ -178,7 +179,7 @@ export function controlRoomView(C) {
   if (C.empty) return `${head}<p class="muted">This preset has no speaker sets or headphones, so there is nothing to control.${C.canStore ? ' Add one on Processor.' : ''}</p>`;
   return `${head}
     <div class="cr-cards${C.several || C.cards.length > 2 ? ' grid' : ''}">${C.cards.map(card).join('')}</div>
-    ${sourcesGrid(C)}
+    ${sourcesGrid(C, sourceTrimsOpen)}
     ${setSwitch(C)}
     ${C.rooms.map(r => room(C, r)).join('')}`;
 }

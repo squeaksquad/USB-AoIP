@@ -706,6 +706,15 @@ test('Outputs: a card per set with its accent, two columns of rows, and an EQ sp
   assert.match(thumbPath(createConfig().outputs[0], false), /^M0,11\.0 L2,11\.0/);
 });
 
+test('Control Room: mobile source trims start collapsed and expand without changing levels', () => {
+  const model = reduceMonitor(monitorV2());
+  const room = controlRoom({model, values: monitorValues(model), labels: setLabels(model.sets)});
+  const closed = controlRoomView(room);
+  const open = controlRoomView(room, {sourceTrimsOpen: true});
+  assert.match(closed, /data-cr="source-trims" aria-expanded="false"/);
+  assert.equal(open, closed.replace('data-cr="source-trims" aria-expanded="false"', 'data-cr="source-trims" aria-expanded="true"'));
+});
+
 test('Control Room: Edit sources goes to Processor for an operator and is never drawn for the monitor role', () => {
   const operator = crHtml(monitorV2());
   assert.match(operator, /class="cr-edit-sources" data-cr="edit-sources"/);
@@ -724,8 +733,8 @@ test('Control Room, version 3 (Talkback): latch toggle, Dante mic selector, leve
   assert.match(idle, /<div class="cr-talkback" role="group" aria-label="Talkback">/);
   assert.match(idle, /data-cr="talk" aria-pressed="false"[^>]*>Talkback<\/button>/);
   assert.match(idle, /<select class="cr-tb-in" data-m="talk-in" aria-label="Talkback microphone">/);
-  assert.match(idle, /<option value="15" selected>Dante in 16<\/option>/);
-  assert.doesNotMatch(idle, /<option value="16">/, '16ch device bounds selector to Dante in 1..16');
+  assert.match(idle, /<option value="15" selected>Dante Input 16<\/option>/);
+  assert.doesNotMatch(idle, /<option value="16">/, '16ch device bounds selector to Dante Input 1..16');
   assert.match(idle, /data-m="talk-db" value="−2\.0 dB"/);
   assert.match(idle, /data-cr="talk-db-step;-1"/);
   assert.match(idle, /data-cr="talk-db-step;1"/);
@@ -738,7 +747,7 @@ test('Control Room, version 3 (Talkback): latch toggle, Dante mic selector, leve
   const active = crHtml(activeBody, {danteRx: 32});
   noInline(active, 'talkback active');
   assert.match(active, /data-cr="talk" aria-pressed="true"[^>]*>Talking<\/button>/);
-  assert.match(active, /<option value="31" selected>Dante in 32<\/option>/);
+  assert.match(active, /<option value="31" selected>Dante Input 32<\/option>/);
   assert.match(active, /class="cr-state tone-dim"[^>]*>Dimmed for talkback<\/button>/);
 
   // Version 2 hides talkback bar completely.
