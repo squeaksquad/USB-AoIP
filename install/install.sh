@@ -15,8 +15,12 @@
 #                                        under DIR instead of /; needs no root, touches nothing else
 #        install/install.sh build [--build-dir DIR]             fetch, verify, patch and build
 #                                        Statime, the Inferno plugin, the owner and the DSP runner
-#   sudo install/install.sh build-modules [KERNELVER]           build (not install) the gadget
+#   sudo install/install.sh build-modules [KERNELVER [16|32]]   build (not install) the gadget
 #                                        modules with DKMS for a kernel whose headers are installed
+#        install/install.sh build-kernel [--build-dir DIR]      USB_CHANNELS=32 only: fetch, verify,
+#                                        patch and build the dwc2 frame-wrap kernel (1-2 h on a Pi 5)
+#   sudo install/install.sh kernel-boot install|rollback|status  make that kernel the default boot,
+#                                        or put config.txt back (install does it at 32; uninstall undoes it)
 #
 # What it will not do: retune anything. The owner, the plugin, the transport
 # depths and the gadget's data path are installed as the project measured
@@ -61,7 +65,7 @@ KEEPALIVE_TARGETS DEVICE_NAME USB_MANUFACTURER USB_SERIAL USB_VID USB_PID USB_UD
 DANTE_RATES DANTE_DEVICE_ID DANTE_STATE_ID KERNEL_PIN"
 # Keys added after the first release of this file: absent from an older
 # install.conf they take these values, which are the behaviour it had.
-optional_keys="WEB_BIND= WEB_TLS=off WEB_TLS_CERT= WEB_TLS_KEY= PTP_TIMESTAMPS=software PTP_SANDBOX=0 PTP_STATE=0 MONITOR_OPEN=0 DANTE_RX_CHANNELS=16 DANTE_TX_CHANNELS=16"
+optional_keys="WEB_BIND= WEB_TLS=off WEB_TLS_CERT= WEB_TLS_KEY= PTP_TIMESTAMPS=software PTP_SANDBOX=0 PTP_STATE=0 MONITOR_OPEN=0 DANTE_RX_CHANNELS=16 DANTE_TX_CHANNELS=16 USB_CHANNELS=32"
 optional_names=$(for k in $optional_keys; do printf '%s ' "${k%%=*}"; done)
 clock_dir=/run/usb16x16-statime
 clock_state_file=/run/usb16x16-clock/port-state
@@ -92,7 +96,7 @@ check_key() {
     WEB_TLS_CERT|WEB_TLS_KEY) [[ -z $v || ( $v =~ ^/[A-Za-z0-9/_.-]+$ && $v != *..* ) ]] ;;
     PTP_TIMESTAMPS)    [[ $v =~ ^(software|auto|hardware)$ ]] ;;
     PTP_SANDBOX|PTP_STATE|MONITOR_OPEN) [[ $v =~ ^[01]$ ]] ;;
-    DANTE_RX_CHANNELS|DANTE_TX_CHANNELS) [[ $v =~ ^(16|32)$ ]] ;;
+    DANTE_RX_CHANNELS|DANTE_TX_CHANNELS|USB_CHANNELS) [[ $v =~ ^(16|32)$ ]] ;;
     *) return 1 ;;
   esac
 }
@@ -216,6 +220,24 @@ put_keep() {     # as put_file, unless DEST exists: operator-owned settings surv
   if [ -e "$root$3" ]; then rendered+=("$3 $(sha "$root$3")"); else put_file "$@"; fi
 }
 
+# transport.conf is the operator's once it exists (put_keep), but its USB_CHANNELS must be the
+# gadget's: the start wrapper opens the owner that wide, and an owner 16 wide on a 32-wide gadget
+# (or the reverse) never joins it. A file that is the other width's accepted one, untouched, is
+# replaced by this width's; any other mismatch is refused before anything changes.
+transport_src() { if [ "$USB_CHANNELS" = 32 ]; then echo dante/service/transport-usb32.conf; else echo dante/service/transport-idlephase.conf; fi; }
+transport_width() { local w; w=$(sed -n 's/^USB_CHANNELS=\([0-9]*\)$/\1/p' "$1" 2>/dev/null | tail -1); echo "${w:-16}"; }
+transport_plan() {   # sets transport_action to keep, new or replace; refuses a hand-edited file of the other width
+  local f=$root$dante_etc/transport.conf other
+  transport_action=new
+  [ -e "$f" ] || return 0
+  transport_action=keep
+  [ "$(transport_width "$f")" != "$USB_CHANNELS" ] || return 0
+  if [ "$USB_CHANNELS" = 32 ]; then other=dante/service/transport-idlephase.conf; else other=dante/service/transport-usb32.conf; fi
+  transport_action=replace
+  cmp -s "$f" "$repo/$other" ||
+    refuse "$dante_etc/transport.conf has USB_CHANNELS=$(transport_width "$f") and install.conf USB_CHANNELS=$USB_CHANNELS, and it is not the accepted $(basename "$other") (it was edited). Compare it with $(transport_src), which is what this width installs; move it aside to take that one, or make its USB_CHANNELS $USB_CHANNELS by hand, then run again"
+}
+
 keepalive_unit() {
   local t loop=
   for t in $KEEPALIVE_TARGETS; do loop+="ping -c 1 -W 1 -I $MGMT_IF $t >/dev/null 2>\&1; "; done
@@ -326,7 +348,11 @@ EnvironmentFile=-$dante_etc/startcheck.conf
 EOF
   put_file 755 $d/usb16x16-dante-start-transport        $libexec/usb16x16-dante-start
   put_file 755 $d/usb16x16-dante-startcheck             $libexec/usb16x16-dante-startcheck
-  put_keep 644 $d/transport-idlephase.conf              $dante_etc/transport.conf
+  # The transport depths for the gadget's width: at 32 the 16's plus USB_CHANNELS=32 and the
+  # three settings the 32 x 32 gadget was measured with (the file says which).
+  transport_plan
+  [ "$transport_action" != replace ] || rm -f "$root$dante_etc/transport.conf"
+  put_keep 644 "$(transport_src)"                       $dante_etc/transport.conf
   put_keep 644 $d/startcheck.conf                       $dante_etc/startcheck.conf
   put_keep 644 $d/owner.conf.default                    $dante_etc/owner.conf
   # The applier moves SAMPLE_RATE with owner.conf's RATE=; a reinstall keeps the pair.
@@ -344,17 +370,25 @@ EOF
   put_file 644 $d/90-usb16x16-compaction.conf           /etc/sysctl.d/90-usb16x16-compaction.conf
 
   # --- the USB side
-  put_file 755 $g/setup-usb-aoip /usr/local/sbin/setup-usb-aoip \
-    -e "s|^RATES=.*|RATES=$USB_RATES|" \
-    -e "s|^UDC=.*|UDC=$USB_UDC|" \
-    -e "s|0x1d6b > \"\$G/idVendor\"|$USB_VID > \"\$G/idVendor\"|" \
-    -e "s|0x0104 > \"\$G/idProduct\"|$USB_PID > \"\$G/idProduct\"|" \
-    -e "s|AUDDEV001 > \"\$G/strings/0x409/serialnumber\"|$USB_SERIAL > \"\$G/strings/0x409/serialnumber\"|" \
-    -e "s|'Bryan DiMaio' > \"\$G/strings/0x409/manufacturer\"|'$USB_MANUFACTURER' > \"\$G/strings/0x409/manufacturer\"|" \
-    -e "s|'USB-AoIP' > \"\$G/strings/0x409/product\"|'$DEVICE_NAME' > \"\$G/strings/0x409/product\"|" \
-    -e "s|'USB-AoIP' > \"\$F/function_name\"|'$DEVICE_NAME' > \"\$F/function_name\"|" \
-    -e "s|'USB-AoIP' > \"\$F/if_ctrl_name\"|'$DEVICE_NAME' > \"\$F/if_ctrl_name\"|"
+  local gadget_ids=(
+    -e "s|^RATES=.*|RATES=$USB_RATES|"
+    -e "s|^UDC=.*|UDC=$USB_UDC|"
+    -e "s|0x1d6b > \"\$G/idVendor\"|$USB_VID > \"\$G/idVendor\"|"
+    -e "s|0x0104 > \"\$G/idProduct\"|$USB_PID > \"\$G/idProduct\"|"
+    -e "s|AUDDEV001 > \"\$G/strings/0x409/serialnumber\"|$USB_SERIAL > \"\$G/strings/0x409/serialnumber\"|"
+    -e "s|'Bryan DiMaio' > \"\$G/strings/0x409/manufacturer\"|'$USB_MANUFACTURER' > \"\$G/strings/0x409/manufacturer\"|"
+    -e "s|'USB-AoIP' > \"\$G/strings/0x409/product\"|'$DEVICE_NAME' > \"\$G/strings/0x409/product\"|"
+    -e "s|'USB-AoIP' > \"\$F/function_name\"|'$DEVICE_NAME' > \"\$F/function_name\"|"
+    -e "s|'USB-AoIP' > \"\$F/if_ctrl_name\"|'$DEVICE_NAME' > \"\$F/if_ctrl_name\"|")
+  put_file 755 $g/setup-usb-aoip /usr/local/sbin/setup-usb-aoip "${gadget_ids[@]}"
   put_file 644 $g/usb-16x16.service                     $units/usb-16x16.service
+  if [ "$USB_CHANNELS" = 32 ]; then
+    # The 32 x 32 gadget as the development unit runs it: setup-usb-aoip with 32-channel masks
+    # and bInterval 1, the same names, and a drop-in that has the gadget unit run it instead.
+    # setup-usb-aoip stays: removing the drop-in is the way back to 16.
+    put_file 755 $g/setup-usb-aoip-32x32 /usr/local/sbin/setup-usb-aoip-32x32 "${gadget_ids[@]}"
+    put_file 644 $g/usb-16x16.service.d/20-usb-aoip-32x32.conf $units/usb-16x16.service.d/20-usb-aoip-32x32.conf
+  fi
   put_file 755 $g/stall-tuning.sh /usr/local/sbin/usb16x16-stall-tuning \
     -e "s|^usb_irq_pattern=.*|usb_irq_pattern='$USB_UDC'|"
   put_file 644 $g/usb16x16-governor.service             $units/usb16x16-governor.service
@@ -495,9 +529,9 @@ cmd_build() {
   as_builder git -C "$build_dir/statime" reset --quiet --hard "$(pin statime_rev)"
 
   # Its headers, the bridge core and the input strips are the copies kept beside
-  # it, the files the accepted owner (201667ed, 2026-12-11) was built from: the
-  # development line (dante/owner, dsp-core) may move on without changing what
-  # is installed.
+  # it, the files the accepted owner (e30b5639, 2026-12-14; 16 or 32 USB channels
+  # by the start wrapper's USB_CHANNELS) was built from: the development line
+  # (dante/owner, dsp-core) may move on without changing what is installed.
   say "building the owner (the point-of-record source)"
   as_builder g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror \
     -I "$repo/dante/owner/point-of-record" -o "$out/usb16x16-dante-owner" \
@@ -515,6 +549,230 @@ cmd_build() {
   for p in usb16x16-dante-owner statime libasound_module_pcm_inferno.so usb16x16-dsp-offline; do
     echo "    $(sha "$out/$p")  $p"
   done
+}
+
+# ---------------------------------------------------------------- kernel ---
+# USB_CHANNELS=32 only. The 32 x 32 gadget runs at 88.2 and 96 kHz with two transactions a
+# microframe, and there dwc2 (built into the kernel, so not a module DKMS can replace) gives
+# back two microframes each way at the first frame-number wrap of a stream: the open steps by
+# 8 samples (PROJECT_HANDOFF.md, FOUND 2026-12-14). The fix is
+# kernel/dwc2-isoc-frame-wrap-6.18.34.patch, carried by rebuilding Raspberry Pi's own kernel
+# package source for KERNEL_PIN with it, as the development unit's kernel_2712-dwc2wrap.img
+# (1d30ad4a, ACCEPTED 2026-12-14) was built: the same source, config, release string and build
+# identity, so the image boots with the installed /lib/modules and initramfs_2712 unchanged.
+# A control build of the unpatched source must reproduce the package's own kernel image byte
+# for byte before the patched one is trusted (it shows the toolchain is the one the package was
+# built with), and the patched image must be the development unit's. Built here, not
+# downloaded: nobody else's binary is installed.
+
+kernel_img=kernel_2712-dwc2wrap.img
+kernel_keep=config.txt.usb-aoip-before-kernel
+# What config.txt gets at its end. The explicit initramfs line: auto_initramfs would look for
+# initramfs_2712-dwc2wrap. No [tryboot] section: on the development unit a tryboot boot read
+# tryboot.txt, not config.txt, and hung (handoff, 2026-12-14 12:18-13:40 UTC).
+kernel_block=$'\n[all]\nkernel=kernel_2712-dwc2wrap.img\ninitramfs initramfs_2712 followkernel\n'
+kernel_packages="build-essential bc bison flex libssl-dev libelf-dev dpkg-dev rsync kmod cpio gcc-arm-linux-gnueabihf curl patch"
+
+kernel_image_pin() {   # the patched image's sha256; a stand-in only for the tests, under --root (checked in main)
+  if [ -n "${USB_AOIP_TEST_KERNEL_IMAGE_SHA256:-}" ]; then echo "$USB_AOIP_TEST_KERNEL_IMAGE_SHA256"; else pin kernel_image_sha256; fi
+}
+
+kernel_pin_check() {
+  [ "$KERNEL_PIN" = "$(pin kernel_release)" ] ||
+    refuse "USB_CHANNELS=32 carries the dwc2 frame-wrap kernel, which is pinned for $(pin kernel_release) only (install/sources.pins); KERNEL_PIN is $KERNEL_PIN. Set KERNEL_PIN=$(pin kernel_release), or USB_CHANNELS=16"
+}
+
+kernel_running_patched() {   # the running kernel is the patched image (its vmlinux build ID)
+  od -An -tx1 /sys/kernel/notes 2>/dev/null | tr -d ' \n' | grep -q "$(pin kernel_build_id)"
+}
+
+as_kbuilder() {  # the kernel build's environment: debian/rules.real's for arm64 rpi 2712, nothing else
+  local envs=(HOME="$build_dir" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8
+    DISTRIBUTION_OFFICIAL_BUILD=1 DISTRIBUTOR=Debian "DISTRIBUTION_VERSION=$(pin kernel_package_version)"
+    "KBUILD_BUILD_TIMESTAMP=@$(pin kernel_build_timestamp)" "SOURCE_DATE_EPOCH=$(pin kernel_build_timestamp)"
+    "KBUILD_BUILD_VERSION_TIMESTAMP=$(pin kernel_build_version_timestamp)"
+    "KBUILD_BUILD_USER=$(pin kernel_build_user)" "KBUILD_BUILD_HOST=$(pin kernel_build_host)")
+  if [ "$(id -u)" -eq 0 ] && [ "${builder:-root}" != root ]; then
+    runuser -u "$builder" -- env -i "${envs[@]}" "$@"
+  else
+    env -i "${envs[@]}" "$@"
+  fi
+}
+
+kernel_fetch() { # kernel_fetch NAME SHA256: the pinned source package file into $kdir/src, checked
+  local name=$1 want=$2 f=$kdir/src/$1
+  [ -f "$f" ] && [ "$(sha "$f")" = "$want" ] && return 0
+  rm -f "$f" "$f.part"
+  say "fetching $name"
+  as_builder curl -fsSL --retry 2 -o "$f.part" "$(pin kernel_source_url)/$name" || refuse "could not fetch $(pin kernel_source_url)/$name"
+  if [ "$(sha "$f.part")" != "$want" ]; then
+    rm -f "$f.part"
+    refuse "$name is not the pinned file (want ${want:0:8}, install/sources.pins)"
+  fi
+  mv -f "$f.part" "$f"
+}
+
+cmd_build_kernel() {
+  build_dir=${build_dir:-$state/build}
+  local kdir=$build_dir/kernel jobs=${USB_AOIP_KERNEL_JOBS:-$(nproc 2>/dev/null || echo 4)} tree src dir out want missing c t0
+  local mk_flags
+  kernel_pin_check
+  verify_pins
+  out=$kdir/out
+  want=$(pin kernel_image_sha256)
+  if [ -f "$out/$kernel_img" ] && [ "$(sha "$out/$kernel_img")" = "$want" ]; then
+    say "the dwc2 frame-wrap kernel is built already: $out/$kernel_img (${want:0:8})"
+    return 0
+  fi
+  mkdir -p "$kdir/src"
+  if [ "$(id -u)" -eq 0 ]; then
+    builder=${USB_AOIP_BUILDER:-${SUDO_USER:-root}}
+    getent passwd "$builder" >/dev/null || builder=root
+    chown -R "$builder" "$build_dir"
+  fi
+  kernel_fetch "$(pin kernel_dsc)"    "$(pin kernel_dsc_sha256)"
+  kernel_fetch "$(pin kernel_orig)"   "$(pin kernel_orig_sha256)"
+  kernel_fetch "$(pin kernel_debian)" "$(pin kernel_debian_sha256)"
+
+  if [ "$(id -u)" -eq 0 ] && command -v apt-get >/dev/null; then
+    say "installing the kernel build's packages"
+    # shellcheck disable=SC2086
+    apt-get install -y -q $kernel_packages >/dev/null
+  fi
+  missing=
+  for c in make bc bison flex dpkg-source rsync aarch64-linux-gnu-gcc-14 arm-linux-gnueabihf-gcc perl gzip; do
+    command -v "$c" >/dev/null || missing="$missing $c"
+  done
+  [ -z "$missing" ] || refuse "the kernel build needs:$missing (sudo apt-get install $kernel_packages)"
+  # The package's own config for this release, as the package installed it.
+  [ -r "/boot/config-$KERNEL_PIN" ] || refuse "no /boot/config-$KERNEL_PIN: the linux-image-$KERNEL_PIN package is not installed"
+  [ "$(sha "/boot/config-$KERNEL_PIN")" = "$(pin kernel_config_sha256)" ] ||
+    refuse "/boot/config-$KERNEL_PIN is not the package's ($(pin kernel_config_sha256 | cut -c1-8))"
+
+  say "unpacking Raspberry Pi's kernel source package $(pin kernel_package_version)"
+  tree=$kdir/linux
+  rm -rf "$tree"
+  as_kbuilder dpkg-source -x "$kdir/src/$(pin kernel_dsc)" "$tree" > "$kdir/unpack.log" 2>&1 ||
+    refuse "dpkg-source could not unpack $(pin kernel_dsc); see $kdir/unpack.log"
+  # debian/rules' layout: the tree without debian/ as source_rpi, the objects beside it.
+  src=$tree/debian/build/source_rpi
+  dir=$tree/debian/build/build_arm64_rpi_2712
+  as_kbuilder mkdir -p "$src" "$dir"
+  as_kbuilder rsync -a --exclude=/debian --exclude=/.pc "$tree/" "$src/"
+  as_kbuilder cp "/boot/config-$KERNEL_PIN" "$dir/.config"
+  # debian/rules.gen's variables for this flavour; a Debian patch has the top Makefile read them.
+  as_kbuilder sh -c 'cat > "$1"' _ "$dir/.kernelvariables" <<'KV'
+override ARCH = arm64
+override KERNELRELEASE = 6.18.34+rpt-rpi-2712
+CCACHE = ccache
+CC = $(if $(DEBIAN_KERNEL_USE_CCACHE),$(CCACHE)) $(CROSS_COMPILE)gcc-14
+DEB_BUILD_ARCH ?= $(shell dpkg --print-architecture)
+override CROSS_COMPILE = aarch64-linux-gnu-
+override CROSS_COMPILE_COMPAT = arm-linux-gnueabihf-
+override CROSS32_COMPILE = arm-linux-gnueabihf-
+export CROSS_COMPILE_COMPAT CROSS32_COMPILE
+DEBIAN_KERNEL_NO_CC_VERSION_CHECK = y
+KV
+  # Paths out of the objects, as debian/rules.real does it.
+  mk_flags=(KBUILD_VERBOSE=0 "KCFLAGS=-fdebug-prefix-map=$tree/=" "KAFLAGS=-fdebug-prefix-map=$tree/="
+            "KRUSTFLAGS=--remap-path-prefix=$tree/=" "HOSTRUSTFLAGS=--remap-path-prefix=$tree/=")
+  as_kbuilder make -s -C "$src" O="$dir" KBUILD_VERBOSE=0 olddefconfig > "$kdir/config.log" 2>&1 ||
+    refuse "olddefconfig failed; see $kdir/config.log"
+  # Debian sets the salt and strips it from the config it installs.
+  as_kbuilder sed -i "s/^CONFIG_BUILD_SALT=.*/CONFIG_BUILD_SALT=\"$KERNEL_PIN\"/" "$dir/.config"
+  as_kbuilder make -s -C "$dir" "${mk_flags[@]}" olddefconfig >> "$kdir/config.log" 2>&1 || refuse "olddefconfig failed; see $kdir/config.log"
+  [ "$(as_kbuilder make -s -C "$dir" "${mk_flags[@]}" kernelrelease)" = "$KERNEL_PIN" ] || refuse "the unpacked source does not build $KERNEL_PIN"
+
+  say "building the stock kernel first, as a control ($jobs jobs; about 1-2 h on a Pi 5)"
+  t0=$(date +%s)
+  as_kbuilder make -C "$dir" "${mk_flags[@]}" KBUILD_BUILD_VERSION=1 -j"$jobs" Image.gz > "$kdir/control-build.log" 2>&1 ||
+    refuse "the control build failed; see $kdir/control-build.log"
+  if [ "$(sha "$dir/arch/arm64/boot/Image.gz")" != "$(pin kernel_stock_image_sha256)" ]; then
+    refuse "the control build is not the package's kernel image ($(sha "$dir/arch/arm64/boot/Image.gz" | cut -c1-8), want $(pin kernel_stock_image_sha256 | cut -c1-8)): this toolchain is not the one the package was built with ($(sed -n 's/^CONFIG_CC_VERSION_TEXT=//p' "/boot/config-$KERNEL_PIN")), so a patched image would not be the accepted one. Nothing was installed; the tree is in $tree"
+  fi
+  say "the control reproduces the package's kernel ($(pin kernel_stock_image_sha256 | cut -c1-8)) in $(( $(date +%s) - t0 )) s"
+
+  as_kbuilder patch -s -p1 -F 0 -d "$src" < "$repo/kernel/dwc2-isoc-frame-wrap-6.18.34.patch" ||
+    refuse "dwc2-isoc-frame-wrap-6.18.34.patch does not apply to the pinned source"
+  # Build 2, as the development unit's image was (its banner says #2).
+  as_kbuilder make -C "$dir" "${mk_flags[@]}" KBUILD_BUILD_VERSION=2 -j"$jobs" Image.gz > "$kdir/patched-build.log" 2>&1 ||
+    refuse "the patched build failed; see $kdir/patched-build.log"
+  [ "$(sha "$dir/arch/arm64/boot/Image.gz")" = "$want" ] ||
+    refuse "the patched image is $(sha "$dir/arch/arm64/boot/Image.gz" | cut -c1-8), not the accepted ${want:0:8}; not installed"
+  as_builder mkdir -p "$out"
+  as_builder cp "$dir/arch/arm64/boot/Image.gz" "$out/$kernel_img"
+  say "built: $out/$kernel_img ${want:0:8}, the development unit's. The tree ($tree, several GB) may go: rm -rf $tree"
+}
+
+kernel_boot_expected() {   # config.txt as it must be with the kernel in place: the kept copy plus the block
+  { cat "$1/$kernel_keep"; printf %s "$kernel_block"; }
+}
+
+kernel_boot_install() {    # the built image into /boot/firmware and config.txt booting it; config.txt kept
+  local b=$root/boot/firmware want img
+  want=$(kernel_image_pin)
+  img=${build_dir:-$state/build}/kernel/out/$kernel_img
+  kernel_pin_check
+  [ -n "$root" ] || [ "$(uname -r)" = "$KERNEL_PIN" ] || refuse "the running kernel is $(uname -r), not $KERNEL_PIN: the image goes with $KERNEL_PIN's modules"
+  [ -f "$b/config.txt" ] || refuse "no $b/config.txt"
+  [ -f "$b/initramfs_2712" ] || refuse "no $b/initramfs_2712, which the kernel line boots with"
+  if [ -f "$b/$kernel_img" ] && [ "$(sha "$b/$kernel_img")" = "$want" ] && [ -f "$b/$kernel_keep" ] &&
+     kernel_boot_expected "$b" | cmp -s - "$b/config.txt"; then
+    rendered+=("/boot/firmware/$kernel_img $want")
+    say "the dwc2 frame-wrap kernel is the default boot already"
+    return 0
+  fi
+  [ ! -e "$b/$kernel_keep" ] ||
+    refuse "$b/$kernel_keep is there but config.txt is not it plus the kernel lines (changed since?); make config.txt that, or put $kernel_keep back as config.txt, then run again"
+  ! grep -Eq '^[[:space:]]*kernel=' "$b/config.txt" ||
+    refuse "$b/config.txt already chooses a kernel ($(grep -E '^[[:space:]]*kernel=' "$b/config.txt" | head -1)); take that line out first"
+  [ -f "$img" ] && [ "$(sha "$img")" = "$want" ] || refuse "no built image $img (${want:0:8}): run install/install.sh build-kernel first"
+  cp -p "$b/config.txt" "$b/$kernel_keep"
+  install -m 0755 "$img" "$b/$kernel_img.new"
+  if [ "$(sha "$b/$kernel_img.new")" != "$want" ]; then
+    rm -f "$b/$kernel_img.new" "$b/$kernel_keep"
+    refuse "the image did not copy to $b intact; nothing changed"
+  fi
+  mv -f "$b/$kernel_img.new" "$b/$kernel_img"
+  kernel_boot_expected "$b" > "$b/config.txt.new"
+  mv -f "$b/config.txt.new" "$b/config.txt"
+  sync
+  rendered+=("/boot/firmware/$kernel_img $want")
+  say "the next boot is $kernel_img (the dwc2 frame-wrap fix); config.txt before it is $b/$kernel_keep"
+}
+
+kernel_boot_rollback() {   # config.txt back as it was and the image gone; the next boot is kernel_2712.img
+  local b=$root/boot/firmware
+  if [ ! -e "$b/$kernel_keep" ]; then
+    if grep -q "^kernel=$kernel_img\$" "$b/config.txt" 2>/dev/null; then
+      refuse "$b/config.txt boots $kernel_img but $kernel_keep is not there: take out the [all], kernel= and initramfs lines at its end by hand, then run again (the image stays until then)"
+    fi
+    rm -f "$b/$kernel_img"
+    return 0
+  fi
+  kernel_boot_expected "$b" | cmp -s - "$b/config.txt" ||
+    refuse "$b/config.txt changed after the kernel lines were added, so it is not put back blindly: take out the [all], kernel= and initramfs lines the installer added (compare it with $kernel_keep), remove $kernel_keep, then run again (the image stays until then)"
+  cp -p "$b/$kernel_keep" "$b/config.txt.new"
+  mv -f "$b/config.txt.new" "$b/config.txt"
+  rm -f "$b/$kernel_keep" "$b/$kernel_img"
+  sync
+  say "config.txt is as it was before the kernel was added; the next boot is kernel_2712.img"
+}
+
+kernel_boot_status() {
+  local b=$root/boot/firmware
+  if [ -f "$b/$kernel_img" ]; then printf 'image %s, ' "$(sha "$b/$kernel_img" | cut -c1-8)"; else printf 'no image, '; fi
+  if grep -q "^kernel=$kernel_img\$" "$b/config.txt" 2>/dev/null; then printf 'config.txt boots it, '; else printf 'config.txt boots the stock kernel, '; fi
+  if kernel_running_patched; then echo "running it"; else echo "not running it"; fi
+}
+
+cmd_kernel_boot() {
+  case "${1:-}" in
+    install)  [ -n "$root" ] || need_root; load_conf; kernel_boot_install ;;
+    rollback) [ -n "$root" ] || need_root; kernel_boot_rollback ;;
+    status)   echo "  boot     $(kernel_boot_status)" ;;
+    *) refuse "usage: install.sh kernel-boot install|rollback|status [--root DIR] [--config FILE] [--build-dir DIR]" ;;
+  esac
 }
 
 # --------------------------------------------------------------- install ---
@@ -554,7 +812,7 @@ EOF
     exit 3
   fi
   # Refuse now, with the reason, if the patches do not apply to this kernel.
-  "$repo/kernel/dkms/prepare-sources.sh" "$running" "$state/kernel-check" >/dev/null ||
+  "$repo/kernel/dkms/prepare-sources.sh" "$running" "$state/kernel-check" "$USB_CHANNELS" >/dev/null ||
     refuse "the gadget patches do not apply to kernel $running (see the message above)"
   rm -rf "$state/kernel-check"
 }
@@ -650,9 +908,9 @@ page_url() {
   echo "$scheme://${ip:-<address of $MGMT_IF>}:$WEB_PORT"
 }
 
-build_modules() {   # build_modules KERNELVER: the DKMS package added and built for that kernel
-  local src=/usr/src/$dkms_name-$dkms_version running=$1
-  say "building the gadget modules for $running with DKMS"
+build_modules() {   # build_modules KERNELVER [16|32]: the DKMS package added and built for that kernel
+  local src=/usr/src/$dkms_name-$dkms_version running=$1 width=${2:-16}
+  say "building the gadget modules for $running with DKMS$([ "$width" = 16 ] || echo ", $width channels")"
   dkms remove "$dkms_name/$dkms_version" --all >/dev/null 2>&1 || true
   rm -rf "$src"
   install -d -m 755 "$src" "$src/patches"
@@ -660,6 +918,13 @@ build_modules() {   # build_modules KERNELVER: the DKMS package added and built 
   install -m 755 "$repo"/kernel/dkms/prepare-sources.sh "$src/"
   install -m 644 "$repo"/kernel/uac2-shared-clock-6.18.34.patch "$repo"/kernel/uac2-discrete-channel-names-6.18.34.patch \
                  "$repo"/kernel/uac2-rate-report-6.18.34.patch "$repo"/kernel/uac2-rate-request-6.18.34.patch "$src/patches/"
+  if [ "$width" = 32 ]; then
+    # The three the development unit's 32 x 32 pair was built with; prepare-sources.sh reads
+    # the width from usb-channels, at every DKMS rebuild too.
+    install -m 644 "$repo"/kernel/uac2-channels32-6.18.34.patch "$repo"/kernel/uac2-high-bandwidth-624-6.18.34.patch \
+                   "$repo"/kernel/uac2-in-close20-6.18.34.patch "$src/patches/"
+    echo 32 > "$src/usb-channels"
+  fi
   dkms add "$dkms_name/$dkms_version" >/dev/null
   dkms build "$dkms_name/$dkms_version" -k "$running" ||
     refuse "the gadget modules did not build; the reason is in /var/lib/dkms/$dkms_name/$dkms_version/build/make.log"
@@ -667,7 +932,7 @@ build_modules() {   # build_modules KERNELVER: the DKMS package added and built 
 
 install_modules() {
   local running; running=$(uname -r)
-  build_modules "$running"
+  build_modules "$running" "$USB_CHANNELS"
   dkms install "$dkms_name/$dkms_version" -k "$running" --force >/dev/null
   depmod -a "$running"
   case "$(modinfo -F filename usb_f_uac2 2>/dev/null)" in
@@ -715,6 +980,8 @@ por_has_usb_return() { grep -rqF -- "$usb_return_mark" "$repo/dante/owner/point-
 # would send USB playback 1-16 to transmit channels 1-16 and nothing to 17-32.
 dante_tx_mark='usb16x16 dante-tx v1'
 por_has_dante_tx() { grep -rqF -- "$dante_tx_mark" "$repo/dante/owner/point-of-record/" 2>/dev/null; }
+# And the gadget's width: a 32-wide gadget refuses an owner that opens it 16 wide.
+por_has_usb_channels() { grep -qF -- '--usb-channels' "$repo/dante/owner/point-of-record/main.cpp" 2>/dev/null; }
 
 cmd_install() {
   need_root
@@ -725,6 +992,11 @@ cmd_install() {
   if [ "$DANTE_TX_CHANNELS" != 16 ] && ! por_has_dante_tx; then
     refuse "DANTE_TX_CHANNELS=$DANTE_TX_CHANNELS: the owner this installs (dante/owner/point-of-record) has no Dante TX matrix ('$dante_tx_mark'); keep DANTE_TX_CHANNELS=16 until it does"
   fi
+  if [ "$USB_CHANNELS" = 32 ]; then
+    por_has_usb_channels || refuse "USB_CHANNELS=32: the owner this installs (dante/owner/point-of-record) has no --usb-channels; keep USB_CHANNELS=16 until it does"
+    kernel_pin_check
+  fi
+  transport_plan
   preflight
   install -d -m 755 "$state"
   say "installing packages"
@@ -739,13 +1011,27 @@ cmd_install() {
   ensure_users
   ensure_dirs
   cmd_build
-  local out=$build_dir/out was_active=0
+  [ "$USB_CHANNELS" = 16 ] || cmd_build_kernel
+  local out=$build_dir/out was_active=0 reload_gadget=0
+  # A gadget width that changes, or a 32-wide one, needs the modules just built, not the loaded ones.
+  [ "$USB_CHANNELS" = 16 ] && [ ! -e /usr/local/sbin/setup-usb-aoip-32x32 ] || reload_gadget=1
 
   systemctl is-active --quiet usb16x16-dante.service 2>/dev/null && was_active=1
   systemctl stop usb16x16-web.service usb16x16-apply.path usb16x16-dante-rate.path usb16x16-dante.service \
                  usb16x16-statime.service usb-16x16.service 2>/dev/null || true
+  [ "$reload_gadget" = 0 ] || modprobe -r usb_f_uac2 u_audio 2>/dev/null || true
   install_modules
   render
+  if [ "$USB_CHANNELS" = 32 ]; then
+    kernel_boot_install
+  else
+    # Back from 32: the 16 x 16 gadget, and the stock kernel at the next boot.
+    rm -f "$units/usb-16x16.service.d/20-usb-aoip-32x32.conf" /usr/local/sbin/setup-usb-aoip-32x32
+    rmdir "$units/usb-16x16.service.d" 2>/dev/null || true
+    if [ -e "/boot/firmware/$kernel_keep" ]; then
+      ( kernel_boot_rollback ) || warn "the dwc2 frame-wrap kernel stays the default boot (above says why); the rest is 16 x 16"
+    fi
+  fi
   install_built 755 "$out/usb16x16-dante-owner"            "$libexec/usb16x16-dante-owner"
   install_built 755 "$out/statime"                         "$libexec/statime"
   install_built 644 "$out/libasound_module_pcm_inferno.so" "$plugin_dir/libasound_module_pcm_inferno.so"
@@ -791,6 +1077,10 @@ cmd_install() {
   fi
   say "installed. The endpoint takes about a minute to settle; then:"
   say "    sudo install/install.sh status"
+  if [ "$USB_CHANNELS" = 32 ] && ! kernel_running_patched; then
+    say "USB 32 x 32: reboot to start the dwc2 frame-wrap kernel ($kernel_img). Until then the gadget runs on"
+    say "the stock kernel, where each 88.2 or 96 kHz stream loses two microframes each way at its first frame-number wrap."
+  fi
 }
 
 cmd_set_password() {
@@ -829,6 +1119,11 @@ cmd_status() {
   [ "$bad" = 0 ] && say "every installed file is as installed"
   echo "  kernel   $(uname -r) (pin $KERNEL_PIN)$([ "$(uname -r)" = "$KERNEL_PIN" ] || echo '  NOT THE PINNED KERNEL')"
   echo "  modules  usb_f_uac2 from $(modinfo -F filename usb_f_uac2 2>/dev/null || echo '?')"
+  echo "  usb      $USB_CHANNELS x $USB_CHANNELS (transport.conf USB_CHANNELS=$(transport_width "$dante_etc/transport.conf"))"
+  if [ "$USB_CHANNELS" = 32 ]; then
+    echo "  boot     $(kernel_boot_status)"
+    kernel_running_patched || echo "  (the dwc2 frame-wrap kernel is not running: reboot, or see 'install.sh kernel-boot status')"
+  fi
   echo "  ptp      timestamps=$PTP_TIMESTAMPS ($AUDIO_IF $(has_phc "$AUDIO_IF" && echo 'has PHC' || echo 'no PHC'))"
   [ -e "/sys/class/udc/$USB_UDC" ] && echo "  udc      $USB_UDC present" || { echo "  udc      $USB_UDC MISSING"; bad=1; }
   for u in usb-16x16.service usb16x16-statime.service usb16x16-dante.service usb16x16-dante-rate.path usb16x16-apply.path usb16x16-web.service; do
@@ -851,8 +1146,12 @@ cmd_uninstall() {
            usb16x16-dante.service usb16x16-statime.service usb16x16-wlan-keepalive.service usb16x16-governor.service usb-16x16.service; do
     systemctl disable --quiet --now "$u" 2>/dev/null || true
   done
+  # The kernel first, and the image only with config.txt no longer booting it.
+  if [ -e "/boot/firmware/$kernel_keep" ] || [ -e "/boot/firmware/$kernel_img" ]; then
+    ( kernel_boot_rollback ) || warn "the dwc2 frame-wrap kernel is left as the default boot (above says why); the rest is removed"
+  fi
   while read -r path _; do
-    case "$path" in ''|'#'*) continue ;; /lib/modules/*) continue ;; esac
+    case "$path" in ''|'#'*) continue ;; /lib/modules/*|/boot/*) continue ;; esac
     if [ "$purge" = 0 ]; then
       case "$path" in "$dante_etc"/*.conf|"$dante_etc"/statime.toml) continue ;; esac
     fi
@@ -861,7 +1160,7 @@ cmd_uninstall() {
   dkms remove "$dkms_name/$dkms_version" --all >/dev/null 2>&1 || true
   rm -rf "/usr/src/$dkms_name-$dkms_version"
   depmod -a
-  rmdir "$units"/usb16x16-*.service.d "$libexec" "$plugin_dir" /usr/local/lib/usb16x16-dante 2>/dev/null || true
+  rmdir "$units"/usb16x16-*.service.d "$units"/usb-16x16.service.d "$libexec" "$plugin_dir" /usr/local/lib/usb16x16-dante 2>/dev/null || true
   rm -f /etc/sysctl.d/90-usb16x16-compaction.conf; sysctl -q vm.compact_unevictable_allowed=1 2>/dev/null || true
   apt-mark unhold "linux-image-$KERNEL_PIN" "linux-headers-$KERNEL_PIN" >/dev/null 2>&1 || true
   systemctl daemon-reload
@@ -878,7 +1177,7 @@ cmd_uninstall() {
     say "and subscriptions), $WORK_DIR (presets), /var/lib/usb-aoip-monitor (the monitor's remembered levels),"
     say "the logins and certificate in /etc/usb-aoip. --purge removes those too."
   fi
-  say "left alone: the packages, the held kernel (now unheld), /boot/firmware/config.txt, and any aoip-$AUDIO_IF connection"
+  say "left alone: the packages, the held kernel (now unheld), /boot/firmware/config.txt (but for the kernel lines USB_CHANNELS=32 added), and any aoip-$AUDIO_IF connection"
 }
 
 # ----------------------------------------------------------------- adopt ---
@@ -919,6 +1218,8 @@ cmd_adopt() {
     [ -z "$v" ] || [ "$v" = 16 ] || echo "DANTE_RX_CHANNELS=$v"
     v=$(val 's/^[[:space:]]*TX_CHANNELS "\(.*\)"/\1/p' "$inferno")
     [ -z "$v" ] || [ "$v" = 16 ] || echo "DANTE_TX_CHANNELS=$v"
+    v=$(sed -n 's/^USB_CHANNELS=\([0-9]*\)$/\1/p' "$dante_etc/transport.conf" 2>/dev/null | tail -1)
+    [ -z "$v" ] || [ "$v" = 16 ] || echo "USB_CHANNELS=$v"
     case "$(val 's/^hardware-clock = "\(.*\)"/\1/p' "$dante_etc/statime.toml")" in
       auto)     echo "PTP_TIMESTAMPS=auto" ;;
       required) echo "PTP_TIMESTAMPS=hardware" ;;
@@ -933,7 +1234,8 @@ cmd_adopt() {
     for f in "$units"/usb-16x16.service "$units"/usb-16x16.service.d/*.conf "$units"/usb16x16-*.service "$units"/usb16x16-*.path \
              "$units"/usb16x16-*.service.d/*.conf "$libexec"/usb16x16-dante-owner "$libexec"/usb16x16-dante-start \
              "$libexec"/usb16x16-dante-startcheck "$libexec"/statime "$plugin_dir"/*.so "$dante_etc"/* \
-             /usr/local/sbin/setup-usb-aoip /usr/local/sbin/usb16x16-stall-tuning /usr/local/bin/usb16x16-web \
+             /usr/local/sbin/setup-usb-aoip /usr/local/sbin/setup-usb-aoip-32x32 /boot/firmware/$kernel_img \
+             /usr/local/sbin/usb16x16-stall-tuning /usr/local/bin/usb16x16-web \
              /usr/local/bin/usb16x16-apply /usr/local/libexec/usb16x16-dsp-offline /etc/sysctl.d/90-usb16x16-compaction.conf \
              /etc/NetworkManager/conf.d/90-usb16x16-eth0-carrier.conf /etc/sudoers.d/usb16x16-* \
              "$(modinfo -F filename u_audio 2>/dev/null)" "$(modinfo -F filename usb_f_uac2 2>/dev/null)"; do
@@ -961,6 +1263,9 @@ while [ $# -gt 0 ]; do
     *)           args+=("$1"); shift ;;
   esac
 done
+if [ -n "${USB_AOIP_TEST_KERNEL_IMAGE_SHA256:-}" ] && [ -z "$root" ]; then
+  refuse "USB_AOIP_TEST_KERNEL_IMAGE_SHA256 is for the tests and is taken only with --root; unset it"
+fi
 case "$command" in
   config)       cmd_config ;;
   install)      cmd_install ;;
@@ -969,8 +1274,17 @@ case "$command" in
   adopt)        cmd_adopt ;;
   render)       cmd_render ;;
   build)        cmd_build ;;
-  build-modules) need_root; build_modules "${args[0]:-$(uname -r)}"
+  build-modules) need_root
+                 # The width: given, or install.conf's, or 16. build_modules replaces the DKMS
+                 # source, which DKMS rebuilds from at every kernel change, so it must be the unit's.
+                 width=${args[1]:-}
+                 if [ -z "$width" ] && [ -r "$conf_file" ]; then width=$(load_conf && echo "$USB_CHANNELS") || exit 2; fi
+                 width=${width:-16}
+                 [[ $width =~ ^(16|32)$ ]] || refuse "usage: install.sh build-modules [KERNELVER [16|32]]"
+                 build_modules "${args[0]:-$(uname -r)}" "$width"
                  find "/var/lib/dkms/$dkms_name/$dkms_version" -name '*.ko*' -exec sh -c 'echo "    $(sha256sum "$1" | cut -c1-64)  $(basename "$1")"' _ {} \; ;;
+  build-kernel) load_conf; cmd_build_kernel ;;
+  kernel-boot)  cmd_kernel_boot "${args[0]:-}" ;;
   set-password) cmd_set_password "${args[0]:-}" ;;
-  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

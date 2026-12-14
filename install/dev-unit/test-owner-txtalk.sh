@@ -43,27 +43,26 @@ done
 listed=$(wc -l < "$tmp/bundle/owner-txtalk.sha256" | tr -d ' ')
 present=$(cd "$tmp/bundle" && find build-owner-txtalk.sh src -type f | wc -l | tr -d ' ')
 [ "$listed" = "$present" ] || bad "the list has $listed entries for $present files"
-# Each owner source is the point of record's, as install/pins.sha256 pins it.
-while read -r want path; do
-  case "$path" in dante/owner/point-of-record/README.md|dante/owner/point-of-record/*) ;; *) continue ;; esac
-  [ "${path##*/}" = README.md ] && continue
-  grep -q "^$want  " "$tmp/bundle/owner-txtalk.sha256" || bad "$path ($(echo "$want" | cut -c1-8)) is not in the bundle"
-done < "$repo/install/pins.sha256"
+# Each owner source is 201667ed's, frozen in owner-txtalk-src/ when the point of record moved to
+# e30b5639 (2026-12-14): main.cpp bea0188c, and the rest as install/pins.sha256 pinned them then.
+grep -q '^bea0188cd2c552ac8f91126b3d63b0939617f45c1627fb1aeecc1421c524c204  src/dante/owner/main.cpp$' "$tmp/bundle/owner-txtalk.sha256" ||
+  bad "the bundle's main.cpp is not 201667ed's bea0188c"
+( cd "$repo/install/dev-unit/owner-txtalk-src" && find dante dsp-core/include dsp-core/src/bridge_core.cpp dsp-core/src/input_strip.cpp -type f ) | while read -r f; do
+  grep -q "^$(sha "$repo/install/dev-unit/owner-txtalk-src/$f")  src/$f\$" "$tmp/bundle/owner-txtalk.sha256" || bad "frozen $f is not in the bundle as is"
+done
 
-mkdir -p "$tmp/repo/install" "$tmp/repo/dante/owner"
+mkdir -p "$tmp/repo/install"
 cp -R "$repo/install/dev-unit" "$tmp/repo/install/"
-cp "$repo/install/pins.sha256" "$tmp/repo/install/"
-cp -R "$repo/dante/owner/point-of-record" "$tmp/repo/dante/owner/"
-bash "$tmp/repo/install/dev-unit/stage-owner-txtalk.sh" "$tmp/copy-bundle" >/dev/null 2>&1 || bad "a copy of the repository (point of record and frozen runner files only) does not stage as is"
+bash "$tmp/repo/install/dev-unit/stage-owner-txtalk.sh" "$tmp/copy-bundle" >/dev/null 2>&1 || bad "a copy of the repository (the frozen files only) does not stage as is"
 cp "$tmp/repo/install/dev-unit/owner-txtalk-src/dsp-core/src/dsp_offline.cpp" "$tmp/keep.cpp"
 echo "// changed" >> "$tmp/repo/install/dev-unit/owner-txtalk-src/dsp-core/src/dsp_offline.cpp"
 bash "$tmp/repo/install/dev-unit/stage-owner-txtalk.sh" "$tmp/copy-bundle" > "$tmp/changed.out" 2>&1 && bad "a changed frozen dsp_offline.cpp staged"
 grep -q 'dsp_offline.cpp' "$tmp/changed.out" || bad "the refusal does not name dsp_offline.cpp"
 cp "$tmp/keep.cpp" "$tmp/repo/install/dev-unit/owner-txtalk-src/dsp-core/src/dsp_offline.cpp"
-echo "// changed" >> "$tmp/repo/dante/owner/point-of-record/dante_tx.hpp"
-bash "$tmp/repo/install/dev-unit/stage-owner-txtalk.sh" "$tmp/copy-bundle" > "$tmp/changed.out" 2>&1 && bad "a changed point-of-record dante_tx.hpp staged"
+echo "// changed" >> "$tmp/repo/install/dev-unit/owner-txtalk-src/dante/owner/dante_tx.hpp"
+bash "$tmp/repo/install/dev-unit/stage-owner-txtalk.sh" "$tmp/copy-bundle" > "$tmp/changed.out" 2>&1 && bad "a changed frozen dante_tx.hpp staged"
 grep -q 'dante_tx.hpp' "$tmp/changed.out" || bad "the refusal does not name dante_tx.hpp"
-[ $fail = $before ] && ok "the bundle stages ($listed files, list $(sha "$tmp/bundle/owner-txtalk.sha256" | cut -c1-8)), is the pinned one, holds the pinned point of record, and a changed source fails staging"
+[ $fail = $before ] && ok "the bundle stages ($listed files, list $(sha "$tmp/bundle/owner-txtalk.sha256" | cut -c1-8)), is the pinned one, holds 201667ed's frozen sources, and a changed source fails staging"
 
 # --- stand-in unit
 cat > "$tmp/systemctl" <<'STUB'

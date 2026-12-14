@@ -1,11 +1,18 @@
 #!/bin/bash
-# prepare-sources.sh KERNELVER [OUTDIR]
+# prepare-sources.sh KERNELVER [OUTDIR [16|32]]
 #
 # Make the patched UAC2 gadget sources for one kernel: the five files of
 # drivers/usb/gadget/function that build u_audio.ko and usb_f_uac2.ko, as that
-# kernel's upstream release has them, with this project's four patches
-# applied in order. DKMS runs it before each build (dkms.conf, PRE_BUILD), so
-# a kernel upgrade rebuilds the modules from that kernel's own sources.
+# kernel's upstream release has them, with this project's patches applied in
+# order. DKMS runs it before each build (dkms.conf, PRE_BUILD), so a kernel
+# upgrade rebuilds the modules from that kernel's own sources.
+#
+# The patch set follows the gadget's width (install.conf's USB_CHANNELS): the
+# third argument, else the file usb-channels beside this script (install.sh
+# writes it into the DKMS source, so DKMS's own rebuilds keep the width), else
+# 16. 16 is the four patches of the 16 x 16 point of record; 32 adds the three
+# the development unit's 32 x 32 modules were built with (kernel/build-usb32.sh:
+# 32 channels, two transactions a microframe, the IN close guard).
 #
 # Where the pristine files come from, first that has them:
 #   1. upstream/<X.Y.Z>/ beside this script, or /var/cache/usb-aoip-uac2/<X.Y.Z>/
@@ -24,10 +31,16 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-kernelver=${1:?usage: prepare-sources.sh KERNELVER [OUTDIR]}
+kernelver=${1:?usage: prepare-sources.sh KERNELVER [OUTDIR [16|32]]}
 out=${2:-$here/build}
+channels=${3:-$(cat "$here/usb-channels" 2>/dev/null || echo 16)}
 files="f_uac2.c u_audio.c u_audio.h u_uac2.h uac_common.h"
 patches="uac2-shared-clock-6.18.34.patch uac2-discrete-channel-names-6.18.34.patch uac2-rate-report-6.18.34.patch uac2-rate-request-6.18.34.patch"
+case "$channels" in
+  16) ;;
+  32) patches="$patches uac2-channels32-6.18.34.patch uac2-high-bandwidth-624-6.18.34.patch uac2-in-close20-6.18.34.patch" ;;
+  *) echo "usb-aoip-uac2: the width is 16 or 32, not '$channels'" >&2; exit 5 ;;
+esac
 # Installed under /usr/src the patches sit in patches/; in the repository, one level up.
 patch_dir=$here/patches; [ -d "$patch_dir" ] || patch_dir=$here/..
 subdir=drivers/usb/gadget/function
@@ -110,4 +123,4 @@ rm -rf "$out"
 mkdir -p "$out"
 for f in $files; do cp "$work/$f" "$out/$f"; done
 cp "$here/Kbuild" "$out/Kbuild"
-say "sources for Linux $base ready in $out (four patches applied)"
+say "sources for Linux $base ready in $out ($(echo $patches | wc -w | tr -d ' ') patches applied, $channels channels)"

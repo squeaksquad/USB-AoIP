@@ -7,7 +7,10 @@
 #      point of record and not something like it;
 #   3. with another unit's values, nothing rendered carries the development
 #      unit's names, addresses or identities, and its own values are there;
-#   4. bad config values are refused.
+#   4. bad config values are refused;
+#   5. at USB_CHANNELS=32, the development unit renders to the repository's 32 x 32
+#      files (gadget script, its drop-in, transport.conf) and another unit carries
+#      nothing of it; the kernel part's pins are the development unit's.
 # Run: bash install/test-render.sh
 set -uo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -24,7 +27,7 @@ while read -r want path; do
   [ "$(sha "$repo/$path")" = "$want" ] || bad "pin: $path is not ${want:0:8}"
 done < "$repo/install/pins.sha256"
 while read -r name value; do
-  case "$name" in ''|'#'*|*_url|rust_toolchain) continue ;; esac
+  case "$name" in ''|'#'*|*_url|rust_toolchain|kernel_*) continue ;; esac
   grep -q "$value" "$repo/dante/SOURCES.lock" || bad "sources.pins: $name $value is not in dante/SOURCES.lock"
 done < "$repo/install/sources.pins"
 grep -q "rustc *$(sed -n 's/^rust_toolchain *//p' "$repo/install/sources.pins") " "$repo/dante/SOURCES.lock" || bad "sources.pins: the Rust toolchain is not SOURCES.lock's"
@@ -33,6 +36,18 @@ grep -q "rustc *$(sed -n 's/^rust_toolchain *//p' "$repo/install/sources.pins") 
 # The fresh-install unit is that unit with the script named directly: same ordering, type and target.
 diff <(grep -vE '^#|^Description=|^Exec' "$repo/gadget/usb-16x16.service") <(grep -vE '^#|^Description=|^Exec' "$repo/history/installers/gadget/usb-16x16.service") >/dev/null ||
   bad "gadget/usb-16x16.service differs from the development unit's in more than its description and script"
+# The kernel part (USB_CHANNELS=32): the release is the one the test units pin, the patch is the
+# experiment's file, and the image is the one install/dev-unit/install-dwc2wrap-kernel.sh installed.
+kpin() { sed -n "s/^$1[[:space:]]\{1,\}//p" "$repo/install/sources.pins" | head -1; }
+for c in development-unit fresh-unit development-unit-32; do
+  grep -qx "KERNEL_PIN=$(kpin kernel_release)" "$repo/install/test/$c.conf" || bad "sources.pins: kernel_release is not $c.conf's KERNEL_PIN"
+done
+cmp -s "$repo/kernel/dwc2-isoc-frame-wrap-6.18.34.patch" "$repo/history/experiments/usb32/dwc2-isoc-frame-wrap-6.18.34.patch" ||
+  bad "kernel/dwc2-isoc-frame-wrap-6.18.34.patch is not the experiment's patch"
+grep -qx "SHA=$(kpin kernel_image_sha256)" "$repo/install/dev-unit/install-dwc2wrap-kernel.sh" || bad "sources.pins: kernel_image_sha256 is not the development unit's image"
+for p in uac2-channels32 uac2-high-bandwidth-624 uac2-in-close20; do
+  grep -q "^$(sha "$repo/kernel/$p-6.18.34.patch")  $p-6.18.34.patch\"\\{0,1\\}\$" "$repo/kernel/build-usb32.sh" || bad "kernel/$p-6.18.34.patch is not the one kernel/build-usb32.sh pins"
+done
 [ $fail = 0 ] && ok "pins: patches, sources and upstream revisions"
 
 # --- 2. the development unit renders to the repository's own files
@@ -315,6 +330,85 @@ done
 { cat "$repo/install/test/fresh-unit.conf"; echo "NOT_A_KEY=1"; } > "$tmp/bad.conf"
 "$repo/install/install.sh" render --root "$tmp/bad" --config "$tmp/bad.conf" >/dev/null 2>&1 && bad "config: an unknown key was accepted"
 [ $fail = $before ] && ok "config: bad values and unknown keys are refused"
+
+# --- 5. USB 32 x 32: the development unit renders to the repository's 32 x 32 files
+before=$fail
+d32=$tmp/dev32
+"$repo/install/install.sh" render --root "$d32" --config "$repo/install/test/development-unit-32.conf" >/dev/null || bad "render (development unit at 32) failed"
+same32() {   # same32 RENDERED-PATH REPO-FILE
+  if [ ! -f "$d32$1" ]; then bad "development unit at 32: $1 was not rendered"
+  elif ! cmp -s "$d32$1" "$repo/$2"; then bad "development unit at 32: $1 differs from $2"; fi
+}
+same32 /usr/local/sbin/setup-usb-aoip-32x32             gadget/setup-usb-aoip-32x32
+same32 $u/usb-16x16.service.d/20-usb-aoip-32x32.conf     gadget/usb-16x16.service.d/20-usb-aoip-32x32.conf
+same32 /etc/usb16x16/dante/transport.conf               dante/service/transport-usb32.conf
+same32 /usr/local/sbin/setup-usb-aoip                   gadget/setup-usb-aoip
+# The hashes ACCEPTED on audio-dev 2026-12-14 (install-usb32-gadget.sh, install-owner-usb32.sh).
+pinned32() { [ "$(sha "$d32$1" | cut -c1-8)" = "$2" ] || bad "development unit at 32: $1 is $(sha "$d32$1" | cut -c1-8), the point of record has $2"; }
+pinned32 /usr/local/sbin/setup-usb-aoip-32x32                   6dece0cd
+pinned32 $u/usb-16x16.service.d/20-usb-aoip-32x32.conf           d9f3d4c9
+pinned32 /etc/usb16x16/dante/transport.conf                     34356349
+pinned32 /usr/local/libexec/usb16x16-dante/usb16x16-dante-start 3b4f64f3
+pinned32 /usr/local/sbin/setup-usb-aoip                         65d26567
+# Everything else is the 16 x 16 render, file for file.
+( cd "$d32" && find . -type f ! -name manifest.rendered | sort ) > "$tmp/d32.list"
+( cd "$dev" && find . -type f ! -name manifest.rendered | sort ) > "$tmp/d16.list"
+[ "$(comm -13 "$tmp/d16.list" "$tmp/d32.list" | tr '\n' ' ')" = "./etc/systemd/system/usb-16x16.service.d/20-usb-aoip-32x32.conf ./usr/local/sbin/setup-usb-aoip-32x32 " ] ||
+  bad "development unit at 32: other files added: $(comm -13 "$tmp/d16.list" "$tmp/d32.list" | tr '\n' ' ')"
+[ -z "$(comm -23 "$tmp/d16.list" "$tmp/d32.list")" ] || bad "development unit at 32: files missing: $(comm -23 "$tmp/d16.list" "$tmp/d32.list" | tr '\n' ' ')"
+while read -r f; do
+  [ "$f" = ./etc/usb16x16/dante/transport.conf ] && continue
+  [ -f "$d32/$f" ] || continue
+  cmp -s "$dev/$f" "$d32/$f" || bad "development unit at 32: $f differs from the 16 render"
+done < "$tmp/d16.list"
+# The wrapper turns that transport.conf into the measured command line (build-owner-usb32.sh checks the same).
+printf 'RATE=96000\nMETERS=1\n' > "$tmp/d32-owner.conf"
+line=$(USB16X16_DANTE_CONF="$tmp/d32-owner.conf" USB16X16_DANTE_TRANSPORT="$d32/etc/usb16x16/dante/transport.conf" \
+       USB16X16_DANTE_INFERNO_CONF="$d32/etc/usb16x16/dante/asound-inferno-owner.conf" \
+       bash "$d32/usr/local/libexec/usb16x16-dante/usb16x16-dante-start" --print | tr '\n' ' ')
+[[ $line == *"--usb-channels 32 --prime-anchor --tie-pitch --starve-floor 41 "* ]] || bad "development unit at 32: the wrapper's line lacks the 32 x 32 options: $line"
+line=$(USB16X16_DANTE_CONF="$tmp/d32-owner.conf" USB16X16_DANTE_TRANSPORT="$dev/etc/usb16x16/dante/transport.conf" \
+       USB16X16_DANTE_INFERNO_CONF="$dev/etc/usb16x16/dante/asound-inferno-owner.conf" \
+       bash "$dev/usr/local/libexec/usb16x16-dante/usb16x16-dante-start" --print | tr '\n' ' ')
+[[ $line != *usb-channels* && $line != *prime-anchor* ]] || bad "at 16 the wrapper adds a 32 x 32 option: $line"
+# Another unit at 32: its own identity in the 32 x 32 script, nothing of the development unit.
+{ grep -v '^USB_CHANNELS=' "$repo/install/test/fresh-unit.conf"; echo USB_CHANNELS=32; } > "$tmp/fresh32.conf"
+n32=$tmp/new32
+"$repo/install/install.sh" render --root "$n32" --config "$tmp/fresh32.conf" --with-dev-tools >/dev/null || bad "render (fresh unit at 32) failed"
+leak=$(grep -rIlE 'bdimaio|Bryan|DiMaio|192\.168\.|169\.254\.[1-9]|AUDDEV001|88a29e8b|audio-dev|/home/' "$n32" 2>/dev/null | grep -v manifest.rendered)
+[ -z "$leak" ] || bad "fresh unit at 32: development-unit identifiers in: $(echo $leak | sed "s|$n32||g")"
+grep -qF "UA1A2B3C4D > " "$n32/usr/local/sbin/setup-usb-aoip-32x32" || bad "fresh unit at 32: the 32 x 32 script lacks its serial"
+grep -qF "'Studio-B' > \"\$G/strings/0x409/product\"" "$n32/usr/local/sbin/setup-usb-aoip-32x32" || bad "fresh unit at 32: the 32 x 32 script lacks its name"
+diff <(grep -vE 'chmask|hs_bint|^#' "$n32/usr/local/sbin/setup-usb-aoip") <(grep -vE 'chmask|hs_bint|^#' "$n32/usr/local/sbin/setup-usb-aoip-32x32") >/dev/null ||
+  bad "fresh unit at 32: the 32 x 32 script differs from its 16 x 16 one in more than the masks and bInterval"
+for f in /etc/usb16x16/dante/transport.conf $u/usb-16x16.service.d/20-usb-aoip-32x32.conf; do
+  cmp -s "$n32$f" "$d32$f" || bad "fresh unit at 32: $f differs from the development unit's"
+done
+[ ! -e "$new/usr/local/sbin/setup-usb-aoip-32x32" ] && [ ! -e "$new$u/usb-16x16.service.d" ] || bad "fresh unit at 16: a 32 x 32 file was rendered"
+# transport.conf follows the width: the other width's accepted file, untouched, is replaced; an edited one is refused.
+cp -R "$dev" "$tmp/switch"
+"$repo/install/install.sh" render --root "$tmp/switch" --config "$repo/install/test/development-unit-32.conf" >/dev/null 2>&1 || bad "16 -> 32: a render over the 16 files failed"
+cmp -s "$tmp/switch/etc/usb16x16/dante/transport.conf" "$repo/dante/service/transport-usb32.conf" || bad "16 -> 32: the accepted 16 transport.conf was not replaced by the 32 one"
+"$repo/install/install.sh" render --root "$tmp/switch" --config "$repo/install/test/development-unit.conf" >/dev/null 2>&1 || bad "32 -> 16: a render over the 32 files failed"
+cmp -s "$tmp/switch/etc/usb16x16/dante/transport.conf" "$repo/dante/service/transport-idlephase.conf" || bad "32 -> 16: the accepted 32 transport.conf was not replaced by the 16 one"
+echo "# edited" >> "$tmp/switch/etc/usb16x16/dante/transport.conf"
+"$repo/install/install.sh" render --root "$tmp/switch" --config "$repo/install/test/development-unit.conf" >/dev/null 2>&1 || bad "16 kept: a render over an edited 16 transport.conf at 16 failed"
+grep -q '^# edited$' "$tmp/switch/etc/usb16x16/dante/transport.conf" || bad "16 kept: the operator's transport.conf was not kept"
+"$repo/install/install.sh" render --root "$tmp/switch" --config "$repo/install/test/development-unit-32.conf" > "$tmp/switch.out" 2>&1 && bad "16 -> 32: an edited 16 transport.conf was taken"
+grep -q 'USB_CHANNELS=16 and install.conf USB_CHANNELS=32' "$tmp/switch.out" || bad "16 -> 32: the refusal does not say why: $(head -2 "$tmp/switch.out")"
+grep -q '^# edited$' "$tmp/switch/etc/usb16x16/dante/transport.conf" || bad "16 -> 32: the edited transport.conf was changed by the refusal"
+# install's guard: the point of record knows --usb-channels.
+grep -q '"$USB_CHANNELS" = 32 ]; then' "$repo/install/install.sh" && grep -q 'por_has_usb_channels ||' "$repo/install/install.sh" || bad "install does not guard USB_CHANNELS=32 on the point of record"
+grep -qF -- '--usb-channels' "$repo/dante/owner/point-of-record/main.cpp" || bad "the point of record's owner lacks --usb-channels"
+for v in 24 8 64 '32 ' x; do
+  { grep -v '^USB_CHANNELS=' "$repo/install/test/fresh-unit.conf"; echo "USB_CHANNELS=$v"; } > "$tmp/bad.conf"
+  "$repo/install/install.sh" render --root "$tmp/bad" --config "$tmp/bad.conf" >/dev/null 2>&1 && bad "config: USB_CHANNELS='$v' was accepted"
+done
+# The default is 32: a config without the key renders the fresh unit's 32 x 32 files.
+grep -v '^USB_CHANNELS=' "$repo/install/test/fresh-unit.conf" > "$tmp/nokey.conf"
+"$repo/install/install.sh" render --root "$tmp/nokey" --config "$tmp/nokey.conf" --with-dev-tools >/dev/null || bad "render without USB_CHANNELS failed"
+diff -r "$tmp/nokey" "$n32" >/dev/null || bad "without USB_CHANNELS the render is not the 32 x 32 one (the default is 32)"
+[ $fail = $before ] && ok "USB 32 x 32: the development unit renders the 16 x 16 files plus setup-usb-aoip-32x32 6dece0cd and its drop-in d9f3d4c9, with transport.conf 34356349; another unit carries its own identity; transport.conf follows the width; bad widths refused; no key means 32"
 
 [ $fail = 0 ] && echo "test-render: all passed" || echo "test-render: FAILED"
 exit $fail

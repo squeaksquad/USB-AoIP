@@ -76,6 +76,7 @@ template <unsigned Channels>
 struct SeqCheck {
     int point{0};
     unsigned channels{0};             // 0: off
+    std::size_t stride{Channels};     // channels a frame in the blocks observed (32 for a 32-wide return)
     std::array<std::uint32_t, Channels> last{};
     std::array<bool, Channels> have{};
     std::array<bool, Channels> locked{};
@@ -85,7 +86,7 @@ struct SeqCheck {
 
     void observe(const std::int32_t* block, long count, SeqTrace& trace) noexcept {
         for (long f = 0; f < count; ++f, ++frames) {
-            const std::int32_t* samples = block + static_cast<std::size_t>(f) * Channels;
+            const std::int32_t* samples = block + static_cast<std::size_t>(f) * stride;
             for (unsigned c = 0; c < channels; ++c) {
                 const std::uint32_t code = (static_cast<std::uint32_t>(samples[c]) >> 8) & SeqSequence::mask;
                 // -2^23+1 is where the Mac sends -2^23: it does not say which value it was.

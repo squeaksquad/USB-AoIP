@@ -1,0 +1,36 @@
+--- a/drivers/usb/dwc2/gadget.c
++++ b/drivers/usb/dwc2/gadget.c
+@@ -1348,20 +1348,25 @@
+ 	struct dwc2_hsotg *hsotg = hs_ep->parent;
+ 	u32 target_frame = hs_ep->target_frame;
+ 	u32 current_frame = hsotg->frame_number;
+-	bool frame_overrun = hs_ep->frame_overrun;
+ 	u16 limit = DSTS_SOFFN_LIMIT;
+ 
+ 	if (hsotg->gadget.speed != USB_SPEED_HIGH)
+ 		limit >>= 3;
+ 
+-	if (!frame_overrun && current_frame >= target_frame)
+-		return true;
+-
+-	if (frame_overrun && current_frame >= target_frame &&
+-	    ((current_frame - target_frame) < limit / 2))
+-		return true;
++	if (target_frame == TARGET_FRAME_INITIAL)
++		return false;
+ 
+-	return false;
++	/*
++	 * Compare modulo the frame number range. frame_overrun is set only
++	 * while target_frame is the value it wrapped to: once a target ahead
++	 * of the bus has wrapped to 1, 2, ... before the bus frame number
++	 * has, current_frame >= target_frame made those targets look elapsed,
++	 * and their transfers were given back with -ENODATA (two microframes
++	 * at the first wrap of a 2 x 624 byte high-bandwidth stream, every
++	 * time). The target is elapsed when the bus is at it or less than half
++	 * the range past it.
++	 */
++	return ((current_frame - target_frame) & limit) < (limit + 1) / 2;
+ }
+ 
+ /*

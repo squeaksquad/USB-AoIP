@@ -161,6 +161,51 @@ stack, never run on a Pi.
     the point of record before, gave `22f73f2fdc99cc5f0efe3fe6d8e03a19c0e0bb1c65c58376b79460eea74add67`
     the same way, in a Debian trixie aarch64 container and on `audio-dev`.)
 
+24. The owner the installer builds since 2026-12-14 is e30b5639's
+    (`dante/owner/point-of-record/`, main.cpp cecc4a31, the files of
+    `install/dev-unit/owner-usb32-src/`). Built with the installer's line in a
+    Debian trixie aarch64 container (GCC 14.2.0-19) it gave
+    `e30b5639085a276d29f3086791ee8acbaee3554683fbd57f8de7ca3e600d2563` byte
+    for byte; not yet built that way on `audio-dev` (its own build by
+    `install/dev-unit/build-owner-usb32.sh` reproduced e30b5639).
+    201667ed's sources are frozen in `install/dev-unit/owner-txtalk-src/`.
+
+## USB 32 x 32 (`USB_CHANNELS=32`, 2026-12-14, nothing of it run on a Pi)
+
+25. `sudo install/install.sh build-kernel` on a Pi 5 running
+    `6.18.34+rpt-rpi-2712`: the three source package files fetch and match
+    `install/sources.pins`; `/boot/config-6.18.34+rpt-rpi-2712` is d5ba966d;
+    the control build reproduces the package's `Image.gz` ccc574ea. On
+    `audio-dev` the hand build of 2026-12-13/14 (the evidence's
+    `usb32-closes-20261213/kernel-dwc2wrap/`) did; the installer's steps,
+    written from it, have not been run, nor on a fresh Pi whose build
+    packages come from `apt` (no `rustc`, which the installer does not
+    install). If the control differs the part refuses and installs nothing. Then the patched build gives
+    1d30ad4a, the image `audio-dev` boots (build ID 87458bf4). Time and disk
+    used, for `docs/INSTALL.md`.
+26. `kernel-boot install` on the real `/boot/firmware`: the image and
+    `config.txt.usb-aoip-before-kernel` in place, the three lines at the end
+    of `config.txt`, and after a reboot `uname -v` and
+    `install.sh kernel-boot status` say the patched kernel is running
+    (`install/test-kernel.sh` covers only a stand-in boot partition).
+27. DKMS at 32: `dkms status` installed, and the two modules
+    `u_audio` 562792bd and `usb_f_uac2` 9e62451d, as on `audio-dev`, or if
+    not, why (DKMS's build path is not `kernel/build-usb32.sh`'s; the
+    prepared sources match its pins, CI checks that).
+28. The 32 x 32 gadget from a fresh install: the computer sees 32 x 32 at
+    44.1, 48, 88.2 and 96 kHz; the battery at each rate, as on `audio-dev`
+    on 2026-12-14.
+29. The switch back: `USB_CHANNELS=16` and `install` again: the 16 x 16
+    modules, no 32 x 32 files, the 16 x 16 `transport.conf`, `config.txt`
+    restored, and after a reboot the stock kernel. Then 32 again. `uninstall`
+    at 32 restores `config.txt`.
+30. `adopt` on `audio-dev` (installed by `install/dev-unit/`, not by this
+    installer) writes `USB_CHANNELS=32` from its `transport.conf`; its kernel
+    went on by `install-dwc2wrap-kernel.sh`, so `kernel-boot status` reports
+    the image but there is no `config.txt.usb-aoip-before-kernel`, and
+    `kernel-boot rollback` refuses there (by design: that kernel is the
+    dev-unit installer's to roll back).
+
 ## Acceptance
 
 A fresh install builds its own owner, plugin and modules, so by the

@@ -57,6 +57,7 @@ machine and prints it. Check, and edit if needed:
 | `DANTE_DEVICE_ID` | The wired port's MAC address followed by `0000`; unique on the network. |
 | `WEB_TLS` | `self-signed` (the default) encrypts the page with a certificate made on the unit; your browser warns once. `provided` uses your own; `off` is plain HTTP. `docs/web/ACCESS.md` explains the choice. |
 | `DANTE_RX_CHANNELS`, `DANTE_TX_CHANNELS` | The Dante receive and transmit widths, 16 (the default) or 32. At 32 the page picks which receive channels return to the computer and routes the computer's playback onto the transmit channels; `install` refuses 32 if the owner it builds lacks either feature. |
+| `USB_CHANNELS` | The USB gadget's width, 32 (the default) or 16. 32 is the development unit's 32 x 32 set and needs a kernel built on the Pi first (1-2 h, in `install`); 16 runs on Raspberry Pi's own kernel and is the choice for a host other than a Mac. Read "USB 32 x 32" below. |
 | `OPERATOR_USER` | Your login. It gets password-free `systemctl start/stop/restart` for the audio services and nothing else. Empty it to install no such rule. |
 
 `install/install.conf.example` describes every key. Nothing in this file
@@ -140,7 +141,8 @@ until something is sending the Pi audio).
 Then:
 
 1. Connect the computer to the Pi's USB-C port. A device named as
-   `DEVICE_NAME` should appear with 16 inputs and 16 outputs.
+   `DEVICE_NAME` should appear with 16 inputs and 16 outputs (32 and 32 with
+   `USB_CHANNELS=32`, after the reboot).
 2. In Dante Controller the same name should appear with 16 transmit and 16
    receive channels. Route channels to and from another device.
 3. Play audio. If the device is there but silent, check that the network has
@@ -155,6 +157,7 @@ Then:
 | Change the sample rate | From the computer or from Dante Controller. Not from the page. Not under an open DAW session. |
 | Change a value in `install.conf` | Edit it, then `sudo install/install.sh install` again |
 | Update | `git pull`, then `sudo install/install.sh install` again |
+| Undo the 32 x 32 kernel alone | `sudo install/install.sh kernel-boot rollback`, then reboot |
 | Remove | `sudo install/install.sh uninstall` (keeps settings, presets and the Dante identity; `--purge` removes those too) |
 
 ## What the tuning assumes
@@ -279,10 +282,69 @@ arguments in `/etc/usb-aoip/web.env`; `MONITOR_OPEN=0` and `install` takes it
 out. It changes nothing on the audio path. `docs/web/ACCESS.md`, "Open
 monitor access", says what it opens and to whom.
 
+## USB 32 x 32
+
+With `USB_CHANNELS=32` the computer sees 32 inputs and 32 outputs at every rate
+(44.1 to 96 kHz). It is the set the development unit runs since 2026-12-14:
+three more gadget patches (32 channels, two transactions a microframe at 88.2
+and 96 kHz, the IN close guard), the 32 x 32 gadget script and its drop-in,
+the owner's `--usb-channels 32` with the transport keys of
+`dante/service/transport-usb32.conf`, and a rebuilt kernel. The Dante widths
+(`DANTE_RX_CHANNELS`, `DANTE_TX_CHANNELS`) are separate keys.
+
+The kernel is needed because at two transactions a microframe dwc2, the USB
+controller driver, loses two microframes each way at the first frame-number
+wrap of a stream (`kernel/dwc2-isoc-frame-wrap-6.18.34.patch` fixes it).
+dwc2 is built into the kernel, so DKMS cannot replace it. `install` therefore:
+
+1. builds Raspberry Pi's own kernel package source for `KERNEL_PIN` (only
+   `6.18.34+rpt-rpi-2712` is pinned), fetched from `archive.raspberrypi.com`
+   and checked against `install/sources.pins`. It first builds the unpatched
+   source as a control, which must give the package's own kernel image byte
+   for byte, then the patched one, which must give the development unit's
+   image (1d30ad4a). Either mismatch is a refusal and nothing is installed.
+   This takes 1 to 2 hours on a Pi 5 and several GB under
+   `/var/lib/usb-aoip/build/kernel` (the tree may be removed afterwards; the
+   image is kept in `kernel/out/`). It can be run alone first,
+   `sudo install/install.sh build-kernel` (the build itself runs as the user
+   who ran sudo); `install` then finds the image built and goes on.
+   *(unverified on hardware: that the Pi's compiler reproduces the package's
+   image; docs/install/TO-VERIFY.md)*
+2. copies the image to `/boot/firmware/kernel_2712-dwc2wrap.img`, keeps
+   `config.txt` as `config.txt.usb-aoip-before-kernel` and appends
+
+   ```
+   [all]
+   kernel=kernel_2712-dwc2wrap.img
+   initramfs initramfs_2712 followkernel
+   ```
+
+   so the next boot and every one after it starts the patched kernel (it is
+   the same release, so the installed modules and DKMS's build serve both).
+   It refuses if `config.txt` already chooses a kernel. `[tryboot]` is not
+   used.
+3. ends by asking for a reboot. Until then the gadget runs on the stock
+   kernel, where 88.2 and 96 kHz lose those microframes.
+
+`sudo install/install.sh kernel-boot status` says whether the image is in
+place, whether `config.txt` boots it and whether it is running.
+`sudo install/install.sh kernel-boot rollback` puts `config.txt` back as it
+was and removes the image; reboot to run the stock kernel. It refuses, and
+changes nothing, if `config.txt` was edited after the lines went in: take
+the three lines out by hand (compare with the kept copy), remove the kept
+copy, and run it again.
+
+Going back to 16: set `USB_CHANNELS=16` and run `install` again. It rebuilds
+the modules with the four patches, removes the 32 x 32 gadget script and
+drop-in, puts the 16 x 16 `transport.conf` back (refusing if you edited the
+32 x 32 one: move it aside first), and rolls the kernel back as above.
+`uninstall` rolls the kernel back too. A `transport.conf` you edited is kept
+across reinstalls at the same width.
+
 ## Kernel upgrades
 
 The gadget needs two kernel modules (`u_audio`, `usb_f_uac2`) with this
-project's four patches. They are built by DKMS, which rebuilds them for any
+project's four patches (seven at `USB_CHANNELS=32`). They are built by DKMS, which rebuilds them for any
 new kernel: it fetches that kernel release's own copies of the five source
 files, applies the patches, and builds.
 
@@ -328,6 +390,8 @@ is enabled. `docs/install/author-pi-mapping.md` has the mapping.
 | `/usr/local/libexec/usb16x16-dante/` | The owner, Statime, the start wrapper, the start check |
 | `/usr/local/lib/usb16x16-dante/alsa-plugins/` | The Inferno ALSA plugin |
 | `/usr/local/sbin/setup-usb-aoip`, `usb16x16-stall-tuning` | The gadget script; governor tuning |
+| `/usr/local/sbin/setup-usb-aoip-32x32`, `/etc/systemd/system/usb-16x16.service.d/20-usb-aoip-32x32.conf` | Only with `USB_CHANNELS=32`: the 32 x 32 gadget script and the drop-in that runs it |
+| `/boot/firmware/kernel_2712-dwc2wrap.img`, `config.txt.usb-aoip-before-kernel` | Only with `USB_CHANNELS=32`: the dwc2 frame-wrap kernel and `config.txt` as it was before the three lines that boot it |
 | `/usr/local/bin/usb16x16-web`, `usb16x16-apply` | The page's service; the root helper that applies its requests |
 | `/etc/systemd/system/usb-16x16.service`, `usb16x16-*` | Units |
 | `/lib/modules/<kernel>/updates/dkms/` | The two gadget modules |

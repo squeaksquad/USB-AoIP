@@ -14,3 +14,28 @@ statime_clock_steering      7335adfbe18f7a4776b451b23ee503983fb24a3c
 statime_timestamped_socket  beb690d7735d3bfea0e77fad771910cb1522054d
 statime_cargo_lock          9b658fa662fd4391a50f816d70c7fc86f503c4056e31aa4cde996ae2ac6e719d
 rust_toolchain              1.99.0
+# USB_CHANNELS=32 only (install.sh, "kernel"): Raspberry Pi's kernel source
+# package for KERNEL_PIN, rebuilt with kernel/dwc2-isoc-frame-wrap-6.18.34.patch.
+# The files and their hashes, the package's own config and kernel image, and the
+# build identity debian/rules gives it are the ones the development unit's
+# kernel_2712-dwc2wrap.img was built and checked with (evidence
+# usb32-closes-20261213/kernel-dwc2wrap/, build.txt and SHA256SUMS): the control
+# build reproduced the package's kernel_2712.img, and the patched one is the
+# image ACCEPTED on audio-dev 2026-12-14. Not in dante/SOURCES.lock.
+kernel_release              6.18.34+rpt-rpi-2712
+kernel_package_version      1:6.18.34-1+rpt1
+kernel_source_url           https://archive.raspberrypi.com/debian/pool/main/l/linux
+kernel_dsc                  linux_6.18.34-1+rpt1.dsc
+kernel_dsc_sha256           35d7c13c50dedef33a88b5e90fd2198ac480ef3ffca6dfe5f8516a2e6de747fb
+kernel_orig                 linux_6.18.34.orig.tar.xz
+kernel_orig_sha256          640c4732fb42842166db97e032c1fe7e5ff72c85a8982c75b40f74be3555d760
+kernel_debian               linux_6.18.34-1+rpt1.debian.tar.xz
+kernel_debian_sha256        39a4e826d7e0f3e79ddd042f37c1ac7b09f1116e71250171aedee0d8268ec4e8
+kernel_config_sha256        d5ba966d17d456a6f29e53baf53464e1fd53f9f8e31481da18f2221f1da2593d
+kernel_stock_image_sha256   ccc574eaca80a5c80f4365340cc51796c5c50e799cf7b00f01697fd049c008d5
+kernel_image_sha256         1d30ad4a84b4e0d6f01d03b238e2eab618672aae29d34f4681e1a6a71ee8991a
+kernel_build_id             87458bf4580d68d7314569581b9696d23da74462
+kernel_build_timestamp      1781013328
+kernel_build_version_timestamp Debian 1:6.18.34-1+rpt1 (2026-06-09)
+kernel_build_user           serge
+kernel_build_host           raspberrypi.com

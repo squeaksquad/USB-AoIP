@@ -127,6 +127,21 @@ DANTE_RX_CHANNELS=16
 #     install refuses it until the point of record has one.
 DANTE_TX_CHANNELS=16
 
+# --- USB width --------------------------------------------------------------
+# 32 (the default since 2026-12-14): 32 x 32 at every rate, the development
+#     unit's set since 2026-12-14: three
+#     more gadget patches, the 32 x 32 gadget script, the owner at
+#     --usb-channels 32 with transport-usb32.conf, and Raspberry Pi's kernel
+#     for KERNEL_PIN rebuilt on the Pi with the dwc2 frame-wrap fix and made the
+#     default boot (1-2 h to build; a reboot to start it). Only KERNEL_PIN
+#     6.18.34+rpt-rpi-2712 is pinned for it. docs/INSTALL.md, "USB 32 x 32".
+#     Independent of the Dante widths above.
+# 16: the computer sees 16 inputs and 16 outputs (the four gadget patches) on
+#     Raspberry Pi's own kernel: no kernel build. The fallback, and the choice
+#     for a host other than a Mac (only macOS has run the two-transaction
+#     streams 32 channels need at 88.2 and 96 kHz).
+USB_CHANNELS=32
+
 # --- Kernel --------------------------------------------------------------
 # The kernel release the gadget modules are built for and the unit is held
 # on. The patches in kernel/ apply to 6.18.34 through 6.18.49; every

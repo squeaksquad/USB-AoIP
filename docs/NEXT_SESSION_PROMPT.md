@@ -6,8 +6,9 @@ The development unit runs 32 x 32 on the dwc2 frame-wrap kernel with the 20 ms I
 close guard, owner e30b5639 and access 1.17.0 (web 1.17.1 since 18:15 UTC: the page
 says 32 x 32; its acceptance steps passed); every rate's battery passed and the
 operator accepted it (handoff's last entries; rollback order in the INSTALLED entry).
-Open: carry 32 x 32 and the kernel fix into the from-scratch installer; upstream the
-dwc2 patch. The sections below are history.
+The from-scratch installer carries 32 x 32 (default 32, 16 the stock-kernel option;
+Mac-tested only, `docs/install/TO-VERIFY.md` 24-30 owed on a Pi). The dwc2 fix is in
+`docs/upstream/dwc2/` for the operator to send; watch linux-usb for replies. The sections below are history.
 
 ## Earlier — USB 32 x 32: two causes found, both fixes waiting on the operator
 

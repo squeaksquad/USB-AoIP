@@ -1,5 +1,6 @@
 // The host's return channel selector (Milestone D2): which Dante receive
-// channel each of the sixteen USB capture channels ("To the computer") carries.
+// channel each of the sixteen (or, with --usb-channels 32, thirty-two) USB
+// capture channels ("To the computer") carries.
 //
 // The file root's applier writes (default /var/lib/usb16x16-apply/usb-return):
 //
@@ -20,6 +21,25 @@
 // says what is in force; its first line is kMark, which is also how the
 // applier and the web service tell an owner that knows the selector
 // (USB_RETURN_LOADER_MARK) from one that does not.
+//
+// 32 USB channels (--usb-channels 32, a 32 x 32 gadget). The file may then be
+//
+//   USB_RETURN v=2
+//   map 0 1 2 ... 31
+//
+// thirty-two entries, USB channel 1 first, the same rules. A v=1 file still
+// reads as before and leaves USB 17-32 silent; a missing file is the identity
+// over 32 (USB n carries Dante n, silence at or above the capture's width).
+// Map::high holds USB 17-32. The status file keeps its six lines, `map` still
+// USB 1-16, and adds two after them, so a reader that knows only 16 channels
+// reads it as before:
+//
+//   usb 32
+//   high <USB 17-32, sixteen entries>
+//
+// At --usb-channels 16 a v=2 file is read too, and its assigned entries for
+// USB 17-32, which do not exist, are dropped and counted as clamped. At 16 the
+// status file, the map and the loop are byte for byte what they were.
 #pragma once
 
 #include <sys/stat.h>
@@ -37,21 +57,39 @@
 namespace usb16x16::owner::usb_return {
 
 constexpr std::size_t kOutputs = 16;
+constexpr std::size_t kMaxOutputs = 32;   // --usb-channels 32
 constexpr int kMaxRx = 32;
 constexpr std::size_t kMaxFileBytes = 4096;
 // The capability marker. It is the status file's first line, so it is in the binary.
 inline constexpr char kMark[] = "usb16x16 usb-return v1";
+// The file's two headers. The second is how the applier can tell an owner that
+// reads 32-entry files (it is in the binary) from one that does not.
+inline constexpr char kHeaderV1[] = "USB_RETURN v=1";
+inline constexpr char kHeaderV2[] = "USB_RETURN v=2";
+
+inline std::array<std::int8_t, kOutputs> silent_high() noexcept {
+    std::array<std::int8_t, kOutputs> high{};
+    high.fill(-1);
+    return high;
+}
 
 struct Map {
     // Per USB channel: the Dante receive channel (0-based) or -1 for silence.
     std::array<std::int8_t, kOutputs> source{};
-    // Every entry n is n: the loop may pass a 16-wide capture through in place.
+    // USB channels 17-32, the same way; all -1 unless --usb-channels 32.
+    std::array<std::int8_t, kOutputs> high = silent_high();
+    // Every USB channel n carries receive channel n: the loop may pass a capture
+    // as wide as the gadget through in place.
     bool identity{true};
 };
 
-inline Map identity_map() noexcept {
+// USB n carries receive channel n, over `outputs` (16 or 32) USB channels.
+inline Map identity_map(std::size_t outputs = kOutputs) noexcept {
     Map m;
     for (std::size_t i = 0; i < kOutputs; ++i) m.source[i] = static_cast<std::int8_t>(i);
+    if (outputs == kMaxOutputs) {
+        for (std::size_t i = 0; i < kOutputs; ++i) m.high[i] = static_cast<std::int8_t>(kOutputs + i);
+    }
     m.identity = true;
     return m;
 }
@@ -63,9 +101,24 @@ inline bool is_identity(const std::array<std::int8_t, kOutputs>& source) noexcep
     return true;
 }
 
+// Over `outputs` USB channels: at 16 the high half is not looked at.
+inline bool is_identity(const std::array<std::int8_t, kOutputs>& source, const std::array<std::int8_t, kOutputs>& high,
+                        std::size_t outputs) noexcept {
+    if (!is_identity(source)) return false;
+    if (outputs != kMaxOutputs) return true;
+    for (std::size_t i = 0; i < kOutputs; ++i) {
+        if (high[i] != static_cast<std::int8_t>(kOutputs + i)) return false;
+    }
+    return true;
+}
+
 struct Parsed {
     bool ok{false};
     std::array<std::int8_t, kOutputs> source{};
+    // USB 17-32 from a v=2 file; all -1 from a v=1 file.
+    std::array<std::int8_t, kOutputs> high = silent_high();
+    // 16 (v=1) or 32 (v=2).
+    std::size_t entries{0};
     std::string error;
 };
 
@@ -88,7 +141,14 @@ inline Parsed parse(std::string_view text) {
             continue;
         }
         if (!header) {
-            if (line != "USB_RETURN v=1") { out.error = "first line is not USB_RETURN v=1"; return out; }
+            if (line == kHeaderV1) {
+                out.entries = kOutputs;
+            } else if (line == kHeaderV2) {
+                out.entries = kMaxOutputs;
+            } else {
+                out.error = "first line is not USB_RETURN v=1";
+                return out;
+            }
             header = true;
         } else if (line.substr(0, 4) == "map " || line.substr(0, 4) == "map\t") {
             if (have_map) { out.error = "more than one map line"; return out; }
@@ -102,9 +162,14 @@ inline Parsed parse(std::string_view text) {
                 while (len < rest.size() && rest[len] != ' ' && rest[len] != '\t') ++len;
                 const std::string_view token = rest.substr(0, len);
                 rest.remove_prefix(len);
-                if (count >= kOutputs) { out.error = "map has more than 16 entries"; return out; }
+                if (count >= out.entries) {
+                    out.error = out.entries == kOutputs ? "map has more than 16 entries" : "map has more than 32 entries";
+                    return out;
+                }
+                std::int8_t& entry = count < kOutputs ? out.source[count] : out.high[count - kOutputs];
                 if (token == "-") {
-                    out.source[count++] = -1;
+                    entry = -1;
+                    ++count;
                     continue;
                 }
                 if (token.size() > 2) { out.error = "map entry out of range"; return out; }
@@ -114,9 +179,13 @@ inline Parsed parse(std::string_view text) {
                     value = value * 10 + (c - '0');
                 }
                 if (value >= kMaxRx) { out.error = "map entry out of range"; return out; }
-                out.source[count++] = static_cast<std::int8_t>(value);
+                entry = static_cast<std::int8_t>(value);
+                ++count;
             }
-            if (count != kOutputs) { out.error = "map needs 16 entries"; return out; }
+            if (count != out.entries) {
+                out.error = out.entries == kOutputs ? "map needs 16 entries" : "map needs 32 entries";
+                return out;
+            }
         } else {
             out.error = "unknown line";
             return out;
@@ -208,10 +277,14 @@ inline const char* state_name(State s) noexcept {
 
 class UsbReturnControl {
 public:
-    UsbReturnControl(ReturnMap& out, Paths paths, std::size_t capture_channels)
-        : out_(out), paths_(std::move(paths)), channels_(capture_channels) {
+    // `outputs`: the gadget's width, 16 or 32 (--usb-channels).
+    UsbReturnControl(ReturnMap& out, Paths paths, std::size_t capture_channels, std::size_t outputs = kOutputs)
+        : out_(out), paths_(std::move(paths)), channels_(capture_channels),
+          outputs_(outputs == kMaxOutputs ? kMaxOutputs : kOutputs) {
+        // The 16-wide identity, which is what ReturnMap starts with: at 32 the first poll publishes the change.
         current_ = identity_map();
         good_ = current_.source;
+        good_high_ = current_.high;
     }
 
     // Reads the file, publishes a changed map, rewrites the status on any change.
@@ -221,10 +294,13 @@ public:
         State state = State::none;
         std::string reason;
         std::array<std::int8_t, kOutputs> wanted = good_;
+        std::array<std::int8_t, kOutputs> wanted_high = good_high_;
         std::size_t clamped = 0;
         if (read == ENOENT) {
-            wanted = identity_map().source;
+            wanted = identity_map(outputs_).source;
+            wanted_high = identity_map(outputs_).high;
             good_ = wanted;
+            good_high_ = wanted_high;
             state = State::def;
         } else if (read != 0) {
             state = State::invalid;
@@ -232,6 +308,7 @@ public:
         } else if (have_text_ && text == last_text_ && last_state_ != State::invalid) {
             state = last_state_;
             wanted = current_.source;
+            wanted_high = current_.high;
             clamped = last_clamped_;
             reason = last_reason_;
         } else {
@@ -241,8 +318,10 @@ public:
                 reason = parsed.error;
             } else {
                 good_ = parsed.source;
+                good_high_ = parsed.high;
                 wanted = parsed.source;
-                clamped = clamp(wanted, channels_);
+                wanted_high = parsed.high;
+                clamped = clamp(wanted, channels_) + clamp_high(wanted_high);
                 state = clamped ? State::clamped : State::applied;
             }
         }
@@ -250,20 +329,26 @@ public:
         if (state == State::invalid) {
             // The last good map stays; clamp it again for what plays.
             wanted = current_.source;
+            wanted_high = current_.high;
         }
-        if (wanted != current_.source || pending_) {
+        // At 32 the flag depends on the width as well as the entries (the constructor's map is 16-wide).
+        const bool identity = is_identity(wanted, wanted_high, outputs_);
+        if (wanted != current_.source || wanted_high != current_.high || identity != current_.identity || pending_) {
             Map next;
             next.source = wanted;
-            next.identity = is_identity(wanted);
+            next.high = wanted_high;
+            next.identity = identity;
             current_ = next;
             pending_ = !out_.publish(current_);
             if (!pending_) ++published_;
         }
-        if (state != last_state_ || reason != last_reason_ || clamped != last_clamped_ || current_.source != status_source_) {
+        if (state != last_state_ || reason != last_reason_ || clamped != last_clamped_ || current_.source != status_source_ ||
+            current_.high != status_high_) {
             last_state_ = state;
             last_reason_ = reason;
             last_clamped_ = clamped;
             status_source_ = current_.source;
+            status_high_ = current_.high;
             write_status();
         }
     }
@@ -276,6 +361,7 @@ public:
     std::uint64_t published() const noexcept { return published_; }
     std::uint64_t status_writes() const noexcept { return status_writes_; }
     const Paths& paths() const noexcept { return paths_; }
+    std::size_t outputs() const noexcept { return outputs_; }
 
     std::string status_text() const {
         std::string text = kMark;
@@ -288,10 +374,27 @@ public:
         text += "\nreason ";
         text += last_reason_.empty() ? std::string("-") : last_reason_;
         text += '\n';
+        if (outputs_ == kMaxOutputs) {
+            // After the six lines a 16-channel reader knows, which it skips.
+            text += "usb 32\nhigh ";
+            text += map_text(current_.high);
+            text += '\n';
+        }
         return text;
     }
 
 private:
+    // USB 17-32: entries at or above the capture's width become silence; at 16
+    // USB channels every assigned entry is dropped (those channels do not exist).
+    std::size_t clamp_high(std::array<std::int8_t, kOutputs>& high) const noexcept {
+        if (outputs_ == kMaxOutputs) return clamp(high, channels_);
+        std::size_t changed = 0;
+        for (auto& entry : high) {
+            if (entry >= 0) { entry = -1; ++changed; }
+        }
+        return changed;
+    }
+
     // 0 on success, ENOENT for no file, another errno otherwise.
     int read_file(std::string& text) const {
         FILE* f = std::fopen(paths_.file.c_str(), "rb");
@@ -314,9 +417,12 @@ private:
     ReturnMap& out_;
     Paths paths_;
     std::size_t channels_;
+    std::size_t outputs_;
     Map current_;
     std::array<std::int8_t, kOutputs> good_{};
+    std::array<std::int8_t, kOutputs> good_high_ = silent_high();
     std::array<std::int8_t, kOutputs> status_source_{};
+    std::array<std::int8_t, kOutputs> status_high_ = silent_high();
     std::string last_text_;
     bool have_text_{false};
     State last_state_{State::none};
@@ -336,6 +442,23 @@ inline void gather(const std::int32_t* in, std::size_t width, std::size_t frames
         std::int32_t* dst = out + frame * kOutputs;
         for (std::size_t i = 0; i < kOutputs; ++i) {
             const int src = map.source[i];
+            dst[i] = (src < 0 || static_cast<std::size_t>(src) >= width) ? 0 : row[src];
+        }
+    }
+}
+
+// The same for `outputs` (16 or 32) USB channels a row: 17-32 from Map::high.
+inline void gather(const std::int32_t* in, std::size_t width, std::size_t frames, const Map& map, std::size_t outputs,
+                   std::int32_t* out) noexcept {
+    if (outputs != kMaxOutputs) {
+        gather(in, width, frames, map, out);
+        return;
+    }
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+        const std::int32_t* row = in + frame * width;
+        std::int32_t* dst = out + frame * kMaxOutputs;
+        for (std::size_t i = 0; i < kMaxOutputs; ++i) {
+            const int src = i < kOutputs ? map.source[i] : map.high[i - kOutputs];
             dst[i] = (src < 0 || static_cast<std::size_t>(src) >= width) ? 0 : row[src];
         }
     }

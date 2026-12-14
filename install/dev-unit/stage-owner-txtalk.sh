@@ -6,13 +6,14 @@
 # Talkback `usb16x16 talkback v1`) and runner e7e9fcb6 on the development
 # unit, in place of 22f73f2f / e3e5900f.
 #
-# Sources: the owner's (main.cpp, its headers, the bridge core and input
-# strips) are dante/owner/point-of-record/, each checked against
-# install/pins.sha256; what the runner needs besides them (dsp-core's
-# CMakeLists.txt and the other dsp-core/src files, the strips fixture the
-# build checks with) is frozen in install/dev-unit/owner-txtalk-src/, so the
-# development line can move on. In the bundle they are laid out as the Pi
-# build that gave 201667ed had them (dante/owner, dsp-core/include, dsp-core/src).
+# Sources: all frozen in install/dev-unit/owner-txtalk-src/, laid out as the
+# Pi build that gave 201667ed had them (dante/owner, dsp-core/include,
+# dsp-core/src): the owner's (main.cpp, its headers, the bridge core and input
+# strips), which were dante/owner/point-of-record/ until the point of record
+# moved to e30b5639 (2026-12-14) and were copied here unchanged then, and what
+# the runner needs besides them (dsp-core's CMakeLists.txt and the other
+# dsp-core/src files, the strips fixture the build checks with), so the
+# development line and the point of record can move on.
 #
 # The list is a repository file, install/dev-unit/owner-txtalk.sha256. The
 # binaries' own hashes are pinned in install-owner-txtalk.sh (OWNER_NEW,
@@ -23,34 +24,21 @@ out=${1:-$repo/build/usb-aoip-owner-txtalk}
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -c1-64; else shasum -a 256 "$1" | cut -c1-64; fi; }
 die() { echo "stage-owner-txtalk: $*" >&2; exit 1; }
 
-por=dante/owner/point-of-record
 frozen=install/dev-unit/owner-txtalk-src
-
-# Where each point-of-record file goes in the bundle.
-bundle_path() {
-  case "$1" in
-    usb16x16/*)            echo "dsp-core/include/$1" ;;
-    main.cpp|*.hpp)        echo "dante/owner/$1" ;;
-    *.cpp)                 echo "dsp-core/src/$1" ;;
-    *) return 1 ;;
-  esac
-}
 
 rm -rf "$out"
 mkdir -p "$out/src"
+# The owner's sources: main.cpp and every header beside it, the bridge core and input strips.
 n=0
-while IFS= read -r rel; do
-  [ "$rel" = README.md ] && continue
-  want=$(awk -v p="$por/$rel" '$2 == p { print $1 }' "$repo/install/pins.sha256")
-  [ -n "$want" ] || die "$por/$rel is not pinned in install/pins.sha256"
-  [ "$(sha "$repo/$por/$rel")" = "$want" ] || die "$por/$rel is not the $(echo "$want" | cut -c1-8) install/pins.sha256 pins"
-  dest=$(bundle_path "$rel") || die "$por/$rel: no place for it in the bundle"
-  mkdir -p "$out/src/$(dirname "$dest")"
-  cp "$repo/$por/$rel" "$out/src/$dest"
+while IFS= read -r f; do
+  case "$f" in dante/owner/*.hpp|dante/owner/main.cpp|dsp-core/include/usb16x16/*.hpp|dsp-core/src/bridge_core.cpp|dsp-core/src/input_strip.cpp) ;; *) continue ;; esac
+  mkdir -p "$out/src/$(dirname "$f")"
+  cp "$repo/$frozen/$f" "$out/src/$f"
   n=$((n + 1))
-done < <(cd "$repo/$por" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
-pinned=$(grep -c "  $por/" "$repo/install/pins.sha256" || true)
-[ "$n" = "$pinned" ] || die "copied $n point-of-record files, install/pins.sha256 pins $pinned"
+done < <(cd "$repo/$frozen" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
+[ -f "$out/src/dante/owner/main.cpp" ] || die "$frozen/dante/owner/main.cpp is missing"
+# 201667ed was built from main.cpp, twelve headers, the bridge core and input strips and their two headers.
+[ "$n" = 17 ] || die "copied $n owner sources from $frozen, 201667ed's build had 17"
 
 for f in dsp-core/CMakeLists.txt dsp-core/src/dsp_offline.cpp dsp-core/src/strip_offline.cpp \
          dsp-core/src/main.cpp dsp-core/src/meter_bench.cpp dsp-compiler/fixtures/pinned-strips-vector.dsp; do

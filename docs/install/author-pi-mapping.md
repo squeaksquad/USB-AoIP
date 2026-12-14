@@ -33,6 +33,7 @@ move into `/etc/usb-aoip/install.conf`.
 | `DANTE_STATE_ID` | `5553423136783136` | same | Inferno config line 69 |
 | `DANTE_RATES` | `44100,48000,88200,96000` | same | Inferno config `SUPPORTED_SAMPLE_RATES` |
 | `DANTE_RX_CHANNELS` / `DANTE_TX_CHANNELS` | `32` / `32` (since 2026-12-11, by `install-dante-rx32.sh` and `install-dante-tx32.sh`) | `16` / `16` | Inferno config `RX_CHANNELS` / `TX_CHANNELS` |
+| `USB_CHANNELS` | `32` (since 2026-12-14, by `install/dev-unit/switch-usb32.sh`, its kernel by `install-dwc2wrap-kernel.sh`) | `32` | `transport.conf` `USB_CHANNELS`; the `20-usb-aoip-32x32.conf` drop-in; the DKMS patch set |
 | `KEEPALIVE_TARGETS` | `192.168.1.58 192.168.1.67` | empty: the keepalive unit is not installed | `usb16x16-wlan-keepalive.service` |
 | `KERNEL_PIN` | `6.18.34+rpt-rpi-2712` | see section 3 | kernel build and install scripts |
 

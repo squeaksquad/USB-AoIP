@@ -85,6 +85,7 @@ jobs:
           "$RUNNER_TEMP/owner-build/usb16x16-dante-owner-por" --help 2>&1 | grep -q -- --idle-phase
           "$RUNNER_TEMP/owner-build/usb16x16-dante-owner-por" --help 2>&1 | grep -q -- --dante-rx-channels
           "$RUNNER_TEMP/owner-build/usb16x16-dante-owner-por" --help 2>&1 | grep -q -- --dante-tx-file
+          "$RUNNER_TEMP/owner-build/usb16x16-dante-owner-por" --help 2>&1 | grep -q -- --usb-channels
       # bb3cd6ca's main.cpp (the point of record until 2026-12-11, frozen in
       # install/dev-unit/owner-idlephase-src/) carries idle-phase.patch. The development unit's
       # monitor and idle-phase bundles rebuild the owners installed before it from the source before
@@ -113,6 +114,8 @@ jobs:
         with:
           fetch-depth: 0   # test-access.sh reads the development unit's files from the tag layout-2026-11-01
       - run: bash install/test-render.sh
+      - name: The kernel part for USB_CHANNELS=32 (kernel-boot on a stand-in boot partition, build-kernel's refusals)
+        run: bash install/test-kernel.sh
       - name: The development unit's access update, against a stand-in root
         run: git fetch --tags --quiet && bash install/dev-unit/test-access.sh
       - name: The development unit's owner-monitor update, against a stand-in root
@@ -171,6 +174,15 @@ jobs:
           apt-get update -q
           apt-get install -y -q dkms build-essential "linux-headers-6.18.34+rpt-rpi-2712"
       - run: install/install.sh build-modules "6.18.34+rpt-rpi-2712"
+      - name: The same at USB_CHANNELS=32 (the three usb32 patches on the four)
+        run: install/install.sh build-modules "6.18.34+rpt-rpi-2712" 32
+      - name: The prepared sources at each width are the ones kernel/build-usb32.sh pins
+        run: |
+          for w in 16 32; do kernel/dkms/prepare-sources.sh 6.18.34+rpt-rpi-2712 "/tmp/src$w" "$w"; done
+          sha256sum /tmp/src16/u_audio.c | grep -q '^6c68dc36'
+          sha256sum /tmp/src16/f_uac2.c  | grep -q '^15202d6f'
+          sha256sum /tmp/src32/u_audio.c | grep -q '^c3001aa6'
+          sha256sum /tmp/src32/f_uac2.c  | grep -q '^45e85260'
       - name: A kernel the patches do not apply to is refused, with the reason
         run: |
           set +e
