@@ -1216,3 +1216,13 @@ test('stripsEngine, presetNeedsStrips, stripsProblem and sourceGrMap', () => {
   assert.deepEqual(sourceGrMap({gr: {usb: {gateDb: -3, compDb: -6.5}}}), {usb: {gateDb: -3, compDb: -6.5}});
   assert.deepEqual(sourceGrMap({taps: {}}), {});
 });
+
+test('a 32-channel device says 32 in the header, the cards and the device panel (1.17.1)', () => {
+  const wide = {ok: true, stack: 'dante', audio: {sampleRate: 48000, inputs: 32, outputs: 32}, device: {danteRx: 32, danteTx: 32},
+    network: {carrier: true, speedMbit: 1000, interface: 'eth0'}, services: {}};
+  assert.equal(formatLine(wide), '48 kHz · 32 × 32');
+  const net = statusCards(wide).find(c => c.id === 'network');
+  assert.match(net.detail, /^32 in, 32 out/);
+  assert.match(meterRows(null, true)[0].note, /USB 1–16/);
+  assert.equal(meterRows(null)[0].note, 'USB, before the processing');
+});

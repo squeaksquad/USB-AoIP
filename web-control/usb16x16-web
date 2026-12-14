@@ -90,7 +90,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse, parse_qs
 
-VERSION = "1.17.0"
+VERSION = "1.17.1"
 
 RUN_DIR = Path(os.environ.get("USB16X16_RUN_DIR", "/run/usb16x16"))
 DAEMON_API = os.environ.get("USB16X16_DAEMON_API", "http://127.0.0.1:8080")
@@ -1641,6 +1641,10 @@ class Collector:
         snapshot.update(self._fast)
         snapshot.update(self._slow)
         snapshot.update(self._daemon)
+        # The USB width is the owner's (its status says `usb 32`); 16 otherwise.
+        control = snapshot.get("control") or {}
+        if any((control.get(k) or {}).get("usb") == 32 for k in ("usbReturn", "danteTx")):
+            snapshot["audio"] = {**snapshot["audio"], "inputs": 32, "outputs": 32}
         return snapshot
 
     def loop(self) -> None:

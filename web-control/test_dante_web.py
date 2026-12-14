@@ -657,7 +657,18 @@ class DanteWebTests(unittest.TestCase):
         for key in ("ok", "generated", "service", "host", "audio", "stack", "mode", "meters", "dsp", "owner",
                     "apply", "dspLive"):
             self.assertIn(key, snapshot)
-        self.assertEqual(snapshot["service"]["version"], "1.17.0")
+        self.assertEqual(snapshot["service"]["version"], "1.17.1")
+        self.assertEqual((snapshot["audio"]["inputs"], snapshot["audio"]["outputs"]), (16, 16))
+
+    def test_a_32_wide_owner_makes_the_audio_32_wide(self):
+        collector = self.web.Collector(self.root, self.root)
+        collector._fast = collector.collect_fast()
+        collector._slow = {"control": {"usbReturn": {"usb": 32}, "danteTx": {"usb": 32}}}
+        audio = collector.build()["audio"]
+        self.assertEqual((audio["inputs"], audio["outputs"]), (32, 32))
+        collector._slow = {"control": {"usbReturn": {}, "danteTx": {}}}
+        audio = collector.build()["audio"]
+        self.assertEqual((audio["inputs"], audio["outputs"]), (16, 16))
 
     def test_the_dante_dsp_answer_runs_no_engine_probe(self):
         collector = self.web.Collector(self.root, self.root)

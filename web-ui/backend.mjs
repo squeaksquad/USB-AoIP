@@ -1247,7 +1247,7 @@ export function statusCards(health) {
     const slow = Boolean(net?.carrier) && Number.isFinite(net.speedMbit) && net.speedMbit !== 1000;
     const state = check?.state === 'bad' ? 'bad' : slow || check?.state === 'warn' ? 'warn' : engine === 'active' ? 'ok' : '';
     card('network', 'Network audio', `${dante ? 'Dante' : 'AES67'}${speed ? ` · ${speed}` : ''}`,
-      slow ? 'Expected 1000 Mbit/s on this link' : check && check.state ? check.value : `16 in, 16 out${dante ? ' · routed in Dante Controller' : ''}`, state, words[state] || '');
+      slow ? 'Expected 1000 Mbit/s on this link' : check && check.state ? check.value : `${dante ? health.device?.danteRx ?? 16 : 16} in, ${dante ? health.device?.danteTx ?? 16 : 16} out${dante ? ' · routed in Dante Controller' : ''}`, state, words[state] || '');
   }
 
   const running = deviceModeLabel(health);
@@ -1305,11 +1305,11 @@ const wideBank = tap => {
 };
 
 /** Each row also says how many meters it draws (`channels`): 16, or 32 for a wide Dante receive side. */
-export function meterRows(meters) {
+export function meterRows(meters, usbWide = false) {
   const taps = meters?.taps || {};
   const row = (id, title, note, bank) => ({id, title, note, bank, channels: bank ? bank.length : 16});
   return [
-    row('computer', 'From the computer', 'USB, before the processing', statusBank(taps['usb-capture'])),
+    row('computer', 'From the computer', usbWide ? 'USB 1–16, before the processing (17–32 pass it direct)' : 'USB, before the processing', statusBank(taps['usb-capture'])),
     row('to-network', 'To the network', 'After the processing: what the outputs carry', wideBank(taps['dante-playback'] ?? taps['ravenna-playback'])),
     row('from-network', 'From the network', 'On its way to the computer, unchanged', wideBank(taps['dante-capture'] ?? taps['ravenna-capture'])),
   ];

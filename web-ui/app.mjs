@@ -849,7 +849,7 @@ function viewState() {
     sourceChanges: sourceChanges(baseline, config, {engine: (!health || sourcesFlag()) && effectiveLive()?.state !== 'needs-apply', stripsEngine: !health || stripsFlag()}),
     chooserNotes: chooser?.mode === 'layout' ? chooserNotes(chooser.layoutId) : [],
     config, health, connected: Boolean(health), dante: health?.stack === 'dante', changes: changes(), rate: runningRate(health),
-    cards: statusCards(health), rows: meterRows(meterBody), meterNote: meterNote(),
+    cards: statusCards(health), rows: meterRows(meterBody, health?.audio?.inputs === 32), meterNote: meterNote(),
     meterCaption: 'Peak level over the last 50 ms, with a peak hold. A clip light stays on until it is cleared.',
     eqOpen, band, eqClipboard, eqImport, align, confirmResetAll, headphoneIds: headphoneIds(),
     route, setDetail, polarity: polarityNote(config),
@@ -987,7 +987,7 @@ function renderChrome() {
   $('#pill-text').textContent = state.text;
   pill.dataset.state = state.state; pill.title = state.title;
   const rate = health ? formatRate(health.audio?.sampleRate) : null;
-  $('#format-line').textContent = `${rate ? `${rate} · ` : ''}16 in, 16 out`;
+  $('#format-line').textContent = `${rate ? `${rate} · ` : ''}${health?.audio?.inputs ?? 16} in, ${health?.audio?.outputs ?? 16} out`;
   const name = deviceName(health);
   document.title = name || 'USB-AoIP';
   const brand = $('#brand-device');
