@@ -1,8 +1,8 @@
 # USB-AoIP
 
 A Raspberry Pi 5 that a computer sees as an ordinary USB audio interface
-(16 in / 16 out, class compliant, no driver) and that a Dante network sees as
-a 16x16 device. Audio goes both ways between the two.
+(32 in / 32 out, or 16 / 16; class compliant, no driver) and that a Dante
+network sees as a 16x16 or 32x32 device. Audio goes both ways between the two.
 
 ```
 computer ──USB──▶ Pi 5 (USB audio gadget) ──▶ owner ──▶ Ethernet ──▶ Dante network
@@ -23,10 +23,12 @@ flows.
 
 ## What it does
 
-- Appears on the host as `USB-AoIP`: 16 inputs, 16 outputs, 24-bit, at
-  44.1, 48, 88.2 and 96 kHz.
+- Appears on the host as `USB-AoIP`: 32 inputs, 32 outputs, 24-bit, at
+  44.1, 48, 88.2 and 96 kHz (16 and 16 with `USB_CHANNELS=16`, which needs no
+  custom kernel; see the limits below).
 - Appears in Dante Controller as `USB-AoIP` with 16 transmit and 16 receive
-  channels, routable like any other device.
+  channels, or 32 and 32, routable like any other device. The host's outputs
+  1-16 go through the DSP; 17-32 go to the network directly.
 - The sample rate can be set from either side. Change it on the host (a DAW
   opening a session, Audio MIDI Setup) and the Dante side follows; change it
   in Dante Controller and the host follows.
@@ -40,10 +42,13 @@ open of the device:
 
 | Rate | Samples | Time |
 |---|---|---|
-| 44.1 kHz | 505 | 11.45 ms |
-| 48 kHz | 528 | 11.00 ms |
-| 88.2 kHz | 889 | 10.08 ms |
-| 96 kHz | 911 | 9.49 ms |
+| 44.1 kHz | 492 | 11.16 ms |
+| 48 kHz | 506 | 10.54 ms |
+| 88.2 kHz | 888 | 10.07 ms |
+| 96 kHz | 916 | 9.54 ms |
+
+(32 x 32, with a DSP preset running, accepted 2026-12-14. 16 x 16 measured
+within a few samples of these.)
 
 These figures are from one network (below). The buffer depths behind them
 were tuned there and are not retuned for yours.
@@ -116,7 +121,9 @@ specific to your unit (interfaces, device name, USB serial, Dante device
 ID); check it before installing. `install` builds everything on the Pi from
 pinned, hash-checked sources, installs the kernel the project was measured
 on and holds it, builds the two patched kernel modules with DKMS, and
-starts the services. It stops and tells you when a reboot is needed, and is
+starts the services. At 32 x 32 (the default) it also rebuilds that kernel
+with a fix to the Pi's USB controller driver and boots it: 1 to 2 hours of
+building on the Pi. It stops and tells you when a reboot is needed, and is
 safe to run again. `status` and `uninstall` do what they say.
 
 **The installer has not yet been run end to end on a Pi.** Everything that
@@ -177,7 +184,7 @@ noise probe first; a dropped sample anywhere invalidates a latency reading.
   device. The start check detects it and restarts the endpoint; its
   threshold is tuned to that network.
 - **88.2 and 96 kHz are measured on 8 channels**, because the far device
-  used for the loop carries half its channels at those rates. All 16 run,
+  used for the loop carries half its channels at those rates. All 32 run,
   only 8 were verified end to end.
 - **macOS and 88.2 kHz:** audio started within about a third of a second of
   switching to 88.2 kHz can be silent for that session. Wait a few seconds
@@ -187,9 +194,17 @@ noise probe first; a dropped sample anywhere invalidates a latency reading.
   through 6.18.49; current Raspberry Pi OS ships a newer kernel, so the
   installer installs 6.18.34 and holds it. DKMS rebuilds the modules on a
   kernel change and refuses, with the reason, where the patches do not apply.
+- **32 x 32 runs a patched kernel.** At 88.2 and 96 kHz, 32 channels need
+  two USB transactions a microframe, and the Pi's USB controller driver
+  (dwc2) dropped two of them each way early in every stream. The fix is
+  built into the kernel the installer builds and boots; until it reaches
+  Raspberry Pi's own kernel (sent upstream 2026-12-14), a kernel update means
+  rebuilding it or rolling it back first. 16 x 16 needs none of this.
 - **Hosts other than macOS are untested.** The gadget is class compliant,
   but the per-rate latency figures and the rate-follow behaviour were only
-  ever measured against Apple's driver.
+  ever measured against Apple's driver, and only macOS has run the
+  two-transaction streams 32 x 32 uses at 88.2 and 96 kHz: for another host,
+  16 x 16 is the safer choice.
 - **The page is for a local network.** It is behind a login and, by
   default, encrypted with a certificate the unit makes itself, so each
   browser warns once. Anyone with a login can do everything, including
