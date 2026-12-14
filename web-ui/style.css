@@ -913,6 +913,17 @@ body.big .cr-tb-trim .step, body.big .cr-tb-trim .cr-num { min-height: 36px; hei
   .cr-src-toggles button, body.big .cr-src-toggles button { flex: 1 0 auto; min-height: 36px; padding: 0 4px; font-size: 11px; }
   .cr-src-grid:not(.cols-1):not(.cols-2) .cr-src-name, .cr-src-grid:not(.cols-1):not(.cols-2) .cr-src-trim,
   .cr-src-grid:not(.cols-1):not(.cols-2) .cr-src-head > :first-child { position: sticky; left: 0; z-index: 1; align-self: stretch; background: #141C20; box-shadow: 6px 0 6px -6px rgba(0, 0, 0, .7); }
+  /* Keep the expanded source and meter in view as extra destinations scroll. */
+  .cr-src-scroll { container-type: inline-size; }
+  .cr-src-grid:has(.cr-trims-toggle[aria-expanded="true"]) .cr-src-name {
+    grid-column: 1 / -1; max-width: 100cqi; box-shadow: none;
+  }
+  .cr-src-grid:has(.cr-trims-toggle[aria-expanded="true"]) .cr-src-label { justify-content: flex-start; align-items: baseline; column-gap: 8px; }
+  .cr-src-grid:has(.cr-trims-toggle[aria-expanded="true"]) .cr-src-label .tag { border: 0; padding: 0; }
+  .cr-src-grid:has(.cr-trims-toggle[aria-expanded="true"]) .cr-src-cell { grid-row: 2; }
+  .cr-src-grid:has(.cr-trims-toggle[aria-expanded="true"]) .cr-src-trim { align-self: end; }
+  .cr-src-grid:has(.cr-trims-toggle[aria-expanded="true"]) .cr-src-pick { height: 40px; align-self: end; }
+  .cr-src-grid:has(.cr-trims-toggle[aria-expanded="true"]) .cr-src-pick::after { inset: -3px 0; }
   .cr-src-hint { font-size: 11px; line-height: 15px; }
   .cr-cue, body.big .cr-cue { flex-basis: 100%; grid-template-columns: minmax(0, 1fr) 40px 72px 40px; }
   .cr-cue .step, .cr-cue .cr-num, body.big .cr-cue .step, body.big .cr-cue .cr-num { min-height: 40px; height: 40px; }
