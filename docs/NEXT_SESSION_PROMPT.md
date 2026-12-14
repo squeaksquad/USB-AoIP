@@ -1,6 +1,14 @@
 # Next-session pickup prompt
 
-## Start here — USB 32 x 32: two causes found, both fixes waiting on the operator
+## Start here — USB 32 x 32 is ACCEPTED (2026-12-14)
+
+The development unit runs 32 x 32 on the dwc2 frame-wrap kernel with the 20 ms IN
+close guard, owner e30b5639 and access 1.17.0; every rate's battery passed and the
+operator accepted it (handoff's last entries; rollback order in the INSTALLED entry).
+Open: carry 32 x 32 and the kernel fix into the from-scratch installer; the page's
+1.17.0 checks; upstream the dwc2 patch. The sections below are history.
+
+## Earlier — USB 32 x 32: two causes found, both fixes waiting on the operator
 
 **Update 2026-12-14 13:45 UTC.** Both fixes PASSED on hardware (handoff's last three
 entries). Fix (2) ran by tryboot (`/usr/local/sbin/usb-aoip-tryboot dwc2wrap reboot`,
