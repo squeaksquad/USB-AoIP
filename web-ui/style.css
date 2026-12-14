@@ -883,7 +883,7 @@ body.big .cr-tb-trim .step, body.big .cr-tb-trim .cr-num { min-height: 36px; hei
   .cr-src-grid.cols-2 .cr-src-row { grid-template-columns: var(--source-width) repeat(2, minmax(0, 1fr)); }
   .cr-src-grid .cr-src-head { align-items: start; padding: 0 0 6px; row-gap: 4px; }
   .cr-src-head > .muted:nth-child(2) { display: none; }
-  .cr-trims-toggle { align-self: stretch; display: inline-flex; align-items: center; justify-content: center; min-height: 36px; padding: 0 10px; font-size: 12px; }
+  .cr-trims-toggle { grid-row: 2; align-self: end; display: inline-flex; align-items: center; justify-content: center; padding: 0 10px; font-size: 12px; }
   .cr-trims-toggle[aria-expanded="true"] { color: var(--accent); border-color: currentColor; }
   .cr-src-grid:has(.cr-trims-toggle[aria-expanded="false"]) .cr-src-trim { display: none; }
   .cr-src-grid:has(.cr-trims-toggle[aria-expanded="false"]) .cr-src-name { padding-bottom: 0; justify-content: center; }
@@ -909,8 +909,11 @@ body.big .cr-tb-trim .step, body.big .cr-tb-trim .cr-num { min-height: 36px; hei
   .cr-src-col strong, .cr-src-sum { justify-self: center; }
   .cr-src-col strong { font-size: 12px; white-space: normal; overflow-wrap: anywhere; line-height: 15px; }
   .cr-src-sum { white-space: normal; }
-  .cr-src-toggles { flex-wrap: wrap; align-self: stretch; gap: 3px; }
-  .cr-src-toggles button, body.big .cr-src-toggles button { flex: 1 0 auto; min-height: 36px; padding: 0 4px; font-size: 11px; }
+  .cr-src-toggles { flex-wrap: wrap; align-self: end; gap: 3px; }
+  /* A wrapped Follow button must not stretch Trim or Sum to two rows. */
+  .cr-trims-toggle, .cr-src-toggles button { min-height: 36px; }
+  body.big .cr-trims-toggle, body.big .cr-src-toggles button { min-height: 44px; }
+  .cr-src-toggles button, body.big .cr-src-toggles button { flex: 1 0 auto; padding: 0 4px; font-size: 11px; }
   .cr-src-grid:not(.cols-1):not(.cols-2) .cr-src-name, .cr-src-grid:not(.cols-1):not(.cols-2) .cr-src-trim,
   .cr-src-grid:not(.cols-1):not(.cols-2) .cr-src-head > :first-child { position: sticky; left: 0; z-index: 1; align-self: stretch; background: #141C20; box-shadow: 6px 0 6px -6px rgba(0, 0, 0, .7); }
   /* Keep the expanded source and meter in view as extra destinations scroll. */
