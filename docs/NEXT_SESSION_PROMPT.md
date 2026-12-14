@@ -48,10 +48,8 @@ What differs from every earlier session, and must be handled:
   per the operator's rules.
 - **Measuring.** The Mac harness finds the device by name (`USB-AoIP`), and
   `dante/measure-candidate.sh` reaches the Pi as `bdimaio@169.254.92.97`:
-  set `USB16X16_PI=user@aoip-fresh.local`. Its `pi()` (line 74) hard-codes
-  `-o HostKeyAlias=audio-dev.local`, so it will fail against the new card's key:
-  make the alias overridable (e.g. `USB16X16_PI_KEYALIAS`, default
-  `audio-dev.local`) before the first run. Evidence goes in
+  set `USB16X16_PI=user@aoip-fresh.local` and `USB16X16_PI_KEYALIAS=` the
+  alias the new card's key is recorded under (default `audio-dev.local`). Evidence goes in
   `outputs/latency/fresh-install-<UTC>/`. The battery figures to compare with
   are `audio-dev`'s ACCEPTED entry (48 kHz 506, 96 kHz 916, 44.1 492, 88.2 888).
 - **Record everything as found**, against TO-VERIFY's item numbers, and fix the

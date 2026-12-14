@@ -35,6 +35,9 @@
 #                                  whose reference is 16 channels wide: on a 32-channel
 #                                  capture it judges channels 1-16 only, and a zero run
 #                                  on a looped channel above 16 is inconclusive (a FAIL).
+# USB16X16_PI=user@host reaches another Pi (default bdimaio@169.254.92.97), and
+# USB16X16_PI_KEYALIAS the name its SSH host key is recorded under (default
+# audio-dev.local): a unit on another SD card has its own key (2026-12-14).
 # Close RTL Utility first: the harness and RTL never share the device.
 set -uo pipefail
 
@@ -70,8 +73,8 @@ mkdir -p "$api_dir"
 
 # The Pi over eth0, where SSH has been since 2026-10-30 (the key is recorded as audio-dev.local);
 # wlan0 (192.168.1.201) went dead twice on 2026-11-19/20 and took this script with it.
-# USB16X16_PI=user@host overrides it.
-pi() { ssh -o HostKeyAlias=audio-dev.local -o BatchMode=yes -o ConnectTimeout=8 "${USB16X16_PI:-bdimaio@169.254.92.97}" "$@"; }
+# USB16X16_PI=user@host overrides it, USB16X16_PI_KEYALIAS the host key's name.
+pi() { ssh -o HostKeyAlias="${USB16X16_PI_KEYALIAS:-audio-dev.local}" -o BatchMode=yes -o ConnectTimeout=8 "${USB16X16_PI:-bdimaio@169.254.92.97}" "$@"; }
 
 # One line of gates, then the endpoint's own account of itself.
 pi_state() {
