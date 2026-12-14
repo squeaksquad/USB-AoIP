@@ -10,6 +10,57 @@ The from-scratch installer carries 32 x 32 (default 32, 16 the stock-kernel opti
 Mac-tested only, `docs/install/TO-VERIFY.md` 24-30 owed on a Pi). The dwc2 fix is in
 `docs/upstream/dwc2/` for the operator to send; watch linux-usb for replies. The sections below are history.
 
+## Next — the from-scratch installer on a second SD card in the same Pi
+
+There is no second Pi. The test is: power `audio-dev` off, take its card out
+and keep it untouched (it is the whole rollback: put it back and power on),
+and run `docs/INSTALL.md` from a blank card in the same Pi. Goal: TO-VERIFY
+items 8-10 and 24-29 (the whole install, at the default `USB_CHANNELS=32`, then
+the switch to 16 and back), and the battery at the end if it gets that far.
+Nothing about this is measured yet; the installer has never run on a Pi.
+
+What differs from every earlier session, and must be handled:
+
+- **Not `audio-dev`.** Give the card its own hostname in Raspberry Pi Imager
+  (e.g. `aoip-fresh`) and use its own SSH alias: a new card has a new host key,
+  so `-o HostKeyAlias=audio-dev.local` fails by design. Its address on Wi-Fi
+  comes from DHCP (`aoip-fresh.local`); eth0 gets whatever `AUDIO_IF_SETUP`
+  says. The sudo password is the one set in Imager, not the 1Password item for
+  `audio-dev`: the operator makes a new item (e.g. "USB-AoIP fresh card
+  sudo") and the session reads it with `op` the same way.
+- **Same hardware, same identity.** `USB_SERIAL` and `DANTE_DEVICE_ID` derive
+  from this Pi's serial and MAC, so the fresh card presents as the same device
+  to the Mac and to Dante Controller as `audio-dev` did (only one card runs at
+  a time, so no collision). The Pulse's subscriptions may or may not follow:
+  check Dante Controller, and redo them if not (`history/installers/dante/service/install-dante-name.sh`
+  header has the command); note which.
+- **Kernel.** Imager's Raspberry Pi OS Lite (trixie) ships a newer kernel; the
+  installer installs `6.18.34+rpt-rpi-2712` beside it and stops (INSTALL.md
+  section 4, step 1; how the Pi chooses among kernels is unverified, TO-VERIFY).
+  Both the source package and `linux-image-6.18.34+rpt-rpi-2712` were still on
+  archive.raspberrypi.com on 2026-12-14. At 32, `install` then runs
+  `build-kernel` (1-2 h on the Pi 5, a control build that must give ccc574ea,
+  then the patched one 1d30ad4a): run it inside `tmux` or `nohup`, so an SSH
+  drop does not kill it. Expect the Pi to be busy and hot; it is not on duty.
+- **No root shortcuts.** None of `audio-dev`'s NOPASSWD helpers
+  (`usb-aoip-close-trace`, `usb-aoip-tryboot`, `setup-usb-aoip-32`) exist on
+  the new card; `install.sh` itself asks for sudo. Use `request_secret` or `op`
+  per the operator's rules.
+- **Measuring.** The Mac harness finds the device by name (`USB-AoIP`), and
+  `dante/measure-candidate.sh` reaches the Pi as `bdimaio@169.254.92.97`:
+  set `USB16X16_PI=user@aoip-fresh.local`. Its `pi()` (line 74) hard-codes
+  `-o HostKeyAlias=audio-dev.local`, so it will fail against the new card's key:
+  make the alias overridable (e.g. `USB16X16_PI_KEYALIAS`, default
+  `audio-dev.local`) before the first run. Evidence goes in
+  `outputs/latency/fresh-install-<UTC>/`. The battery figures to compare with
+  are `audio-dev`'s ACCEPTED entry (48 kHz 506, 96 kHz 916, 44.1 492, 88.2 888).
+- **Record everything as found**, against TO-VERIFY's item numbers, and fix the
+  installer on the Mac (tests: `install/test-render.sh`, `install/test-kernel.sh`)
+  rather than by hand on the card, so the next run is clean.
+
+When done: power off, put `audio-dev`'s card back, power on, and confirm it is
+as before (start check ok, kernel #2 the dwc2wrap image, the Mac sees 32 x 32).
+
 ## Earlier — USB 32 x 32: two causes found, both fixes waiting on the operator
 
 **Update 2026-12-14 13:45 UTC.** Both fixes PASSED on hardware (handoff's last three
