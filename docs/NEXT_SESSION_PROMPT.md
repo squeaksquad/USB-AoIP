@@ -2,13 +2,22 @@
 
 ## Start here — USB 32 x 32 is ACCEPTED (2026-12-14)
 
-The development unit runs 32 x 32 on the dwc2 frame-wrap kernel with the 20 ms IN
-close guard, owner e30b5639 and access 1.17.0 (web 1.17.1 since 18:15 UTC: the page
-says 32 x 32; its acceptance steps passed); every rate's battery passed and the
-operator accepted it (handoff's last entries; rollback order in the INSTALLED entry).
-The from-scratch installer carries 32 x 32 (default 32, 16 the stock-kernel option;
-Mac-tested only, `docs/install/TO-VERIFY.md` 24-30 owed on a Pi). The dwc2 fix is in
-`docs/upstream/dwc2/` for the operator to send; watch linux-usb for replies. The sections below are history.
+The development unit `audio-dev` runs 32 x 32 on the dwc2 frame-wrap kernel
+(1d30ad4a) with the 20 ms IN close guard, owner e30b5639, applier 1.17.0 and web
+1.17.1 (the page says 32 x 32). Every rate's battery passed and the operator
+accepted it (handoff's ACCEPTED entry of 2026-12-14; rollback order in the
+INSTALLED entry). The page's checks on 1.17.1 are complete: Apply, a live edit,
+32-entry maps, and all five System actions including a reboot (handoff, the two
+CHECKED entries at the tail). Left at 48 kHz on the preset "Immersive with UDH".
+
+The from-scratch installer carries 32 x 32 (default 32, 16 the stock-kernel
+option; Mac-tested only, `docs/install/TO-VERIFY.md` 24-30 owed on a Pi): that is
+the next piece of work, below.
+
+The dwc2 fix was sent upstream on 2026-12-14 18:51 UTC (Message-ID
+`<20261214185119.58929-1-bryan.dimaio@gmail.com>`; handoff DONE entry). If a
+maintainer replies, `docs/upstream/dwc2/REPLY-PROMPT.local.md` (gitignored, on
+the Mac only) is the prompt for handling it. The sections below are history.
 
 ## Next — the from-scratch installer on a second SD card in the same Pi
 
@@ -52,6 +61,9 @@ What differs from every earlier session, and must be handled:
   alias the new card's key is recorded under (default `audio-dev.local`). Evidence goes in
   `outputs/latency/fresh-install-<UTC>/`. The battery figures to compare with
   are `audio-dev`'s ACCEPTED entry (48 kHz 506, 96 kHz 916, 44.1 492, 88.2 888).
+  The far loop is 8 channels wide: every soak needs `USB16X16_LOOP_CHANNELS=8`,
+  or it judges unlooped channels and fails. The script's "xrun lines" count
+  includes NETRING `underruns=0` lines; read the lines before calling it a fault.
 - **Record everything as found**, against TO-VERIFY's item numbers, and fix the
   installer on the Mac (tests: `install/test-render.sh`, `install/test-kernel.sh`)
   rather than by hand on the card, so the next run is clean.
