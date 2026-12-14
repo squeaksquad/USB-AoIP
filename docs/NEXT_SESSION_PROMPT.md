@@ -1,6 +1,35 @@
 # Next-session pickup prompt
 
-## Start here — playback underrun during delayed Mac close
+## Start here — USB 32 x 32: two causes found, both fixes waiting on the operator
+
+**Update 2026-12-14 13:45 UTC.** Both fixes PASSED on hardware (handoff's last three
+entries). Fix (2) ran by tryboot (`/usr/local/sbin/usb-aoip-tryboot dwc2wrap reboot`,
+passwordless; any reboot returns to the stock kernel): 96 kHz reads 680 at 32 channels,
+88.2 reads 663, one level per open. Next: how to carry the kernel fix; the owner /
+wrapper installer half; the battery on the fixed kernel.
+
+**Update 2026-12-14 12:15 UTC.** Fix (1) PASSED on hardware: 160 opens on close20,
+no fault (handoff's last entry); the installer now pins it. Fix (2): the kernel and
+`tryboot-dwc2wrap.sh` are staged in `~/usb-16x16-work/dwc2wrap/`; run it as root
+with `reboot`, confirm, then `run2.py OUTDIR 88200|96000 40 hb624 close20`.
+
+**Update 2026-12-14 06:10 UTC.** Read the handoff's last four entries and
+`outputs/latency/usb32-closes-20261213/README.md`. 261 opens overnight, nothing
+installed, studio restored at 48 kHz. (1) The playback -32 after a close is the
+delayed IN expiry burst, confirmed on a trace: 7 slow Mac closes (252–263 ms),
+7 faults, none elsewhere. Fix: the IN close guard at 20 ms
+(`uac2-in-close20-6.18.34.patch`, u_audio 562792bd, built in
+`~/usb-16x16-work/in-close20-v7YI6m`), not yet on hardware: install the
+close-trace table first (evidence `usb-aoip-close-trace` 2e521a20 with
+`install-close-trace.sh`, one sudo), then `run2.py OUTDIR RATE OPENS` with the
+module choice added. (2) The 8-sample step at 88.2 / 96 kHz is dwc2 dropping two
+microframes each way at the first 2.048 s frame-number wrap of a high-bandwidth
+stream; fix `dwc2-isoc-frame-wrap-6.18.34.patch`, kernel built and staged in the
+evidence's `kernel-dwc2wrap/` (control byte-identical to the running image), tryboot
+plan there. Operator decides. Then the owner / wrapper half of the installer
+(`install/dev-unit/USB32.md`) and the battery.
+
+## Earlier pickup — playback underrun during delayed Mac close
 
 **Update 2026-12-13 02:32 UTC.** Read the last two handoff entries and
 `outputs/latency/usb32-cancel-only-20261213/README.md`. Cancellation-only

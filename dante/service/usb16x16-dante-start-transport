@@ -52,6 +52,20 @@
 #                      2026-12-11, DECIDED). 16 or absent: the command line is the one
 #                      before. The gadget's width does not change with the rate, so the key
 #                      has no KEY_<rate> form. Needs an owner built with --usb-channels.
+#   PRIME_ANCHOR=0|1   1: --prime-anchor, the return's first flowing wake writes only what the
+#                      host pulled and the outgoing prime lands at the lead, corrected for the
+#                      return anchor's remainder, whatever PRIME_DROP says (2026-12-12/13,
+#                      PROJECT_HANDOFF.md). The owner refuses it without --capture-drain, so
+#                      this refuses PRIME_ANCHOR=1 at any rate whose CAPTURE_DRAIN is not 1.
+#   TIE_PITCH=0|1      1: --tie-pitch, one servo drives both of the gadget's pitch controls
+#                      (docs/design/dante/TIED_PITCH_DESIGN.md).
+#   STARVE_FLOOR=N     --starve-floor N (32 to 1024 frames, the owner's range): a flowing host
+#                      that sends nothing counts as stopped only under N frames of Inferno lead
+#                      (starve.hpp). Absent: no option (the owner's own rule).
+#                      These three need an owner built with them (f2e7190d or later); without
+#                      them (PRIME_ANCHOR=0, TIE_PITCH=0) the command line is the one
+#                      before. USB 32 x 32 was measured with all three (--starve-floor 41)
+#                      at every rate (2026-12-14).
 #
 # Depths in frames for a rate other than 48 kHz (2026-10-31, RATE96_PLAN.md phase 5):
 # every depth is frames, so at 96 kHz each lasts half as long, and 96 runs with all
@@ -113,7 +127,8 @@ fi
 
 # Each transport key: its range check, then its plain value and the one for this
 # rate (t_KEY, r_KEY, with has_r_KEY set when KEY_<rate> was given, even empty).
-transport_keys="RX_QUEUE RX_SLACK BUFFER TX_LEAD GUARD USB_PERIOD USB_BUFFER PRIME_DROP CAPTURE_DRAIN IDLE_PHASE"
+transport_keys="RX_QUEUE RX_SLACK BUFFER TX_LEAD GUARD USB_PERIOD USB_BUFFER PRIME_DROP CAPTURE_DRAIN IDLE_PHASE PRIME_ANCHOR TIE_PITCH STARVE_FLOOR"
+dante_rates="44100 48000 88200 96000 176400 192000"
 running_rate=${rate:-48000}
 check_transport() {   # key, value, rate the key is for (empty: every rate); refuses unless the value is in range
   local v=$2 drop_max=48
@@ -129,6 +144,9 @@ check_transport() {   # key, value, rate the key is for (empty: every rate); ref
     PRIME_DROP)    [[ $v =~ ^[0-9]{1,2}$ ]] && [ "$v" -le "$drop_max" ] || refuse "PRIME_DROP${3:+_$3} must be a number of frames from 0 to $drop_max" ;;
     CAPTURE_DRAIN) [[ $v =~ ^[01]$ ]] || refuse "CAPTURE_DRAIN must be 0 or 1" ;;
     IDLE_PHASE)    [[ $v =~ ^[0-9]{1,3}$ ]] || refuse "IDLE_PHASE must be a number of microseconds from 0 to 999" ;;
+    PRIME_ANCHOR)  [[ $v =~ ^[01]$ ]] || refuse "PRIME_ANCHOR must be 0 or 1" ;;
+    TIE_PITCH)     [[ $v =~ ^[01]$ ]] || refuse "TIE_PITCH must be 0 or 1" ;;
+    STARVE_FLOOR)  [[ $v =~ ^[1-9][0-9]{1,3}$ ]] && [ "$v" -ge 32 ] && [ "$v" -le 1024 ] || refuse "STARVE_FLOOR must be a number of frames from 32 to 1024" ;;
   esac
 }
 # declare, not printf -v: bash 3.2 (the Mac's, where the test runs) leaves a printf -v of '' unset.
@@ -155,6 +173,7 @@ if [ -e "$transport" ]; then
       check_transport "$key" "$value"; declare "t_$key=$value"
     else
       [ -z "$value" ] || check_transport "$key" "$value" "$for_rate"
+      declare "p_${key}_$for_rate=$value" "has_p_${key}_$for_rate=1"
       if [ "$for_rate" = "$running_rate" ]; then declare "r_$key=$value" "has_r_$key=1"; fi
     fi
   done < "$transport"
@@ -162,6 +181,16 @@ fi
 for k in $transport_keys; do
   has=has_r_$k
   if [ "${!has}" = 1 ]; then r=r_$k; declare "$k=${!r}"; else t=t_$k; declare "$k=${!t}"; fi
+done
+# --prime-anchor needs --capture-drain (the owner refuses it otherwise). Checked at every
+# rate, not only the running one, so a rate change does not meet a refusal at the next start.
+at_rate() {   # key, rate: the value the key has at that rate
+  local has=has_p_$1_$2 p=p_$1_$2 t=t_$1
+  if [ "${!has:-0}" = 1 ]; then echo "${!p}"; else echo "${!t}"; fi
+}
+for r in $dante_rates; do
+  [ "$(at_rate PRIME_ANCHOR "$r")" != 1 ] || [ "$(at_rate CAPTURE_DRAIN "$r")" = 1 ] ||
+    refuse "PRIME_ANCHOR=1 needs CAPTURE_DRAIN=1 (at $r Hz the owner would refuse --prime-anchor without --capture-drain)"
 done
 
 # The Inferno widths: the last RX_CHANNELS / TX_CHANNELS line of the config, quoted or not.
@@ -200,6 +229,9 @@ arguments=(--seconds 0 --ppm-file "$state_dir/usb16x16-dante-owner.ppm" --log-ev
 [ "$rx_channels" != 16 ] && arguments+=(--dante-rx-channels "$rx_channels")
 [ "$tx_channels" != 16 ] && arguments+=(--dante-tx-channels "$tx_channels")
 [ "$usb_channels" = 32 ] && arguments+=(--usb-channels 32)
+[ "$PRIME_ANCHOR" = 1 ] && arguments+=(--prime-anchor)
+[ "$TIE_PITCH" = 1 ] && arguments+=(--tie-pitch)
+[ -n "$STARVE_FLOOR" ] && arguments+=(--starve-floor "$STARVE_FLOOR")
 if [ -n "$preset" ]; then
   [[ $preset == "$dsp_dir"/*.dsp && $preset != *..* && ${preset#"$dsp_dir"/} != */* ]] ||
     refuse "DSP_PRESET must be a .dsp file directly under $dsp_dir"

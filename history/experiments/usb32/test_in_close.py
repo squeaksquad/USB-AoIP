@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Tests for uac2-in-close-6.18.34.patch: python3 test_in_close.py (from this directory).
+IN_CLOSE_PATCH=uac2-in-close20-6.18.34.patch runs the same tests on the 20 ms guard.
 
 Decision: compiles the patch's own block (between "BEGIN uac_in_close" and
 "END uac_in_close") and the struct fields it adds, against stand-ins, with the
@@ -21,13 +22,16 @@ import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PATCH = os.path.join(HERE, "uac2-in-close-6.18.34.patch")
+PATCH = os.environ.get("IN_CLOSE_PATCH") or os.path.join(HERE, "uac2-in-close-6.18.34.patch")
 BASE = os.environ.get("IN_CLOSE_BASE", "u_audio.c")
 BASE_SHA256 = "7120b26eb31fabf6397513e9d11dc0a580a0813174471101ec13094c6624b0a6"
 CC = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc")
 
 USB_SPEED_FULL, USB_SPEED_HIGH = 2, 3
-MS = 1000000  # ns
+# The tests were written for the 2 ms guard; every time in them is in units of MS,
+# scaled so that the patch's own UAC_IN_CLOSE_NS stays two units (uac2-in-close20: MS = 10 ms).
+_GUARD_MS = int(re.search(r"#define UAC_IN_CLOSE_NS \((\d+) \* 1000 \* 1000ULL\)", open(PATCH).read()).group(1))
+MS = 1000000 * _GUARD_MS // 2  # ns, one half of the guard
 
 
 def read(path):
@@ -385,7 +389,8 @@ class Completion(unittest.TestCase):
         self.assertEqual(hashlib.sha256(self.base_src.encode()).hexdigest(), BASE_SHA256)
 
     def test_long_burst(self):
-        cmds = ["I 0 0"] + ["I %d %d" % (ENODATA, k * 125000) for k in range(1, 200)]
+        last = -(-2 * MS // 125000) - 1                # the last packet accounted as before
+        cmds = ["I 0 0"] + ["I %d %d" % (ENODATA, k * 125000) for k in range(1, last + 185)]
         new, old = self.both(cmds)
         hw0 = new[0][0]
         for k, (n, o) in enumerate(zip(new, old)):
@@ -395,10 +400,10 @@ class Completion(unittest.TestCase):
             if t < 2 * MS:
                 self.assertEqual(n, o, k)              # accounted as before
             else:
-                self.assertEqual(n[0], new[15][0], k)  # pointer frozen
-                self.assertEqual(n[1], new[15][1], k)  # no period elapsed
+                self.assertEqual(n[0], new[last][0], k)  # pointer frozen
+                self.assertEqual(n[1], new[last][1], k)  # no period elapsed
                 self.assertEqual(n[5], "Z", k)         # silence, no stale replay
-        self.assertNotEqual(new[15][0], hw0)
+        self.assertNotEqual(new[last][0], hw0)
         self.assertGreater(int(old[-1][1]), int(new[-1][1]))
 
     def test_cadence_kept_at_44k1(self):

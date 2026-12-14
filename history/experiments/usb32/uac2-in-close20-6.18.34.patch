@@ -1,0 +1,111 @@
+--- a/drivers/usb/gadget/function/u_audio.c
++++ b/drivers/usb/gadget/function/u_audio.c
+@@ -14,6 +14,7 @@
+ 
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/timekeeping.h>
+ #include <sound/core.h>
+ #include <sound/pcm.h>
+ #include <sound/pcm_params.h>
+@@ -70,6 +71,11 @@
+ 	bool srate_set; /* the host set srate on this connection */
+ 	int active; /* playback/capture running */
+ 
++	/* IN close guard (uac_in_close_*), playback only */
++	bool in_close_on; /* armed for this endpoint start */
++	bool in_ok_seen; /* an IN request completed with status 0 */
++	u64 in_ok_ns; /* monotonic time of the last such completion */
++
+   spinlock_t lock; /* lock for control transfers */
+ 
+ };
+@@ -160,6 +166,44 @@
+ 
+ 	*(__le32 *)buf = cpu_to_le32(ff);
+ }
++
++/* BEGIN uac_in_close (USB-AoIP experiment, history/experiments/usb32) */
++/*
++ * DWC2 can give back expired IN requests in a burst. If this happens
++ * during a delayed host close, accounting each -ENODATA as a new
++ * packet can exhaust a re-primed PCM before the next owner wake.
++ * After a gap since the last successful transfer, keep sizing the
++ * packets but leave PCM alone until the next success. The gap is a
++ * heuristic: a transport stall can also trigger it.
++ *
++ * Experimental, armed only on a high-speed endpoint with an 8000 packets a
++ * second interval (bInterval 1). Normal startup (no success yet) and an
++ * isolated expiry within UAC_IN_CLOSE_NS (20 ms) of a success are accounted as before.
++ */
++#define UAC_IN_CLOSE_NS (20 * 1000 * 1000ULL)
++
++/* at each IN endpoint start, never at a PCM trigger */
++static void uac_in_close_start(struct uac_rtd_params *prm, int speed,
++			       unsigned int interval)
++{
++	prm->in_close_on = speed == USB_SPEED_HIGH && interval == 8000;
++	prm->in_ok_seen = false;
++	prm->in_ok_ns = 0;
++}
++
++/* every IN completion but -ECONNRESET; true: do not consume PCM for it */
++static bool uac_in_close_skip(struct uac_rtd_params *prm, int status, u64 now)
++{
++	if (status == 0) {
++		prm->in_ok_ns = now;
++		prm->in_ok_seen = true;
++		return false;
++	}
++	if (status != -ENODATA || !prm->in_close_on || !prm->in_ok_seen)
++		return false;
++	return now - prm->in_ok_ns >= UAC_IN_CLOSE_NS;
++}
++/* END uac_in_close */
+ 
+ static void u_audio_iso_complete(struct usb_ep *ep, struct usb_request *req)
+ {
+@@ -173,6 +217,7 @@
+ 	unsigned int frames, p_pktsize;
+ 	unsigned long long pitched_rate_mil, p_pktsize_residue_mil,
+ 			residue_frames_mil, div_result;
++	bool in_close = false;
+ 
+ 	/* i/f shutting down */
+ 	if (!prm->ep_enabled) {
+@@ -191,6 +236,13 @@
+ 		pr_debug("%s: iso_complete status(%d) %d/%d\n",
+ 			__func__, status, req->actual, req->length);
+ 
++	if (prm == &uac->p_prm) {
++		/* dequeued by free_ep(): never sent, so nothing was consumed */
++		if (status == -ECONNRESET)
++			goto exit;
++		in_close = uac_in_close_skip(prm, status, ktime_get_ns());
++	}
++
+ 	substream = prm->ss;
+ 
+ 	/* Do nothing if ALSA isn't active */
+@@ -252,6 +304,13 @@
+ 		pr_debug("remains uac->p_residue_mil %llu\n", uac->p_residue_mil);
+ 
+ 		req->actual = req->length;
++
++		if (in_close) {
++			/* length and cadence kept, silence sent, PCM not consumed */
++			memset(req->buf, 0, req->length);
++			snd_pcm_stream_unlock(substream);
++			goto exit;
++		}
+ 	}
+ 
+ 	hw_ptr = prm->hw_ptr;
+@@ -762,6 +821,7 @@
+ 	uac->p_framesize = params->p_ssize *
+ 			    num_channels(params->p_chmask);
+ 	uac->p_interval = factor / (1 << (ep_desc->bInterval - 1));
++	uac_in_close_start(prm, gadget->speed, uac->p_interval);
+ 	p_pktsize = min_t(unsigned int,
+ 				uac->p_framesize *
+ 					(prm->srate / uac->p_interval),

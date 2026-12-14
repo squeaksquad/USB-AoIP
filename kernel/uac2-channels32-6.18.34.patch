@@ -1,0 +1,57 @@
+--- a/drivers/usb/gadget/function/f_uac2.c
++++ b/drivers/usb/gadget/function/f_uac2.c
+@@ -19,7 +19,7 @@
+ #include "u_uac2.h"
+ 
+ /* UAC2 spec: 4.1 Audio Channel Cluster Descriptor */
+-#define UAC2_CHANNEL_MASK 0x07FFFFFF
++#define UAC2_CHANNEL_MASK 0xFFFFFFFF
+ 
+ /*
+  * The driver implements a simple UAC_2 topology.
+@@ -126,6 +126,22 @@
+ 	STR_CH_14,
+ 	STR_CH_15,
+ 	STR_CH_16,
++	STR_CH_17,
++	STR_CH_18,
++	STR_CH_19,
++	STR_CH_20,
++	STR_CH_21,
++	STR_CH_22,
++	STR_CH_23,
++	STR_CH_24,
++	STR_CH_25,
++	STR_CH_26,
++	STR_CH_27,
++	STR_CH_28,
++	STR_CH_29,
++	STR_CH_30,
++	STR_CH_31,
++	STR_CH_32,
+ 	NUM_STR_DESCRIPTORS,
+ };
+ 
+@@ -1100,6 +1116,22 @@
+ 	strings_fn[STR_CH_14].s = "14";
+ 	strings_fn[STR_CH_15].s = "15";
+ 	strings_fn[STR_CH_16].s = "16";
++	strings_fn[STR_CH_17].s = "17";
++	strings_fn[STR_CH_18].s = "18";
++	strings_fn[STR_CH_19].s = "19";
++	strings_fn[STR_CH_20].s = "20";
++	strings_fn[STR_CH_21].s = "21";
++	strings_fn[STR_CH_22].s = "22";
++	strings_fn[STR_CH_23].s = "23";
++	strings_fn[STR_CH_24].s = "24";
++	strings_fn[STR_CH_25].s = "25";
++	strings_fn[STR_CH_26].s = "26";
++	strings_fn[STR_CH_27].s = "27";
++	strings_fn[STR_CH_28].s = "28";
++	strings_fn[STR_CH_29].s = "29";
++	strings_fn[STR_CH_30].s = "30";
++	strings_fn[STR_CH_31].s = "31";
++	strings_fn[STR_CH_32].s = "32";
+ 
+ 	us = usb_gstrings_attach(cdev, fn_strings, ARRAY_SIZE(strings_fn));
+ 	if (IS_ERR(us))

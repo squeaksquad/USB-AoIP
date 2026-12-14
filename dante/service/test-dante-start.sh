@@ -209,5 +209,53 @@ if [ "${1:-}" = transport ]; then
   tr_run $'USB_CHANNELS=32; reboot\n' "";            expect "USB_CHANNELS: nothing is executed" 2 "USB_CHANNELS must be"
   tr_run $'USB_CHANNELS_96000=32\n' "";              expect "USB_CHANNELS is not per rate" 2 "unknown key USB_CHANNELS_96000"
   tr_run $'USB_CHANNELS=32\n' $'USB_CHANNELS=32\n'; expect "USB_CHANNELS does not belong in owner.conf" 2 "unknown key"
+  # PRIME_ANCHOR, TIE_PITCH, STARVE_FLOOR (2026-12-14): after --usb-channels; none without the keys.
+  # Without them the line is the installed wrapper's (dc0db95a) at every rate.
+  frozen=$here/../../install/dev-unit/wrapper-dc0db95a/usb16x16-dante-start-transport
+  cp "$here/transport-idlephase.conf" "$work/transport.conf"
+  for conf in "" $'RATE=44100\n' $'RATE=88200\n' $'RATE=96000\n'; do
+    run "${conf}METERS=1"$'\n'; mine=$out; w=$wrapper; wrapper=$frozen; run "${conf}METERS=1"$'\n'; wrapper=$w
+    [ "$mine" = "$out" ] || { echo "FAIL: transport-idlephase.conf ${conf:-48}: not dc0db95a's line: $mine"; failures=$((failures + 1)); }
+  done
+  tr_run $'PRIME_ANCHOR=0\nTIE_PITCH=0\n' "";        [ "$out" = "$base" ] || { echo "FAIL: PRIME_ANCHOR=0 TIE_PITCH=0: $out"; failures=$((failures + 1)); }
+  tr_run $'CAPTURE_DRAIN=1\nPRIME_ANCHOR=1\n' "";     [ "$out" = "${base}--capture-drain --prime-anchor " ] || { echo "FAIL: PRIME_ANCHOR=1: $out"; failures=$((failures + 1)); }
+  tr_run $'TIE_PITCH=1\n' "";                         [ "$out" = "${base}--tie-pitch " ] || { echo "FAIL: TIE_PITCH=1: $out"; failures=$((failures + 1)); }
+  tr_run $'STARVE_FLOOR=41\n' "";                     [ "$out" = "${base}--starve-floor 41 " ] || { echo "FAIL: STARVE_FLOOR=41: $out"; failures=$((failures + 1)); }
+  tr_run $'STARVE_FLOOR=32\n' "";                     expect "the smallest starve floor" 0 "--starve-floor 32 "
+  tr_run $'STARVE_FLOOR=1024\n' "";                   expect "the largest starve floor" 0 "--starve-floor 1024 "
+  tr_run $'STARVE_FLOOR=41\nTIE_PITCH=1\nPRIME_ANCHOR=1\nCAPTURE_DRAIN=1\nUSB_CHANNELS=32\n' "METERS=1"$'\n'"DSP_PRESET=$work/dsp/a.dsp"$'\n'"DSP_SHA256=$sha"$'\n'
+  expect "the three after --usb-channels, before the preset" 0 "--capture-drain --meter-file /run/x/meters.txt --usb-channels 32 --prime-anchor --tie-pitch --starve-floor 41 --dsp-preset $work/dsp/a.dsp "
+  tr_run $'PRIME_ANCHOR=1\n' "";                      expect "an anchor without the drain" 2 "PRIME_ANCHOR=1 needs CAPTURE_DRAIN=1"
+  tr_run $'PRIME_ANCHOR=1\nCAPTURE_DRAIN=0\n' "";     expect "an anchor with the drain off" 2 "PRIME_ANCHOR=1 needs CAPTURE_DRAIN=1"
+  tr_run $'PRIME_ANCHOR=1\nCAPTURE_DRAIN=1\nCAPTURE_DRAIN_96000=0\n' ""
+  expect "an anchor without the drain at another rate is refused at 48 too" 2 "at 96000 Hz"
+  tr_run $'PRIME_ANCHOR=1\nCAPTURE_DRAIN_48000=1\n' ""
+  expect "an anchor with the drain at 48 only is refused for 44.1" 2 "at 44100 Hz"
+  tr_run $'PRIME_ANCHOR=1\nCAPTURE_DRAIN=1\nCAPTURE_DRAIN_96000=0\nPRIME_ANCHOR_96000=0\n' $'RATE=96000\n'
+  [ "$out" = "${base}--rate 96000 " ] || { echo "FAIL: anchor and drain both off at 96: $out"; failures=$((failures + 1)); }
+  tr_run $'PRIME_ANCHOR=1\nCAPTURE_DRAIN=1\nPRIME_ANCHOR_96000=\n' $'RATE=96000\n'
+  [ "$out" = "${base}--rate 96000 --capture-drain " ] || { echo "FAIL: an empty PRIME_ANCHOR_96000 turns it off: $out"; failures=$((failures + 1)); }
+  tr_run $'STARVE_FLOOR=41\nSTARVE_FLOOR_96000=\n' $'RATE=96000\n'
+  [ "$out" = "${base}--rate 96000 " ] || { echo "FAIL: an empty STARVE_FLOOR_96000 turns it off: $out"; failures=$((failures + 1)); }
+  tr_run $'STARVE_FLOOR=41\nSTARVE_FLOOR_96000=82\n' $'RATE=96000\n'; expect "a 96 starve floor at 96" 0 "--rate 96000 --starve-floor 82 "
+  tr_run $'PRIME_ANCHOR=yes\n' "";                    expect "bad PRIME_ANCHOR" 2 "PRIME_ANCHOR must be 0 or 1"
+  tr_run $'PRIME_ANCHOR=\n' "";                       expect "an empty PRIME_ANCHOR" 2 "PRIME_ANCHOR must be 0 or 1"
+  tr_run $'TIE_PITCH=2\n' "";                         expect "bad TIE_PITCH" 2 "TIE_PITCH must be 0 or 1"
+  tr_run $'TIE_PITCH=1; reboot\n' "";                 expect "tie pitch: nothing is executed" 2 "TIE_PITCH must be"
+  for v in 0 31 1025 041 -41 41f '' '41; reboot'; do
+    tr_run "STARVE_FLOOR=$v"$'\n' "";                 expect "STARVE_FLOOR=$v refused" 2 "STARVE_FLOOR must be a number of frames from 32 to 1024"
+  done
+  tr_run $'STARVE_FLOOR_96000=31\n' "";               expect "a per-rate starve floor is checked at any rate" 2 "STARVE_FLOOR must be"
+  tr_run $'TIE_PITCH=1\n' $'TIE_PITCH=1\n';           expect "TIE_PITCH does not belong in owner.conf" 2 "unknown key"
+  # transport-usb32.conf (2026-12-14): transport-idlephase.conf's line at every rate, then the four.
+  [ "$(grep -v '^#' "$here/transport-usb32.conf")" = "$(grep -v '^#' "$here/transport-idlephase.conf")"$'\nUSB_CHANNELS=32\nPRIME_ANCHOR=1\nTIE_PITCH=1\nSTARVE_FLOOR=41' ] ||
+    { echo "FAIL: transport-usb32.conf is not transport-idlephase.conf plus the four keys"; failures=$((failures + 1)); }
+  for conf in "" $'RATE=44100\n' $'RATE=88200\n' $'RATE=96000\n'; do
+    cp "$here/transport-idlephase.conf" "$work/transport.conf"; run "${conf}METERS=1"$'\n'; idle=$out
+    cp "$here/transport-usb32.conf" "$work/transport.conf"; run "${conf}METERS=1"$'\n'
+    [ "$code" = 0 ] && [ "$out" = "${idle}--usb-channels 32 --prime-anchor --tie-pitch --starve-floor 41 " ] ||
+      { echo "FAIL: transport-usb32.conf ${conf:-48}: $out"; failures=$((failures + 1)); }
+    case "$out" in *"--capture-drain "*) ;; *) echo "FAIL: transport-usb32.conf ${conf:-48} without --capture-drain: $out"; failures=$((failures + 1)) ;; esac
+  done
 fi
 if [ "$failures" -eq 0 ]; then echo "test-dante-start: all passed"; else echo "test-dante-start: $failures FAILED"; exit 1; fi

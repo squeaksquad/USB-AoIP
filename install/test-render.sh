@@ -84,8 +84,10 @@ pinned() { [ "$(sha "$dev$1" | cut -c1-8)" = "$2" ] || bad "development unit: $1
 # 203c6fa5's, argument for argument (dante/service/test-dante-start.sh transport); that
 # wrapper, dc0db95a, is what the development unit runs (kept as
 # install/dev-unit/wrapper-dc0db95a/). 2026-12-11 adds USB_CHANNELS (--usb-channels 32 for
-# a 32 x 32 gadget); without the key the command line is dc0db95a's.
-pinned /usr/local/libexec/usb16x16-dante/usb16x16-dante-start 0a1046cb
+# a 32 x 32 gadget); without the key the command line is dc0db95a's. 2026-12-14 adds
+# PRIME_ANCHOR, TIE_PITCH and STARVE_FLOOR (install/dev-unit/install-owner-usb32.sh); without
+# them the command line is still dc0db95a's.
+pinned /usr/local/libexec/usb16x16-dante/usb16x16-dante-start 3b4f64f3
 pinned /etc/usb16x16/dante/transport.conf                     6818176f
 pinned /etc/usb16x16/dante/asound-inferno-owner.conf          85a5256f
 pinned /etc/usb16x16/dante/statime.toml                       11b055df

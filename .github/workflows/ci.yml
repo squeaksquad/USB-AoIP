@@ -129,6 +129,10 @@ jobs:
         run: bash install/dev-unit/test-owner-strips.sh
       - name: The development unit's owner-txtalk update (201667ed), against a stand-in root
         run: bash install/dev-unit/test-owner-txtalk.sh
+      - name: The development unit's owner-usb32 update (e30b5639, wrapper keys, transport-usb32.conf), against a stand-in root
+        run: bash install/dev-unit/test-owner-usb32.sh
+      - name: The development unit's 32 x 32 gadget (usb32 modules + gadget), against a stand-in root
+        run: bash install/dev-unit/test-install-usb32-gadget.sh
 
   # The installer's own build step on arm64, as on the Pi: Statime and the
   # patched Inferno plugin at the pinned revisions, the owner, the DSP runner.
