@@ -1,16 +1,22 @@
 # Installing USB-AoIP on a Raspberry Pi 5
 
-From a blank SD card to a device a computer sees as a 16x16 USB audio
-interface and a Dante network sees as a 16x16 device. You edit one config
-file; you do not edit a script.
+From a blank SD card to a device a computer sees as a 32 x 32 USB audio
+interface (16 x 16 with `USB_CHANNELS=16`) and a Dante network sees as a
+16 x 16 device (32 x 32 with `DANTE_RX_CHANNELS` / `DANTE_TX_CHANNELS`). You
+edit one config file; you do not edit a script.
+
+In outline: write the SD card, clone this repository, `sudo install/install.sh
+config`, then `sudo install/install.sh install`, rebooting and running it again
+each time it stops to say so (the kernel, the USB-C port and, at 32, the kernel
+it builds: 2 to 3 hours in all at 32, mostly unattended; under an hour at 16).
 
 Read the README's "What you need" first. In short: a Pi 5 powered by
 something other than its USB-C port, wired Ethernet on a network that
 already has a Dante clock leader, and a second way in (Wi-Fi) for the web
 page and SSH.
 
-> **State of this document, 2026-11-10.** The installer was written and
-> tested off the Pi: every file it installs is checked byte for byte against
+> **State of this document, 2026-11-10 (32 x 32 added 2026-12-14).** The
+> installer was written and tested off the Pi: every file it installs is checked byte for byte against
 > the development unit's, and its build steps and the kernel modules are
 > built on arm64 in CI. It has **not yet been run end to end on a Pi**. The
 > steps marked *(unverified on hardware)* are the ones that could not be
