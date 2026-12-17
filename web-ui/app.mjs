@@ -2377,9 +2377,26 @@ function act(name, v, i) {
     case 'preset-export': download(`${presetSlug(v) || 'preset'}.json`, JSON.stringify(presetStore.cache[v], null, 2)); return;
     case 'preset-remove': removeListed(v); return;
     case 'log-refresh': loadLogs(); return;
-    case 'log-copy': navigator.clipboard?.writeText(logLive[logService] || '').then(() => toast('Log copied.'), () => toast('This browser did not allow copying. Select the text instead.')); return;
+    case 'log-copy': copyText(logLive[logService] || '').then(() => toast('Log copied.'), () => toast('This browser did not allow copying. Select the text instead.')); return;
     default:
   }
+}
+
+// The Clipboard API exists only on secure pages (HTTPS or localhost); on plain
+// HTTP the older execCommand copy from a hidden text area still works.
+function copyText(text) {
+  if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text);
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.position = 'fixed';
+  area.style.opacity = '0';
+  document.body.append(area);
+  area.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch { ok = false; }
+  area.remove();
+  return ok ? Promise.resolve() : Promise.reject(new Error('copy refused'));
 }
 
 document.addEventListener('click', event => {
