@@ -397,6 +397,10 @@ EOF
   fi
 
   # --- the page and its backend
+  for f in discover.py decoder.py rate_control.py; do
+    put_raw 644 "dante/discovery/$f" "/usr/local/bin/dante/discovery/$f"
+  done
+  put_file 644 $w/grid_monitor.py                       /usr/local/bin/grid_monitor.py
   put_file 755 $w/usb16x16-web                          /usr/local/bin/usb16x16-web
   put_file 755 $w/usb16x16-apply                        /usr/local/bin/usb16x16-apply
   put_file 644 $w/usb16x16-web.service $units/usb16x16-web.service \
@@ -528,15 +532,17 @@ cmd_build() {
   as_builder git -C "$build_dir/inferno" reset --quiet --hard "$(pin inferno_rev)"
   as_builder git -C "$build_dir/statime" reset --quiet --hard "$(pin statime_rev)"
 
-  # Its headers, the bridge core and the input strips are the copies kept beside
-  # it, the files the accepted owner (e30b5639, 2026-12-14; 16 or 32 USB channels
-  # by the start wrapper's USB_CHANNELS) was built from: the development line
-  # (dante/owner, dsp-core) may move on without changing what is installed.
-  say "building the owner (the point-of-record source)"
+  # Keep the accepted USB32 snapshot intact. Extend the monitor range on
+  # a private build copy so it agrees with the web and applier validators.
+  say "building the owner (USB32 with the -96 dB monitor floor)"
+  local owner_src
+  owner_src=$(as_builder mktemp -d "$build_dir/owner.XXXXXXXX")
+  as_builder cp -R "$repo/dante/owner/point-of-record/." "$owner_src/"
+  as_builder patch -s -p1 -F 0 -d "$owner_src" < "$repo/dante/owner/monitor-level96.patch"
   as_builder g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror \
-    -I "$repo/dante/owner/point-of-record" -o "$out/usb16x16-dante-owner" \
-    "$repo/dante/owner/point-of-record/main.cpp" "$repo/dante/owner/point-of-record/bridge_core.cpp" \
-    "$repo/dante/owner/point-of-record/input_strip.cpp" -lasound -lpthread
+    -I "$owner_src" -o "$out/usb16x16-dante-owner" \
+    "$owner_src/main.cpp" "$owner_src/bridge_core.cpp" "$owner_src/input_strip.cpp" -lasound -lpthread
+  as_builder rm -rf "$owner_src"
 
   say "building the DSP runner"
   as_builder cmake -S "$repo/dsp-core" -B "$build_dir/dsp-core" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF >/dev/null

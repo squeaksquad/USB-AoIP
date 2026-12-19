@@ -114,8 +114,10 @@ export function clockTimestampsPanel(S) {
 
 export function systemView(S) {
   return `${devicePanel(S)}
+    ${S.connected && S.dante ? '<section class="panel" id="discovery-panel" aria-label="Dante network"><div class="row-head"><strong class="title">Dante network</strong><button type="button">Scan network</button></div><div role="status" class="muted">Check device sample rates and the PTP leader’s word clock. A scan takes four seconds and leaves audio settings unchanged.</div><div class="rate-control"></div></section>' : ''}
     <section class="panel" aria-label="Display"><div class="row-head split"><div><strong class="title">Display</strong> <span class="muted">Larger controls suit a tablet or touch screen; the page gets taller. This is remembered in this browser only.</span></div>
       <button type="button" class="toggle" data-act="big-toggle" ${pressed(S.big)}>${S.big ? 'Larger controls: on' : 'Larger controls: off'}</button></div></section>
+    ${S.connected ? '<section class="panel" id="grid-panel" aria-label="Grid VSN1R">Loading Grid settings…</section>' : ''}
     ${safetyPanel(S)}
     ${clockTimestampsPanel(S)}
     ${actionsPanel(S)}
@@ -128,4 +130,182 @@ export function systemView(S) {
         <button type="button" data-act="log-copy" ${disabledAttr(!S.logText)}>Copy</button></div></div>
       <div class="log-view" tabindex="0" role="region" aria-label="Service log"><pre id="log-output">${esc(S.logShown)}</pre></div>
       <p class="muted" id="log-count" role="status">${esc(S.logCount)}</p></section>`;
+}
+
+export async function loadGrid(panel) {
+  if (!panel) return;
+  try {
+    const [settings, monitor] = await Promise.all(['/api/grid', '/api/monitor'].map(async path => {
+      const response = await fetch(path, {cache: 'no-store'});
+      if (!response.ok) throw new Error('Grid settings unavailable');
+      return response.json();
+    }));
+    const sources = monitor.topology?.sources || [];
+    const outputs = (monitor.topology?.sets || []).filter(row => row.kind === 'speakers');
+    const keys = (group, rows, count, title) => {
+      const values = settings[group];
+      const choices = new Map(rows.map(row => [row.id, row.label || row.id]));
+      for (const id of values) if (id && !choices.has(id)) choices.set(id, id + ' (unavailable)');
+      return `<div class="toolbar">${Array.from({length: count}, (_, i) => {
+        const selected = values.length ? values[i] : rows[i]?.id;
+        return `<label class="inline">${title} ${i+1} <select name="${group}"><option value="">Unused</option>
+          ${[...choices].map(([id, label]) => `<option value="${esc(id)}" ${selected === id ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select></label>`;
+      }).join('')}</div>`;
+    };
+    panel.innerHTML = `<div class="row-head"><strong class="title">Grid VSN1R</strong>
+      <label><input type="checkbox" name="enabled" ${settings.enabled ? 'checked' : ''}> Enable USB MIDI control</label></div>
+      <p class="muted">Top row selects a source. Bottom row selects speakers. The last key toggles dim. Press the knob to mute.</p>
+      ${keys('sources', sources, 4, 'Source')}${keys('outputs', outputs, 3, 'Output')}
+      <div class="toolbar"><button type="button" name="save">Save assignments</button>
+      <button type="button" name="auto">Use preset order</button><span role="status">${settings.sources.length ? 'Custom assignments' : 'Using preset order'}</span></div>`;
+    panel.onclick = async event => {
+      const action = event.target.name;
+      if (!['save', 'auto'].includes(action)) return;
+      const read = name => action === 'auto' ? [] : [...panel.querySelectorAll('select[name=' + name + ']')].map(s => s.value || null);
+      const body = {enabled: panel.querySelector('[name=enabled]').checked, sources: read('sources'), outputs: read('outputs')};
+      const status = panel.querySelector('[role=status]');
+      try {
+        const response = await fetch('/api/grid', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-USB-AoIP': '1'}, body: JSON.stringify(body)});
+        if (!response.ok) throw new Error((await response.json()).error || 'Could not save assignments');
+        if (action === 'auto') await loadGrid(panel);
+        else status.textContent = 'Assignments saved';
+      } catch (err) { status.textContent = err.message; }
+    };
+  } catch (err) { panel.textContent = err.message; }
+}
+
+// Operator-triggered snapshot. Health refreshes must never initiate scans.
+export function discoveryResults(scan) {
+  const when = new Date(scan.scannedAt).toLocaleTimeString();
+  const count = scan.devices.length;
+  if (!count) return `<p class="muted">No Dante heartbeats detected at ${esc(when)}. Check the audio network connection and scan again.</p>`;
+  const summary = {agree: 'Sample rates match', mixed: 'Sample rates differ', unknown: 'Rate comparison unavailable'}[scan.rateAgreement];
+  const rows = scan.devices.map(device => {
+    const leader = scan.leader === device.id;
+    const rate = device.rate ? esc(device.rate / 1000) + ' kHz' : 'Rate unknown';
+    const lock = device.clock?.locked;
+    const clock = lock === true ? 'Word clock locked' : lock === false ? 'Word clock unlocked' :
+      leader ? ({failed: 'Clock request failed', 'no-match': 'Clock request skipped'}[scan.clockQuery] || 'Word clock unknown') : '';
+    return `<div><dt><strong>${esc(device.name || device.id)}</strong>
+      ${device.local ? '<span class="tag">This Pi</span>' : ''}${leader ? '<span class="tag on">PTP leader</span>' : ''}
+      <br>${esc(device.ip)}</dt><dd><strong>${rate}</strong>
+      ${clock ? `<br><span class="${lock === false ? 'warn-text' : 'muted'}">${clock}</span>` : ''}</dd></div>`;
+  }).join('');
+  const missing = !scan.leader || !scan.devices.some(d => d.id === scan.leader);
+  return `<p class="${scan.rateAgreement === 'mixed' ? 'warn-text' : 'muted'}">${count} device${count === 1 ? '' : 's'} · ${summary} · Scanned at ${esc(when)}</p>
+    <dl class="facts">${rows}</dl>${missing ? '<p class="muted">No PTP leader matched this scan.</p>' : ''}`;
+}
+
+export const PREVIEW_RATES = [44100, 48000, 88200, 96000];
+const syncSuccess = result => ['verified', 'unchanged'].includes(result.status);
+const khz = rate => rate ? `${rate / 1000} kHz` : 'Rate unknown';
+
+/** Pure: what a rate sync would do. The Pi's own rate (the Mac's, over USB)
+ *  is the real target; `preview` is a hypothetical rate that is never sent. */
+export function ratePlan(scan, preview = null) {
+  const rc = scan.rateControl || {enabled: false, follow: false, managed: [], reason: ''};
+  const managedIds = new Set(rc.managed || []);
+  const previewAll = !rc.enabled && !managedIds.size;
+  const local = scan.devices.find(d => d.local);
+  const actual = local?.rate || null;
+  const target = preview || actual;
+  const rows = [...scan.devices]
+    .sort((a, b) => (b.id === scan.leader) - (a.id === scan.leader))
+    .map(device => {
+      const managed = !device.local && managedIds.has(device.id);
+      const matches = !!target && device.rate === target;
+      const action = device.local ? 'source' : !managed && !previewAll ? 'excluded' : matches ? 'matches' : 'change';
+      return {device, leader: device.id === scan.leader, managed, action};
+    });
+  const devices = (rc.managed || []).filter(id => id !== local?.id);
+  return {rc, actual, target, preview: !!preview, rows, devices,
+    changes: rows.filter(r => r.action === 'change').length,
+    canSync: !!rc.enabled && PREVIEW_RATES.includes(actual) && !!scan.leader &&
+      devices[0] === scan.leader && devices.length === managedIds.size &&
+      scan.devices.filter(d => d.local).length === 1 &&
+      devices.every(id => scan.devices.filter(d => d.id === id && PREVIEW_RATES.includes(d.rate)).length === 1)};
+}
+
+export function rateControlPanel(scan, ui = {}) {
+  const plan = ratePlan(scan, ui.preview);
+  const {rc} = plan;
+  const label = {source: 'Rate source', matches: 'Already matching', change: `Changes to ${khz(plan.target)}`, excluded: 'Excluded, not managed'};
+  const result = id => ui.results?.find(r => r.id === id);
+  const rows = plan.rows.map(({device, leader, managed, action}) => {
+    const res = result(device.id);
+    return `<div><dt><strong>${esc(device.name || device.id)}</strong>
+      ${leader ? '<span class="tag on">Leader</span>' : '<span class="tag">Follower</span>'}${device.local ? '<span class="tag">This Pi</span>' : managed ? '<span class="tag">Managed</span>' : ''}</dt>
+      <dd>${khz(device.rate)} · <span class="${action === 'change' ? '' : 'muted'}">${label[action]}</span>
+      ${res ? `<br><span class="${syncSuccess(res) ? 'muted' : 'warn-text'}">Sync: ${esc(res.status)}${res.rate ? ', ' + esc(khz(res.rate)) : ''}</span>` : ''}</dd></div>`;
+  }).join('');
+  const choices = `<option value="">Pi’s rate${plan.actual ? ' (' + khz(plan.actual) + ')' : ''}</option>` +
+    PREVIEW_RATES.map(r => `<option value="${r}" ${ui.preview === r ? 'selected' : ''}>${khz(r)}</option>`).join('');
+  const state = rc.enabled
+    ? `<p class="muted">The Pi follows the Mac over USB. Follow: ${rc.follow ? 'on' : 'off'} (set on the device).</p>`
+    : `<p class="warn-text">Rate control is off${rc.reason ? '. ' + esc(rc.reason) : ''}${!rc.managed?.length ? ' The preview includes all remote devices.' : ''}</p>`;
+  let action = '';
+  if (plan.preview) action = '<p class="muted">Preview only. A hypothetical rate is never sent.</p>';
+  else if (rc.enabled && !plan.canSync) action = `<p class="muted">${plan.actual ? 'Check the configured leader and managed devices, then scan again.' : 'Scan again to check the Pi’s rate.'}</p>`;
+  else if (rc.enabled && ui.confirming) action = `<div class="inline-panel"><span>Set ${plan.devices.length} managed device${plan.devices.length === 1 ? '' : 's'} to ${khz(plan.actual)}? Audio may stop. Switching rate bands can change channel counts and routing.</span>
+      <div class="toolbar"><button type="button" data-rate="confirm" ${ui.busy ? 'disabled' : ''}>Sync to ${khz(plan.actual)}</button><button type="button" data-rate="cancel" ${ui.busy ? 'disabled' : ''}>Cancel</button></div></div>`;
+  else if (rc.enabled) action = `<div class="toolbar"><button type="button" data-rate="sync">Sync now…</button><span class="muted">${plan.changes ? plan.changes + ' to change' : 'All managed devices match'}</span></div>`;
+  const message = ui.message ? `<p class="${ui.error ? 'warn-text' : 'muted'}" role="status">${esc(ui.message)}</p>` : '';
+  return `<div class="row-head"><strong class="title">Rate control</strong><label class="inline">Preview <select data-rate="preview" ${ui.busy ? 'disabled' : ''}>${choices}</select></label></div>
+    ${state}<dl class="facts">${rows}</dl>${action}${message}`;
+}
+
+export function bindDiscovery(panel) {
+  if (!panel) return;
+  const button = panel.querySelector('.row-head button');
+  const output = panel.querySelector('[role=status]');
+  const rateBox = panel.querySelector('.rate-control');
+  let scan = null, ui = {};
+  const draw = () => { rateBox.innerHTML = scan ? rateControlPanel(scan, ui) : ''; };
+  rateBox.onchange = event => {
+    if (event.target.dataset.rate !== 'preview') return;
+    ui = {preview: Number(event.target.value) || null};
+    draw();
+  };
+  rateBox.onclick = async event => {
+    const act = event.target.dataset?.rate;
+    if (act === 'sync') { ui = {...ui, confirming: true, message: '', results: null}; draw(); }
+    else if (act === 'cancel') { ui = {...ui, confirming: false}; draw(); }
+    else if (act === 'confirm') {
+      const plan = ratePlan(scan);  // never the preview: only the Pi's actual rate is sent
+      if (!plan.canSync || ui.preview || !ui.confirming || ui.busy) return;
+      button.disabled = true;
+      ui = {...ui, busy: true, message: `Setting managed devices to ${khz(plan.actual)}…`, error: false};
+      draw();
+      try {
+        const response = await fetch('/api/dante/sync', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-USB-AoIP': '1'},
+          body: JSON.stringify({rate: plan.actual, leader: scan.leader, devices: plan.devices})});
+        const data = await response.json().catch(() => ({}));
+        const results = Array.isArray(data.results) ? data.results : null;
+        const failed = (results || []).filter(r => !syncSuccess(r)).length;
+        const ok = response.ok && data.ok;
+        ui = {results, error: !ok || failed > 0, message: ok && !failed ? 'Rates verified. Scan again to refresh the snapshot.'
+          : (data.error || (failed ? `${failed} device${failed === 1 ? '' : 's'} did not change.` : 'Sync failed')) + (results?.length ? ' Results are shown per device.' : '')};
+      } catch (error) {
+        ui = {error: true, message: error.message};
+      }
+      button.disabled = false;
+      draw();
+    }
+  };
+  button.onclick = async () => {
+    button.disabled = true;
+    scan = null; ui = {}; draw();
+    output.textContent = 'Listening for Dante devices and checking the leader’s clock…';
+    try {
+      const response = await fetch('/api/dante/discover', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-USB-AoIP': '1'}, body: '{}'});
+      const data = await response.json();
+      if (!response.ok || !data.ok) throw new Error(data.error || 'Network scan failed');
+      output.innerHTML = discoveryResults(data);
+      if (data.devices.length) { scan = data; draw(); }
+    } catch (error) {
+      output.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  };
 }

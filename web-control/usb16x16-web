@@ -90,7 +90,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse, parse_qs
 
-VERSION = "1.17.1"
+VERSION = "1.21.0"
 
 RUN_DIR = Path(os.environ.get("USB16X16_RUN_DIR", "/run/usb16x16"))
 DAEMON_API = os.environ.get("USB16X16_DAEMON_API", "http://127.0.0.1:8080")
@@ -2979,7 +2979,7 @@ _FOLD = r"[a-z0-9.]{1,16}"
 _TEXT = r'[ !#-\[\]-~]'                    # printable ASCII without " and \
 _FLAGS = r"[01](?:,[01]){15}"
 MONITOR_NOTE = re.compile(_TEXT + r"{0,64}")
-MONITOR_LEVEL = (-60.0, 0.0)
+MONITOR_LEVEL = (-96.0, 0.0)
 MONITOR_TRIM = (-12.0, 12.0)
 MONITOR_DIM = (-40.0, 0.0)
 MONITOR_MAX = (-30.0, 0.0)
@@ -4384,6 +4384,115 @@ adds a login called NAME, or changes its password. It asks for the password twic
 """
 
 
+def grid_settings(body):
+    if not isinstance(body, dict) or set(body) != {"enabled", "sources", "outputs"} or type(body["enabled"]) is not bool:
+        raise ValueError("Expected enabled, sources and outputs")
+    for key, count in (("sources", 4), ("outputs", 3)):
+        values = body[key]
+        if (not isinstance(values, list) or len(values) not in (0, count)
+                or any(v is not None and (not isinstance(v, str) or not MONITOR_SET_ID.fullmatch(v)) for v in values)):
+            raise ValueError(f"Expected automatic order or {count} {key} slots")
+        used = [v for v in values if v]
+        if len(set(used)) != len(used):
+            raise ValueError("Assign each item to only one button")
+    return body
+
+
+def read_grid(monitor):
+    try:
+        return grid_settings(json.loads(read_monitor_file(monitor.keep_path.with_name("grid.json"), 1024)))
+    except (OSError, ValueError):
+        return {"enabled": False, "sources": [], "outputs": []}
+
+
+def grid_worker(stop, monitor, collector):
+    import grid_monitor
+
+    def snapshot():
+        status, _ = monitor_available(collector.snapshot())
+        if status is None:
+            return None
+        return grid_monitor.Surface(monitor_effective(status), monitor_topology(status), read_grid(monitor))
+
+    def apply(body):
+        status, _ = monitor_available(collector.snapshot())
+        if status is None or not read_grid(monitor)["enabled"]:
+            return
+        patch = monitor_patch(body, status)
+        limits = read_monitor_limits()
+        monitor.change(patch, status, limits["maxDb"], limits["srcMaxDb"])
+
+    grid_monitor.run(stop, snapshot, apply, lambda: read_grid(monitor)["enabled"])
+
+
+_discovery_lock = threading.Lock()
+
+
+def discovery_modules():
+    # The installed package sits beside this executable. In the source tree
+    # dante/ is a sibling of web-control/.
+    root = Path(__file__).resolve().parent
+    if root.name == "web-control" and str(root.parent) not in sys.path:
+        sys.path.append(str(root.parent))
+    from dante.discovery.discover import discover
+    from dante.discovery import rate_control
+    return discover, rate_control
+
+
+def scan_dante():
+    discover, _ = discovery_modules()
+    return discover(AOIP_INTERFACE, 4, passive=False, web=globals())
+
+
+def sync_dante(body, collector):
+    _, control = discovery_modules()
+    config = control.policy(os.environ)
+    control.validate_request(config, body)
+
+    def ready():
+        state = apply_state()
+        snapshot = collector.snapshot()
+        port = read_port_state(CLOCK_STATE_FILE)
+        if (state["pending"] or state["inFlight"] or not snapshot.get("mode", {}).get("running")
+                or snapshot.get("profile", {}).get("rate") != body["rate"]):
+            raise ValueError("The endpoint rate changed or the endpoint is not ready")
+        if (not port or port[0] != "Slave" or port[1][:16] != body["leader"]
+                or snapshot.get("clock", {}).get("state") != "locked"):
+            raise ValueError("The Pi is not following the configured PTP leader")
+
+    def send(source, target, rate):
+        control.send_rate(AOIP_INTERFACE, source, target, rate)
+
+    return control.synchronize(config, body, scan_dante, send, ready)
+
+
+def follow_usb(stop, collector, config, previous):
+    """Consume a new successful USB rate receipt once, never on startup."""
+    _, control = discovery_modules()
+    while not stop.wait(1):
+        current = apply_state()["current"] or {}
+        ident = current.get("id")
+        rate = control.usb_event(current)
+        if not ident or ident == previous or rate is None:
+            continue
+        finished = parse_iso(current.get("finishedAt"))
+        if not finished or not 0 <= time.time() - finished <= 30:
+            previous = ident
+            continue
+        if not _discovery_lock.acquire(blocking=False):
+            continue
+        previous = ident
+        try:
+            devices = config["managed"]
+            result = sync_dante({"devices": devices, "leader": devices[0], "rate": rate}, collector)
+            print(f"Dante USB follow {rate}: {result}", file=sys.stderr, flush=True)
+        except (OSError, ValueError, ImportError) as error:
+            print(f"Dante USB follow stopped: {error}", file=sys.stderr, flush=True)
+        finally:
+            _discovery_lock.release()
+
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = f"usb16x16-web/{VERSION}"
     protocol_version = "HTTP/1.1"
@@ -4664,6 +4773,8 @@ class Handler(BaseHTTPRequestHandler):
         elif route == "/api/health":
             # The shared snapshot is not touched: the access block is this request's.
             self.send_json_bytes(self.collector.snapshot_json(self.role, self.open_monitor))
+        elif route == "/api/grid" and self.monitor:
+            self.send_json({"ok": True, **read_grid(self.monitor)})
         elif route == "/api/meters":
             # Fresh on every request, parsed once per file version: the page
             # polls this at up to 10 Hz and the file is two kilobytes on tmpfs.
@@ -4752,6 +4863,53 @@ class Handler(BaseHTTPRequestHandler):
             return
         if route == "/api/monitor":
             self.api_monitor_post()
+        elif route == "/api/dante/sync":
+            body = self.small_body()
+            if body is None:
+                return
+            if stack() != "dante" or os.environ.get("USB_AOIP_DANTE_CLOCK") != "dante":
+                self.send_error_json(HTTPStatus.FORBIDDEN, "Network rate control is disabled")
+            elif not _discovery_lock.acquire(blocking=False):
+                self.send_error_json(HTTPStatus.CONFLICT, "A network scan or sync is already running")
+            else:
+                try:
+                    result = sync_dante(body, self.collector)
+                    self.send_json(result, 200 if result["ok"] else 409)
+                except ValueError as error:
+                    self.send_error_json(HTTPStatus.CONFLICT, str(error))
+                except (OSError, ImportError) as error:
+                    self.send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, str(error))
+                finally:
+                    _discovery_lock.release()
+        elif route == "/api/dante/discover":
+            body = self.small_body()
+            if body is None:
+                return
+            if body:
+                self.send_error_json(HTTPStatus.BAD_REQUEST, "Discovery takes no parameters")
+            elif stack() != "dante":
+                self.send_error_json(HTTPStatus.CONFLICT, "Dante is not active")
+            elif not _discovery_lock.acquire(blocking=False):
+                self.send_error_json(HTTPStatus.CONFLICT, "A network scan is already running")
+            else:
+                try:
+                    result = scan_dante()
+                    result["rateControl"] = discovery_modules()[1].policy(os.environ)
+                except (ImportError, OSError, ValueError) as error:
+                    self.send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, f"Discovery unavailable: {error}")
+                else:
+                    self.send_json({"ok": True, "scannedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **result})
+                finally:
+                    _discovery_lock.release()
+        elif route == "/api/grid" and self.monitor:
+            try:
+                config = grid_settings(self.read_body(limit=1024))
+                write_monitor_file(self.monitor.keep_path.with_name("grid.json"), json.dumps(config).encode("ascii"))
+                self.send_json({"ok": True})
+            except ValueError as error:
+                self.send_error_json(HTTPStatus.BAD_REQUEST, str(error))
+            except OSError as error:
+                self.send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, str(error))
         elif route == "/api/apply/profile":
             self.api_apply_profile()
         elif route == "/api/apply/preset":
@@ -5765,6 +5923,15 @@ def main() -> int:
     threading.Thread(target=monitor.run, args=(monitor_stop, 0.5, lambda: monitor_available(collector.snapshot())[0]),
                      name="monitor", daemon=True).start()
 
+    grid = threading.Thread(target=grid_worker, args=(monitor_stop, monitor, collector), name="grid", daemon=True)
+    grid.start()
+    if stack() == "dante" and os.environ.get("USB_AOIP_DANTE_FOLLOW_USB") == "1":
+        config = discovery_modules()[1].policy(os.environ)
+        if config["follow"]:
+            previous = (apply_state()["current"] or {}).get("id")
+            threading.Thread(target=follow_usb, args=(monitor_stop, collector, config, previous),
+                             name="dante-follow", daemon=True).start()
+
     # systemd stops the service with SIGTERM: leave through the finally below,
     # so an unwritten monitor change reaches the remembered copy.
     def terminate(signum, frame):
@@ -5787,6 +5954,7 @@ def main() -> int:
     finally:
         collector.stop()
         monitor_stop.set()
+        grid.join(timeout=1)
         monitor.flush()
         server.server_close()
     return 0

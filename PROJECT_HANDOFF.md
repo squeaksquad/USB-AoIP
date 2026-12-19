@@ -19784,3 +19784,46 @@ After the reboot, from the Mac at 32 frames: noise probe `web1171-actions-noise-
 **FOUND and DONE 2026-12-15: the host name is now `aoip`; `usb-aoip` clashed with the Dante name.** Inferno's own mDNS responder publishes the Dante device `USB-AoIP` as host `USB-AoIP.local` -> 169.254.92.97, and its announcements reach the Wi-Fi/home LAN too (the Mac's `dns-sd -G v4v6` showed fresh TTL-120 answers on en0 and en13, not only on the Dante port en7). mDNS names are case-insensitive, so `usb-aoip.local` resolved to the Dante address, where the page does not listen; flushing the Mac's cache did not help. Renamed the same way as before (`hostnamectl set-hostname aoip`, `/etc/hosts` `127.0.1.1 aoip aoip`, `hostname: aoip` in `/boot/firmware/user-data`; `user-data.pre-usb-aoip-name` still holds the original `audio-dev`), avahi restarted. Checked from the Mac: `aoip.local` -> 192.168.1.201, `http://aoip.local/` and `:8088` both 200. Rule: the host name must never equal the Dante device name.
 
 **DECIDED 2026-12-16: the page stays on HTTP for now; HTTPS deferred.** What HTTPS would buy: the operator's Basic-auth password (sent with every request, and the new password on a password change) would no longer cross Wi-Fi in the clear, and the System tab's "Copy log" (`navigator.clipboard`, secure contexts only) would work. Open-monitor guests send no password, so they gain only integrity. Options if taken up: self-signed (`WEB_TLS=self-signed`, a warning on every device), an own CA such as mkcert installed on the operator's devices (no warnings there), or a public certificate on a domain the operator runs (`provided`). Either way the port-80 redirect moves to 443. Small bug noted, not fixed: on HTTP the Copy log button does nothing instead of showing its "did not allow copying" toast, because `web-ui/app.mjs` skips the call when `navigator.clipboard` is absent.
+
+## 2026-12-19 — Grid monitoring, Dante discovery and rate preview
+
+**Installed on audio-dev.** The Pi reproduced the accepted e30b5639 owner
+byte for byte, then built and installed 3fc13d28 with the monitor range
+change. Web 1.21.0, applier 1.18.0 and the Grid adapter share the −96 dB
+floor. The installer patches a build copy of the frozen owner. See
+[the installation checks](docs/install/TO-VERIFY.md) and
+[monitor range and downgrade notes](web-control/README.md#monitor-level-range-web-1210-applier-1180).
+Startup passed without retries. The old four-rate acceptance applies to
+the earlier USB32 baseline. The new floor was tested offline. No live sweep
+to −96 dB or full four-rate battery was run on this build.
+
+**Grid.** The unchanged VSN1R MIO profile worked over Pi USB-A. Confirmed
+LCD and LED feedback, knob gain, mute and DIM. The web worker reconnected
+after restart. Settings are under System → Grid VSN1R. The running preset
+has one speaker set. The UI and protocol are described in
+[web control](web-control/README.md).
+
+**Clock and rates.** The final reported setup was Ferrofish clock source
+Dante, Sync to External unchecked, ULN-2 following MADI. The Pi followed
+FF-PULSE-16-DX at 48 kHz. The operator heard no clicking during playback.
+A preceding clock-loop explanation remains a hypothesis. The 10:38:33 EST
+sample showed no Dante loss, resyncs or network ring errors. USB return
+overflow rose to 28 frames in a minute containing two playback restarts
+and stayed at 28 through the next continuous minute. Recheck across opens.
+
+**Discovery and sync.** The Pi and Mac agreed on three devices at 48 kHz.
+The Pi read the Ferrofish clock status independently. The hardware rate
+sender and USB receipt worker are off. Only simulated changes were tested.
+Preview is local to the browser. Do not run two automatic controllers.
+See [rate control](web-control/README.md#dante-rate-control-web-1200).
+
+**Open routing issue.** The user heard a buzz on Dante Stereo. Computer
+was selected at the last check. Dante Stereo takes Pi RX 1–2. The Pi's
+saved subscriptions point to Ferrofish Outputs 17–18. Live discovery
+confirmed Ferrofish Inputs 17–18 subscribe to Pi TX 1–2, but netaudio
+could not parse the Pi's receive inventory. Stereo send and return peak
+levels tracked closely during music (correlations 0.987 and 0.991).
+This suggests a possible loop through the far end. Verify the internal
+Ferrofish and MADI routing before selecting that return. No routing was
+changed. Consider an independent source on an unused pair, preserving
+the existing loopback test paths.

@@ -161,13 +161,15 @@ stack, never run on a Pi.
     the point of record before, gave `22f73f2fdc99cc5f0efe3fe6d8e03a19c0e0bb1c65c58376b79460eea74add67`
     the same way, in a Debian trixie aarch64 container and on `audio-dev`.)
 
-24. The owner the installer builds since 2026-12-14 is e30b5639's
-    (`dante/owner/point-of-record/`, main.cpp cecc4a31, the files of
-    `install/dev-unit/owner-usb32-src/`). Built with the installer's line in a
-    Debian trixie aarch64 container (GCC 14.2.0-19) it gave
-    `e30b5639085a276d29f3086791ee8acbaee3554683fbd57f8de7ca3e600d2563` byte
-    for byte; not yet built that way on `audio-dev` (its own build by
-    `install/dev-unit/build-owner-usb32.sh` reproduced e30b5639).
+24. On 2026-12-19 the Pi reproduced the accepted USB32 owner e30b5639
+    from `dante/owner/point-of-record/` before the monitor range change.
+    The installer now applies `dante/owner/monitor-level96.patch` to a
+    build copy. Verify a clean installer build against the manually built
+    and installed Pi binary
+    `3fc13d282c00af30dcb35288cc8335b6afd19fb099544d5b4362177bb7834d49`.
+    Verify web 1.21.0 and applier 1.18.0 together with that owner. Check
+    the floor, saved levels, Grid access and operator-only discovery.
+    Keep remote rate writes disabled during these checks.
     201667ed's sources are frozen in `install/dev-unit/owner-txtalk-src/`.
 
 ## USB 32 x 32 (`USB_CHANNELS=32`, 2026-12-14, nothing of it run on a Pi)

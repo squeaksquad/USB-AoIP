@@ -26,6 +26,9 @@ while read -r want path; do
   [ -n "$want" ] || continue
   [ "$(sha "$repo/$path")" = "$want" ] || bad "pin: $path is not ${want:0:8}"
 done < "$repo/install/pins.sha256"
+cp "$repo/dante/owner/point-of-record/monitor_ctl.hpp" "$tmp/monitor_ctl.hpp"
+patch -s -p1 -F 0 -d "$tmp" < "$repo/dante/owner/monitor-level96.patch" &&
+  cmp -s "$tmp/monitor_ctl.hpp" "$repo/dante/owner/monitor_ctl.hpp" || bad "monitor floor patch differs from the tested header"
 while read -r name value; do
   case "$name" in ''|'#'*|*_url|rust_toolchain|kernel_*) continue ;; esac
   grep -q "$value" "$repo/dante/SOURCES.lock" || bad "sources.pins: $name $value is not in dante/SOURCES.lock"
@@ -80,6 +83,10 @@ same /usr/local/sbin/setup-usb-aoip                     gadget/setup-usb-aoip
 same /usr/local/sbin/usb16x16-stall-tuning              gadget/stall-tuning.sh
 same $u/usb16x16-governor.service                       gadget/usb16x16-governor.service
 same $u/usb16x16-wlan-keepalive.service                 gadget/usb16x16-wlan-keepalive.service
+same /usr/local/bin/dante/discovery/discover.py dante/discovery/discover.py
+same /usr/local/bin/dante/discovery/rate_control.py dante/discovery/rate_control.py
+same /usr/local/bin/dante/discovery/decoder.py dante/discovery/decoder.py
+same /usr/local/bin/grid_monitor.py                      web-control/grid_monitor.py
 same /usr/local/bin/usb16x16-web                        web-control/usb16x16-web
 same /usr/local/bin/usb16x16-apply                      web-control/usb16x16-apply
 same $u/usb16x16-web.service                            web-control/usb16x16-web.service

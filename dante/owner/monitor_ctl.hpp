@@ -550,7 +550,7 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
             scan.lit("set id=");
             scan.ident(set.id);
             scan.lit(" level_db=");
-            scan.db(set.level, -600, 0);
+            scan.db(set.level, -960, 0);
             scan.lit(" trim_db=");
             scan.db(set.trim, -120, 120);
             scan.lit(" dim=");
@@ -725,8 +725,8 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
         {
             detail::Scan scan(lines[3 + extra]);
             scan.lit("start_db=");
-            scan.db(limits.start_db, -600, 0);
-            if (!scan.done()) return reason = detail::line_reason(3 + extra, "start_db (-60.0 to 0.0)"), std::nullopt;
+            scan.db(limits.start_db, -960, 0);
+            if (!scan.done()) return reason = detail::line_reason(3 + extra, "start_db (-96.0 to 0.0)"), std::nullopt;
         }
         {
             detail::Scan scan(lines[4 + extra]);
@@ -740,7 +740,7 @@ inline void append_flags(std::string& out, const std::array<bool, kChannels>& fl
             scan.lit("ref id=");
             scan.ident(ref.id);
             scan.lit(" level_db=");
-            scan.db(ref.level, -600, 0);
+            scan.db(ref.level, -960, 0);
             scan.lit(" note=");
             scan.quoted(kNoteMax, ref.note);
             if (!scan.done()) return reason = detail::line_reason(at, "ref"), std::nullopt;
@@ -923,7 +923,7 @@ inline void append_db_or_inf(std::string& out, const std::optional<Tenths>& valu
             scan.lit(" kind=");
             scan.choice({"speakers", "headphones"}, kind);
             scan.lit(" level_db=");
-            scan.db(set.level, -600, 0);
+            scan.db(set.level, -960, 0);
             scan.lit(" trim_db=");
             scan.db(set.trim, -120, 120);
             scan.lit(" dim=");

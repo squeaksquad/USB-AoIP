@@ -34,7 +34,14 @@ flows.
   in Dante Controller and the host follows.
 - Optional DSP on the way out to the network: parametric EQ, crossovers, bass
   management, delay, gain, headphone buses, with changes heard live.
-- A web page on the Pi for health, meters, presets and the DSP.
+- The [web controls](web-control/README.md) include health, meters, presets,
+  DSP and Control Room monitoring down to −96 dB. An optional Intech Grid
+  VSN1R on USB-A controls the active speakers with the MIO monitor profile.
+- **System → Dante network → Scan network** shows device rates, the PTP
+  leader and available word-clock status. Preview other rates in the browser.
+  Changing other devices is disabled by default. The optional hardware sync
+  path has been tested in simulation only. See [discovery](dante/discovery/README.md)
+  and [rate control](web-control/README.md#dante-rate-control-web-1200).
 
 Measured digital round trip, host → Pi → network → a loopback on a far
 device → Pi → host, at a 32-frame CoreAudio buffer, and the same at every

@@ -34,6 +34,8 @@ jobs:
           python-version: '3.13'
       - name: web-control
         run: python3 -m unittest discover -v -s web-control -p 'test_*.py'
+      - name: Dante discovery and simulated rate control
+        run: python3 -m unittest discover -v -s dante/discovery -p 'test_*.py'
       - name: dante (soak reference; compiles the reference exporter)
         run: python3 -m unittest discover -v -s dante -t dante -p 'test_soak_reference.py'
       - name: tools/diag

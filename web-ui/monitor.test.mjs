@@ -31,12 +31,13 @@ function bodyTwoSets() {
       solo: ZEROS, outMute: ZEROS}};
 }
 
-test('levels: 0.5 dB steps, -60 to the limit; trims -12 to +12; words with a typographic minus', () => {
+test('levels: 0.5 dB steps, -96 to the limit; trims -12 to +12; words with a typographic minus', () => {
   assert.equal(clampLevel(-18.3), -18.5);
   assert.equal(clampLevel(-18.2), -18);
   assert.equal(clampLevel(3), 0);
   assert.equal(clampLevel(-3, -6), -6);
-  assert.equal(clampLevel(-80), -60);
+  assert.equal(clampLevel(-80), -80);
+  assert.equal(clampLevel(-100), -96);
   assert.equal(clampTrim(13), 12);
   assert.equal(clampTrim(-12.3), -12);
   assert.ok(Object.is(roundHalf(-0.1), 0), 'never -0');
@@ -220,19 +221,19 @@ test('the LED ring: 31 lights, the blocked part above the limit, the reference m
   const ring = ledRing(-10, {maxDb: -6, ref: -20});
   assert.equal(ring.length, 31);
   assert.equal(ring[0], 'lit');
-  assert.equal(ring[20], 'lit', '-20 dB: lit, at the reference');
-  assert.equal(ring[21], 'lit over', '-18 dB: above the reference');
-  assert.equal(ring[25], 'lit over', '-10 dB');
-  assert.equal(ring[26], '', '-8 dB: unlit');
-  assert.ok(ring.slice(28).every(c => c === 'blocked'), 'above -6 dB');
-  assert.equal(ledRing(-30, {ref: -20})[20], 'ref', 'an unlit light at the reference');
+  assert.equal(ring[23], 'lit', '−22.4 dB: below the reference');
+  assert.equal(ring[24], 'lit over', '−19.2 dB: above the reference');
+  assert.equal(ring[26], 'lit over', '−12.8 dB');
+  assert.equal(ring[27], '', '−9.6 dB: unlit');
+  assert.ok(ring.slice(29).every(c => c === 'blocked'), 'above -6 dB');
+  assert.equal(ledRing(-30, {ref: -20})[24], 'ref', 'an unlit light at the reference');
   assert.equal(ledRing(0)[30], 'lit hot');
   assert.equal(ledRing(-30, {dim: true, ref: -10})[10], 'lit dim');
   assert.ok(ledRing(-10, {mute: true}).every(c => c !== 'lit' && !c.startsWith('lit')), 'muted: dark');
-  assert.ok(ledRing(-60).slice(1).every(c => !c.startsWith('lit')) && ledRing(-60)[0] === 'lit');
-  assert.equal(knobAngle(-60), -135);
+  assert.ok(ledRing(-96).slice(1).every(c => !c.startsWith('lit')) && ledRing(-96)[0] === 'lit');
+  assert.equal(knobAngle(-96), -135);
   assert.equal(knobAngle(0), 135);
-  assert.equal(knobAngle(-30), 0);
+  assert.equal(knobAngle(-48), 0);
 });
 
 test('the state line', () => {

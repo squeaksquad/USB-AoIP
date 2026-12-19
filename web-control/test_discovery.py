@@ -1,0 +1,76 @@
+import json
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_web as base
+
+
+class DiscoveryTests(base.ServerCase):
+    def scan(self, body=b'{}', auth=True):
+        return self.call('POST', '/api/dante/discover', headers=base.CHANGE, body=body, auth=auth)
+
+    def test_operator_only_and_no_target(self):
+        self.web.Handler.open_monitor = True
+        self.web._stack['name'] = 'dante'
+        with patch.object(self.web, 'scan_dante') as scan:
+            self.assertEqual(self.scan(auth=False)[0], 401)
+            self.assertEqual(self.scan(b'{"target":"other"}')[0], 400)
+            with self.web._discovery_lock:
+                self.assertEqual(self.scan()[0], 409)
+            self.web._stack['name'] = 'aes67'
+            self.assertEqual(self.scan()[0], 409)
+            scan.assert_not_called()
+
+    def test_error_then_success(self):
+        self.web._stack['name'] = 'dante'
+        with patch.object(self.web, 'scan_dante', side_effect=[OSError('offline'), {'devices': []}]):
+            self.assertEqual(self.scan()[0], 503)
+            code, _, data = self.scan()
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(data)['devices'], [])
+
+    def test_sync_denied_even_for_operator_when_disabled(self):
+        self.web._stack['name'] = 'dante'
+        self.web.Handler.open_monitor = True
+        with patch.dict(self.web.os.environ, {"USB_AOIP_DANTE_CLOCK": "madi"}), patch.object(self.web, 'sync_dante') as sync:
+            for auth, expected in [(False, 401), (True, 403)]:
+                status, _, _ = self.call('POST', '/api/dante/sync', headers=base.CHANGE, body=b'{}', auth=auth)
+                self.assertEqual(status, expected)
+            sync.assert_not_called()
+
+    def test_enabled_sync_with_simulated_sender(self):
+        self.web._stack['name'] = 'dante'
+        leader = "0200000000010000"
+        body = {"leader": leader, "rate": 48000, "devices": [leader]}
+        state = {"mode": {"running": True}, "profile": {"rate": 48000}, "clock": {"state": "locked"}}
+        device = {"id": leader, "ip": "192.0.2.2", "rate": 44100, "local": False}
+        local = {"id": "local", "ip": "192.0.2.1", "rate": 48000, "local": True}
+        scan = {"address": local["ip"], "leader": leader, "devices": [device, local]}
+        after = {**scan, "devices": [{**device, "rate": 48000}, local]}
+        _, module = self.web.discovery_modules()
+        with patch.dict(self.web.os.environ, {"USB_AOIP_DANTE_CLOCK": "dante", "USB_AOIP_DANTE_MANAGED": leader}), \
+                patch.object(self.web, 'scan_dante', side_effect=[scan, after]), \
+                patch.object(self.web, 'read_port_state', return_value=("Slave", leader + "0001", 0)), \
+                patch.object(self.web.Handler.collector, 'snapshot', return_value=state), \
+                patch.object(module, 'send_rate') as send:
+            code, _, data = self.call('POST', '/api/dante/sync', headers=base.CHANGE, body=json.dumps(body).encode())
+            self.assertEqual(code, 200, data)
+            self.assertEqual(json.loads(data)["results"][0]["status"], "verified")
+            send.assert_called_once_with(self.web.AOIP_INTERFACE, local["ip"], device["ip"], 48000)
+
+    def test_follow_only_new_usb_receipt_once(self):
+        from unittest.mock import Mock
+        import time
+        stop = Mock()
+        stop.wait.side_effect = [False, False, False, False, True]
+        def state(ident, source):
+            return {"current": {"id": ident, "kind": "rate", "state": "done",
+                                "finishedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                "rate": {"from": 48000, "to": 96000, "source": source}}}
+        receipts = [state("old", "usb"), state("other", "dante"), state("new", "usb"), state("new", "usb")]
+        config = {"managed": ["leader", "second"]}
+        with patch.object(self.web, "apply_state", side_effect=receipts), patch.object(self.web, "sync_dante") as sync:
+            self.web.follow_usb(stop, None, config, "old")
+            sync.assert_called_once_with({"leader": "leader", "devices": config["managed"], "rate": 96000}, None)

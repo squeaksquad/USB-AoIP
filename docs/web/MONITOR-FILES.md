@@ -92,7 +92,7 @@ end
 | `dim_db` | -40.0 to 0.0 | The dim amount. **Resolved**: the design gave the page's range (-40..0) and not the file's; they are the same. |
 | `subs` | `on`, `off` | The subwoofers of every set. |
 | `set` lines | 0 to 16, distinct ids | One per set the web service knows: the running preset's, and any it remembers from an earlier one. |
-| `level_db` | -60.0 to 0.0 | The set's volume. The owner clamps it to `max_db` of the limits. |
+| `level_db` | -96.0 to 0.0 | The set's volume. The owner clamps it to `max_db` of the limits. |
 | `trim_db` | -12.0 to 12.0 | The set's trim. |
 | `dim`, `mute` | 0, 1 | The set's dim and mute. |
 | `fold` | a fold name | The set's fold-down. The owner ignores a fold the running set does not offer (it plays `full`), and `off` (reserved, below) likewise. |
@@ -236,9 +236,9 @@ end
 |---|---|---|
 | `max_db` | -30.0 to 0.0 | No set's level goes above it. |
 | `start` | `last`, `reference`, `fixed` | The levels at the first start since boot: the remembered ones, each set's reference, or `start_db` for every set. |
-| `start_db` | -60.0 to 0.0 | The level for `start=fixed`. |
+| `start_db` | -96.0 to 0.0 | The level for `start=fixed`. |
 | `lock` | 0, 1 | 1: the reference levels cannot be changed (`monitor-reference` is refused) until a `monitor-limits` request sets it to 0. |
-| `ref` lines | 0 to 16, distinct ids | A set's reference level and a note (up to 64 characters). An id need not be a set of the running preset. |
+| `ref` lines | 0 to 16, distinct ids | A set's reference level (-96.0 to 0.0) and a note (up to 64 characters). An id need not be a set of the running preset. |
 
 **Absent or invalid**: `max_db=0.0`, `start=last`, `start_db=-30.0`,
 `lock=0`, no `ref` lines. A set with no `ref` line has the reference -10.0

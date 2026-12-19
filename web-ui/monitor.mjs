@@ -12,7 +12,9 @@
 // A version 1 answer has none of it and everything here is as it was.
 import { sourceHeadroomDb } from './sources.mjs';
 
-export const LEVEL_MIN = -60;
+import { FLOOR_DB } from './meter-hold.mjs';
+
+export const LEVEL_MIN = -96;
 export const TRIM_MIN = -12, TRIM_MAX = 12;
 export const MAX_DB_RANGE = [-30, 0];
 export const DIM_DEFAULT = -20;
@@ -44,7 +46,7 @@ const finite = (value, fallback) => Number.isFinite(value) ? value : fallback;
 
 /** To the 0.5 dB step the knobs move in. */
 export const roundHalf = value => Math.round(value * 2) / 2 + 0;
-/** A level as the knob may hold it: -60 to the limit, in 0.5 dB steps. */
+/** A level as the knob may hold it: -96 to the limit, in 0.5 dB steps. */
 export const clampLevel = (value, maxDb = 0) => Math.max(LEVEL_MIN, Math.min(maxDb, roundHalf(value)));
 export const clampTrim = value => Math.max(TRIM_MIN, Math.min(TRIM_MAX, roundHalf(value)));
 export const clampMax = value => Math.max(MAX_DB_RANGE[0], Math.min(MAX_DB_RANGE[1], roundHalf(value)));
@@ -63,7 +65,7 @@ export function dbWords(value) {
 }
 
 /** A meter's peak as the card's peak line says it. */
-export const peakText = peak => Number.isFinite(peak) && peak > LEVEL_MIN ? `Peak ${dbWords(peak)}` : 'No signal';
+export const peakText = peak => Number.isFinite(peak) && peak > FLOOR_DB ? `Peak ${dbWords(peak)}` : 'No signal';
 
 // ------------------------------------------------------------- the answer
 
@@ -403,18 +405,18 @@ export function setLabels(sets, document = null) {
   }));
 }
 
-/** The 31 lights of the ring, each a list of classes: 2 dB apart from -60 to 0. */
+/** The 31 lights of the ring, each a list of classes: evenly spaced from -96 to 0. */
 export function ledRing(level, {maxDb = 0, ref = REF_DEFAULT, dim = false, mute = false} = {}) {
   return Array.from({length: LED_COUNT}, (_, k) => {
-    const db = LEVEL_MIN + k * 2;
+    const db = LEVEL_MIN * (LED_COUNT - 1 - k) / (LED_COUNT - 1);
     const lit = !mute && level >= db && (level > LEVEL_MIN || k === 0);
     if (db > maxDb) return 'blocked';
-    if (!lit) return Math.abs(db - ref) < 1 ? 'ref' : '';
+    if (!lit) return k === Math.round((ref - LEVEL_MIN) * (LED_COUNT - 1) / -LEVEL_MIN) ? 'ref' : '';
     return db > -4 ? 'lit hot' : db > ref ? 'lit over' : dim ? 'lit dim' : 'lit';
   });
 }
 
-/** The knob's pointer, in degrees: -135 at -60 dB to +135 at 0 dB. */
+/** The knob's pointer, in degrees: -135 at -96 dB to +135 at 0 dB. */
 export const knobAngle = level => Math.round((-135 + (level - LEVEL_MIN) / -LEVEL_MIN * 270) * 10) / 10;
 
 /** What the card says under its title. tone: '' | 'muted' | 'dim' | 'idle'. */

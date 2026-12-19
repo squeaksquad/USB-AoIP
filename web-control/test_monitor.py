@@ -531,7 +531,7 @@ class MonitorRouteTests(MonitorServerCase):
             {}, [], "x", {"bogus": 1}, {"set": "mains"}, {"levelDb": -10.0},
             {"set": "Mains", "levelDb": -1.0}, {"set": 3, "levelDb": -1.0}, {"set": "a" * 33, "levelDb": -1.0},
             {"set": "mains", "levelDb": "-10"}, {"set": "mains", "levelDb": True}, {"set": "mains", "levelDb": None},
-            {"set": "mains", "levelDb": 0.5}, {"set": "mains", "levelDb": -60.1}, {"set": "mains", "levelDb": 1e400},
+            {"set": "mains", "levelDb": 0.5}, {"set": "mains", "levelDb": -96.1}, {"set": "mains", "levelDb": 1e400},
             {"set": "mains", "levelDb": 10 ** 400}, {"set": "mains", "trimDb": 12.5}, {"set": "mains", "dim": 1},
             {"set": "mains", "mute": "true"}, {"set": "mains", "fold": "Full"}, {"set": "mains", "fold": "x" * 17},
             {"active": "Mains"}, {"active": None}, {"dimDb": -41}, {"dimDb": 1}, {"subs": "on"},
@@ -547,7 +547,7 @@ class MonitorRouteTests(MonitorServerCase):
         status, _ = self.post({"set": "mains", "levelDb": -1.0, "pad": "x" * 5000})
         self.assertEqual(status, 400, "a body over 4096 bytes")
         self.assertFalse((self.run_dir / "state").exists(), "nothing refused was written")
-        for body in ({"set": "mains", "levelDb": -60}, {"set": "mains", "levelDb": 0}, {"dimDb": 0}, {"set": "mains", "trimDb": 12}):
+        for body in ({"set": "mains", "levelDb": -96}, {"set": "mains", "levelDb": 0}, {"dimDb": 0}, {"set": "mains", "trimDb": 12}):
             self.assertEqual(self.post(body)[0], 200, body)
 
     def test_sets_applies_the_same_fields_to_several_sets_in_one_write(self):
@@ -626,7 +626,7 @@ class MonitorApplyRouteTests(MonitorServerCase):
         self.assertEqual(request["id"], answer["id"])
 
     def test_limits_validation(self):
-        for body in ({}, {"maxDb": -31}, {"maxDb": 1}, {"maxDb": True}, {"start": "loud"}, {"startDb": -61},
+        for body in ({}, {"maxDb": -31}, {"maxDb": 1}, {"maxDb": True}, {"start": "loud"}, {"startDb": -97},
                      {"lock": 1}, {"lock": True, "extra": 1}):
             status, answer = self.post(body, route="/api/apply/monitor-limits")
             self.assertEqual(status, 400, (body, answer))
@@ -790,7 +790,7 @@ class ApplierMonitorTests(unittest.TestCase):
                        {"kind": "monitor-limits", "maxDb": "0"}, {"kind": "monitor-limits", "start": "loud"},
                        {"kind": "monitor-limits", "startDb": 0.1}, {"kind": "monitor-limits", "lock": 1},
                        {"kind": "monitor-reference", "levelDb": -1.0}, {"kind": "monitor-reference", "set": "Mains", "levelDb": -1.0},
-                       {"kind": "monitor-reference", "set": "mains"}, {"kind": "monitor-reference", "set": "mains", "levelDb": -61.0},
+                       {"kind": "monitor-reference", "set": "mains"}, {"kind": "monitor-reference", "set": "mains", "levelDb": -97.0},
                        {"kind": "monitor-reference", "set": "mains", "levelDb": -1.0, "note": 'a"b'},
                        {"kind": "monitor-reference", "set": "mains", "levelDb": -1.0, "note": 5}):
             result = self.applier.apply(self.request(**fields))

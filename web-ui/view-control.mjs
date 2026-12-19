@@ -8,7 +8,7 @@
 // the meters are: the knob's angle (data-rot), a tile's place in the room
 // (data-x, data-y) and every meter level (by id). No inline styles.
 import { esc, pressed, disabledAttr } from './ui.mjs';
-import { dbWords } from './monitor.mjs';
+import { dbWords, LEVEL_MIN } from './monitor.mjs';
 import { SIGNIN_PATH } from './role.mjs';
 
 const cr = (...parts) => `data-cr="${esc(parts.join(';'))}"`;
@@ -46,12 +46,12 @@ function card(c) {
     <div class="cr-knob-box">
       <div class="cr-ring" aria-hidden="true">${c.leds.map(cls => `<i class="led${cls ? ` ${cls}` : ''}"></i>`).join('')}</div>
       <button type="button" class="cr-knob" role="slider" data-knob="${esc(k)}" data-rot="${c.angle}" aria-label="${esc(t)} level. Drag up or down, or use the arrow keys."
-        aria-valuemin="-60" aria-valuemax="${c.maxDb}" aria-valuenow="${c.level}" aria-valuetext="${esc(dbWords(c.level))}"><span class="cr-pointer${c.mute ? ' muted' : ''}" aria-hidden="true"></span></button>
+        aria-valuemin="${LEVEL_MIN}" aria-valuemax="${c.maxDb}" aria-valuenow="${c.level}" aria-valuetext="${esc(dbWords(c.level))}"><span class="cr-pointer${c.mute ? ' muted' : ''}" aria-hidden="true"></span></button>
     </div>
     <div class="cr-controls dense">
       <div class="cr-head"><strong class="cr-title">${esc(t)}</strong>
         <button type="button" class="cr-state${c.tone ? ` tone-${c.tone}` : ''}" ${cr('ref-toggle', k)} aria-expanded="${c.refOpen}" aria-label="Reference settings for ${esc(t)}: ${esc(c.state)}" title="Reference settings">${esc(c.state)}</button></div>
-      <input type="text" inputmode="text" class="cr-level" data-m="level" data-v="${esc(k)}" value="${esc(dbWords(c.level))}" aria-label="${esc(t)} level in dB, from −60 to ${esc(dbWords(c.maxDb))}">
+      <input type="text" inputmode="text" class="cr-level" data-m="level" data-v="${esc(k)}" value="${esc(dbWords(c.level))}" aria-label="${esc(t)} level in dB, from ${esc(dbWords(LEVEL_MIN))} to ${esc(dbWords(c.maxDb))}">
       <div class="cr-buttons">
         <button type="button" ${cr('step', k, -1)} aria-label="Lower ${esc(t)} by 1 dB">−</button>
         <button type="button" ${cr('step', k, 1)} aria-label="Raise ${esc(t)} by 1 dB">+</button>

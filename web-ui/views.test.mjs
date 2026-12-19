@@ -753,3 +753,65 @@ test('Control Room, version 3 (Talkback): latch toggle, Dante mic selector, leve
   // Version 2 hides talkback bar completely.
   assert.doesNotMatch(crHtml(monitorV2()), /cr-talkback|data-cr="talk"/);
 });
+
+test('Dante scan distinguishes rate mismatch, missing status and confirmed external lock', async () => {
+  const {discoveryResults} = await import('./view-system.mjs');
+  const row = {name: '<device>', id: 'id', rate: 88200, ip: '169.254.1.1'};
+  const scan = {leader: 'id', devices: [row], rateAgreement: 'mixed', scannedAt: new Date().toISOString()};
+  const html = discoveryResults(scan);
+  for (const text of ['88.2 kHz', 'PTP leader', 'Sample rates differ', 'Word clock unknown', '&lt;device&gt;']) assert.ok(html.includes(text));
+  for (const locked of [true, false]) {
+    row.clock = {locked};
+    assert.ok(discoveryResults(scan).includes(locked ? 'Word clock locked' : 'Word clock unlocked'));
+  }
+  assert.match(discoveryResults({...scan, devices: []}), /No Dante heartbeats/);
+});
+
+test('Dante rate control: Pi rate is the target, leader first, managed vs excluded, preview never sendable', async () => {
+  const {ratePlan, rateControlPanel} = await import('./view-system.mjs');
+  const scan = {leader: 'L', scannedAt: new Date().toISOString(), rateAgreement: 'mixed',
+    devices: [
+      {id: 'pi', name: 'USB-AoIP', local: true, rate: 48000},
+      {id: 'X', name: 'Excluded', rate: 96000},
+      {id: 'F', name: 'Follower', rate: 48000},
+      {id: 'L', name: 'Leader', rate: 44100},
+    ],
+    rateControl: {enabled: true, follow: true, managed: ['L', 'F'], reason: ''}};
+  const plan = ratePlan(scan);
+  assert.equal(plan.target, 48000);
+  assert.deepEqual(plan.rows.map(r => r.device.id), ['L', 'pi', 'X', 'F']);
+  assert.deepEqual(plan.rows.map(r => r.action), ['change', 'source', 'excluded', 'matches']);
+  assert.deepEqual(plan.devices, ['L', 'F']);  // local never sent
+  assert.ok(plan.canSync);
+  let html = rateControlPanel(scan);
+  for (const text of ['Changes to 48 kHz', 'Already matching', 'Excluded, not managed', 'data-rate="sync"', 'Follow: on', '1 to change']) assert.ok(html.includes(text), text);
+  assert.match(rateControlPanel(scan, {confirming: true}), /data-rate="confirm"[^>]*>Sync to 48 kHz/);
+  // A hypothetical preview changes the plan but offers nothing to send.
+  const hyp = ratePlan(scan, 96000);
+  assert.ok(hyp.preview);
+  assert.deepEqual(hyp.rows.map(r => r.action), ['change', 'source', 'excluded', 'change']);
+  html = rateControlPanel(scan, {preview: 96000});
+  assert.match(html, /never sent/);
+  assert.doesNotMatch(html, /data-rate="(sync|confirm)"/);
+  assert.doesNotMatch(rateControlPanel(scan, {preview: 96000, confirming: true}), /data-rate="confirm"/);
+  // Partial results surface per device.
+  html = rateControlPanel(scan, {results: [{id: 'L', status: 'verified', rate: 48000}, {id: 'F', status: 'timeout'}], message: '1 device did not change.', error: true});
+  assert.match(html, /Sync: verified, 48 kHz/);
+  assert.match(html, /warn-text">Sync: timeout/);
+  assert.match(html, /1 device did not change/);
+});
+
+test('Dante rate control disabled (MADI): clear message, preview allowed, no sync', async () => {
+  const {ratePlan, rateControlPanel} = await import('./view-system.mjs');
+  const scan = {leader: 'L', devices: [{id: 'pi', local: true, rate: 48000}, {id: 'L', name: 'Ferrofish', rate: 48000}],
+    rateControl: {enabled: false, follow: false, managed: ['L'], reason: 'MADI <loop> fixes the rate'}};
+  assert.equal(ratePlan(scan).canSync, false);
+  for (const ui of [{}, {confirming: true}, {preview: 88200}]) {
+    const html = rateControlPanel(scan, ui);
+    assert.match(html, /Rate control is off. MADI &lt;loop&gt; fixes the rate/);
+    assert.doesNotMatch(html, /data-rate="(sync|confirm)"/);
+  }
+  assert.match(rateControlPanel(scan, {preview: 88200}), /Changes to 88.2 kHz/);
+  // A scan without rateControl is treated as disabled.
+  assert.equal(ratePlan({leader: 'L', devices: scan.devices}).canSync, false);
+});

@@ -37,7 +37,7 @@ import { deviceReturnHigh, deviceTxDirect, composeReturn, composeTx, setReturnHi
 import { setsView } from './view-sets.mjs';
 import { bassView } from './view-bass.mjs';
 import { chooserView } from './view-chooser.mjs';
-import { systemView, devicePanel, actionsPanel, presetsPanel, lastChangePanel, safetyPanel, clockTimestampsPanel } from './view-system.mjs';
+import { bindDiscovery, loadGrid, systemView, devicePanel, actionsPanel, presetsPanel, lastChangePanel, safetyPanel, clockTimestampsPanel } from './view-system.mjs';
 
 // ------------------------------------------------------------------ state
 
@@ -934,6 +934,10 @@ function render() {
   const sideways = sameTab ? [...view.querySelectorAll('.table-scroll')].map(el => el.scrollLeft) : [];
   if (tab === 'control') renderControl();
   else { view.dataset.tab = tab; view.innerHTML = tab === 'status' ? statusView(S) : tab === 'system' ? systemView(S) : processorView(S); }
+  if (tab === 'system') {
+    bindDiscovery(view.querySelector('#discovery-panel'));
+    loadGrid(view.querySelector('#grid-panel'));
+  }
   if (sideways.some(x => x > 0)) view.querySelectorAll('.table-scroll').forEach((el, n) => { if (sideways[n]) el.scrollLeft = sideways[n]; });
   // The EQ editor opens over the page, large, as a pop-up.
   const eqDialog = $('#eq-dialog');

@@ -198,7 +198,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "1.17.0"
+VERSION = "1.18.0"
 
 INBOX_DIR = Path(os.environ.get("USB16X16_APPLY_INBOX", "/var/spool/usb-aoip/inbox"))
 STATE_DIR = Path(os.environ.get("USB16X16_APPLY_STATE", "/var/lib/usb16x16-apply"))
@@ -291,7 +291,7 @@ _TEXT = r'[ !#-\[\]-~]'                    # printable ASCII without " and \
 MONITOR_SET_ID = re.compile(_ID)
 MONITOR_NOTE = re.compile(_TEXT + r"{0,64}")
 MONITOR_MAX = (-30.0, 0.0)
-MONITOR_LEVEL = (-60.0, 0.0)
+MONITOR_LEVEL = (-96.0, 0.0)
 MONITOR_START_RULES = ("last", "reference", "fixed")
 # Version 2 of the limits (the Control Room's sources): src_max_db, written
 # only while the owner's status says MONITOR v=2 (MONITOR-FILES.md, "Versions

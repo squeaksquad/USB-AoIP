@@ -257,7 +257,7 @@ void test_state_refusals(const std::string& good) {
         {"dim_db=-20.0", "dim_db=-40.1"},
         {"dim_db=-20.0", "dim_db=0.1"},
         {"dim_db=-20.0", "dim_db=-.5"},
-        {"level_db=-18.5", "level_db=-60.1"},
+        {"level_db=-18.5", "level_db=-96.1"},
         {"level_db=-18.5", "level_db=0.1"},
         {"level_db=-18.5", "level_db=-1000.0"},
         {"trim_db=0.0 dim=0 mute=0 fold=full\nset id=nearfield", "trim_db=12.1 dim=0 mute=0 fold=full\nset id=nearfield"},
@@ -299,13 +299,15 @@ void test_limits_refusals(const std::string& good) {
     std::string reason;
     const auto ok = [&](const std::string& text) { return m::parse_limits(text, reason).has_value(); };
     check(ok(good), "the limits example parses");
+    check(ok(replaced(good, "start_db=-30.0", "start_db=-96.0")), "minimum start level");
+    check(ok(replaced(good, "level_db=-20.0", "level_db=-96.0")), "minimum reference level");
     const std::vector<std::pair<std::string, std::string>> bad = {
         {"max_db=-6.0", "max_db=-30.1"},  {"max_db=-6.0", "max_db=0.1"},     {"max_db=-6.0", "max_db=-6"},
-        {"start=reference", "start=ref"}, {"start=reference", "start=last "}, {"start_db=-30.0", "start_db=-60.1"},
+        {"start=reference", "start=ref"}, {"start=reference", "start=last "}, {"start_db=-30.0", "start_db=-96.1"},
         {"lock=1", "lock=yes"},           {"lock=1\n", ""},                  {"note=\"\"", "note=\"a\"b\""},
         {"note=\"\"", "note=\"a\\b\""},   {"note=\"\"", "note="},            {"ref id=nearfield", "ref id=mains"},
         {"ref id=nearfield", "ref  id=nearfield"}, {"MONITOR-LIMITS v=1", "MONITOR-LIMITS v=2"},
-        {"level_db=-20.0", "level_db=-61.0"}, {"end\n", "end\nref id=x level_db=0.0 note=\"\"\n"},
+        {"level_db=-20.0", "level_db=-96.1"}, {"end\n", "end\nref id=x level_db=0.0 note=\"\"\n"},
     };
     for (const auto& [from, to] : bad) check(!ok(replaced(good, from, to)), "limits refused: '" + from + "' -> '" + to + "'");
     check(ok(replaced(good, "note=\"\"", "note=\"" + std::string(64, 'n') + "\"")), "a 64-character note is accepted");
@@ -429,6 +431,10 @@ void test_resolve() {
     const usb16x16::MonitorTopology& topology = stage.monitor();
     const m::Limits open = limits_of(limits_text());
     const std::vector<SetLine> three = {{"mains", "-18.5"}, {"nearfield", "-24.0", "-1.5"}, {"phones", "-30.0"}};
+
+    const auto floor = m::resolve(topology, state_of(state_text(1, "mains", {{"mains", "-96.0"}})), open);
+    check(floor.gain[0] > 0 && near(floor.gain[0], db_gain(-96.0)), "minimum level is attenuation, not mute");
+    check(near(floor.gain[2], db_gain(-96.0)), "sub tracks the -96 dB floor");
 
     // active=mains: mains and phones play, nearfield is silent, the shared sub follows mains.
     auto r = m::resolve(topology, state_of(state_text(1, "mains", three)), open);

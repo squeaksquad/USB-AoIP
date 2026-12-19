@@ -201,7 +201,7 @@ GET  /api/monitor        {ok, available, state, effective, topology, limits, seq
                          available:false (with reason and limits) unless the Dante service is active and
                          /run/usb16x16-dante/monitor.status reads whole
 POST /api/monitor        a patch, any subset of:
-                           {"set": id, "levelDb": -60..0, "trimDb": -12..12, "dim": b, "mute": b, "fold": name}
+                           {"set": id, "levelDb": -96..0, "trimDb": -12..12, "dim": b, "mute": b, "fold": name}
                            {"sets": [id, ...], <the same fields>}  the same change to several sets, one write
                                                                    (the page's Main volume); not with "set"
                            {"active": id | "all"}  {"dimDb": -40..0}  {"subs": b}
@@ -209,9 +209,9 @@ POST /api/monitor        a patch, any subset of:
                          -> 200 {ok, seq, state}; 400 bad form or unknown key (4 KiB body at most);
                             409 a set, fold or active set the running preset lacks; 503 no monitor
                             (the reserved fold `off` is never one it has: the status's folds leave it out)
-POST /api/apply/monitor-limits     {"maxDb": -30..0, "start": "last"|"reference"|"fixed", "startDb": -60..0,
+POST /api/apply/monitor-limits     {"maxDb": -30..0, "start": "last"|"reference"|"fixed", "startDb": -96..0,
                                     "lock": b}, at least one     -> 202 {id, kind, note}
-POST /api/apply/monitor-reference  {"set": id, "levelDb": -60..0, "note": "<= 64 ASCII, no \" or \\"}
+POST /api/apply/monitor-reference  {"set": id, "levelDb": -96..0, "note": "<= 64 ASCII, no \" or \\"}
                                    409 while the limits say lock=1
 ```
 
@@ -646,3 +646,91 @@ so it does not collide with the AES67 daemon on 8080.
 not the environment. Useful for running the service on a
 workstation, where every Pi-specific read simply reports unavailable rather
 than failing.
+
+### Intech Grid VSN1R (web 1.18.0)
+
+Use the VSN1R MIO Monitor Controller profile. Connect the Grid to a Pi USB-A
+port. In System → Grid VSN1R, enable USB MIDI control and save assignments
+or choose Use preset order. The web service account needs read/write access
+to the raw MIDI device (on this Pi it belongs to the audio group). The worker
+opens the first Grid (303a:8123, MIDI port 0), retries after unplugging and
+uses the same validated monitor patches and limits as the Control Room.
+The web service must be running. No Mac software or network API login is
+needed for the knob.
+
+The knob controls the active speaker set in 1 dB steps from −96 to 0 dB,
+subject to the configured ceiling. Press to toggle mute. The four top keys
+select one offered source exclusively, leaving sum mode. The bottom keys
+select three speaker sets and toggle dim. Headphones stay independent.
+With several speaker sets active together, select one before adjusting it.
+Unassigned buttons and missing preset IDs are inactive. The bar is gain,
+not a signal meter. Names refresh every 30 seconds and state every second
+in addition to updates on change.
+
+Operator-only GET and POST /api/grid use the persisted grid.json beside the
+remembered monitor state. The default is {"enabled":false,"sources":[],"outputs":[]}.
+An empty list follows preset order. Custom lists have four source IDs and
+three speaker set IDs, with null for unused slots. Save applies without an
+audio restart. Disable here before using the MIDI port with another program.
+
+### Dante network (web 1.19.0)
+
+System → Dante network → Scan network starts one four-second snapshot.
+The operator-only POST /api/dante/discover accepts an empty JSON object.
+It uses the configured audio interface and the current Statime leader,
+rejects overlapping requests and never accepts a target from the browser.
+The snapshot shows heartbeat rates and, when available, external word-clock
+status. Rate agreement alone does not establish synchronization. No discovery
+runs on page load or during health polls. See ../dante/discovery/README.md.
+
+### Dante rate control (web 1.20.0)
+
+After **System → Dante network → Scan network**, preview 44.1, 48, 88.2 or
+96 kHz locally in the browser. Preview never sends a request. With no managed
+list the disabled preview illustrates all remote devices. The current Pi rate
+remains the only real sync target. Changing rate bands can reduce channel
+counts, disrupt subscriptions and interrupt audio.
+
+The default is disabled. Do not arm on a MADI or word-clock driven system.
+The external word-clock flag does not identify the clock source. Confirm the
+hardware clock source is Dante, the expected hardware leader leads PTP, all
+managed units support the rates and routing, and other automatic switchers
+are off before any live commissioning.
+
+Configuration is operator-provisioned in the web service environment, outside
+the browser. No settings are installed by default.
+
+* USB_AOIP_DANTE_CLOCK must equal `dante` to attest to the physical clock setup.
+* USB_AOIP_DANTE_MANAGED is a space-separated list of unique 16-digit hex
+  heartbeat IDs, leader first, followed by remote hardware followers. Omit
+  this Pi, DVS and any unmanaged devices. Only standard hardware port 8700
+  is supported. An absent or invalid list keeps writes disabled.
+* USB_AOIP_DANTE_FOLLOW_USB defaults off. Only `1` with both prerequisites
+  starts a worker for newly completed USB-origin rate changes. It ignores
+  the existing receipt on startup, rollbacks, Dante changes and stale events.
+  Results go to the web journal. Manual sync is available after a missed
+  event. Removing the clock setting and restarting web disables both paths.
+
+Manual sync requires operator authentication and confirmation. POST
+/api/dante/sync takes the confirmed Pi rate, leader and managed IDs. A new
+scan validates the request. Misidentified, missing, shared-address and local
+targets are refused. The leader changes first. Fresh heartbeats must show its
+new rate and the Pi must be following that PTP leader before the followers
+change. The same preconditions apply to automatic following. Each device is
+sent at most one change per run. Errors may leave mixed rates. Inspect the
+per-device results and scan again before intervening. There is no automatic
+rollback, unlocking, routing change or CoreAudio control.
+
+### Monitor level range (web 1.21.0, applier 1.18.0)
+
+Speaker and headphone set levels, references and fixed startup levels accept
+−96 through 0 dB, subject to the existing maximum. The Grid keeps its 1 dB
+steps. CC40 values 0 and 1 both select −96 dB and CC82 returns 1 at the
+floor. Mute remains separate. The meter display and individual headphone
+source cues keep their −60 dB floors.
+
+Upgrade the owner, web, Grid adapter, page and applier together. The installer
+applies the pinned monitor-level96 patch to a build copy of the accepted USB32
+source. Before downgrading, bring saved levels, references and startup levels
+back into the old range. An older reader can reject a whole file containing
+a level below −60 dB, including its other monitor settings.

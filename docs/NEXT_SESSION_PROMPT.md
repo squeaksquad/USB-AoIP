@@ -1,6 +1,21 @@
 # Next-session pickup prompt
 
-## Start here — USB 32 x 32 is ACCEPTED (2026-12-14)
+## Start here — 2026-12-19
+
+Read the 2026-12-19 entry at the end of [the handoff](../PROJECT_HANDOFF.md).
+The installed owner is now 3fc13d28 with the −96 dB floor, web 1.21.0
+and applier 1.18.0. Remote rate writes and USB following remain disabled.
+The recent playback check was at 48 kHz only.
+
+1. Trace the suspected Dante Stereo return loop first. Keep Computer selected
+   until the far-end routing is understood. Confirm an independent source and
+   unused receive pair with the operator before changing subscriptions.
+2. Before any live rate test, confirm the clock chain, managed IDs, supported
+   rates, routing and a single rate controller. Get explicit authorization
+   for disruption. No live sync test has been run.
+3. Clean installer validation below is still outstanding.
+
+## Earlier baseline — USB 32 x 32 accepted (2026-12-14)
 
 The development unit `audio-dev` runs 32 x 32 on the dwc2 frame-wrap kernel
 (1d30ad4a) with the 20 ms IN close guard, owner e30b5639, applier 1.17.0 and web
