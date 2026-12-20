@@ -19881,7 +19881,20 @@ Live rate-sync tests (Stage 1 manual sync, `USB_AOIP_DANTE_CLOCK=dante`,
   transmitted pure digital zeros — pointing downstream to the **Ferrofish /
   MADI SMUX / ULN-2** path at 2×. Needs hardware/routing investigation before
   routine 2× use.
-- **Stage 2 enabled:** `USB_AOIP_DANTE_FOLLOW_USB=1` added to
-  `/etc/usb-aoip/web.env` and `usb16x16-web.service` restarted (audio stayed
-  running at 48 kHz; `dante` and `web` active). Rollback: restore
-  `/etc/usb-aoip/web.env.pre-1220` and restart `usb16x16-web.service`.
+- **Stage 2 enabled and verified across all four rates (44.1, 48, 88.2, 96 kHz):**
+  `USB_AOIP_DANTE_FOLLOW_USB=1` added to `/etc/usb-aoip/web.env` and
+  `usb16x16-web.service` restarted (audio stayed running; `dante` and `web`
+  active). Automatic USB rate following verified in `usb16x16-web` journal on
+  44.1, 48, 88.2, and 96 kHz (`FF-PULSE-16-DX` and `D2USB-6152f1` both
+  verified). Rollback: restore `/etc/usb-aoip/web.env.pre-1220` and restart
+  `usb16x16-web.service`.
+- **2× hum root cause resolved (MADI 96k Frame):** The persistent hum at 96 kHz
+  was caused by the Metric Halo ULN-2 remaining at 48 kHz over MADI S/MUX
+  (whose wire clock stays at 48 kHz). Enabling **MADI 96k Frame** on the
+  Ferrofish Pulse 16 DX with the ULN-2 locked to **`Edge MADI 2`** in
+  **`Native | Long`** mode resolved it completely — the ULN-2 now follows
+  1× ↔ 2× automatically over MADI with no hum and no Mac helper app
+  (`DanteSwitcher.app` quit). Verified clean across 44.1, 48, 88.2, and 96 kHz
+  (left at 48 kHz, `startCheck: ok`, `rate=9014`, `restarts=0`). Note: the
+  RME Fireface UC feeding overhead channels via Ferrofish ADAT still follows
+  ADAT S/MUX separately if overhead monitoring is used at 2×.

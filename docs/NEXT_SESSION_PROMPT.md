@@ -9,19 +9,18 @@ hardened `rate_control.py`, Control Room stays on screen during rate restarts),
 and applier `1.18.0`. `Dante Stereo` is now on unused Pi RX 17–18 ← `D2USB-6152f1`
 CH1–2 (buzz resolved; RX 1–16 loopback intact). `USB_AOIP_DANTE_CLOCK=dante`,
 `USB_AOIP_DANTE_MANAGED="001dc11d27dc0000 001dc1fffe6152f1"`, and
-`USB_AOIP_DANTE_FOLLOW_USB=1` are enabled in `/etc/usb-aoip/web.env` (make sure
-macOS `DanteSwitcher.app` stays quit so two controllers never fight).
+`USB_AOIP_DANTE_FOLLOW_USB=1` are enabled in `/etc/usb-aoip/web.env` (keep
+macOS `DanteSwitcher.app` quit so two controllers never fight). Automatic USB
+rate following is verified across **all four rates (44.1, 48, 88.2, 96 kHz)**
+with `FF-PULSE-16-DX` (`MADI 96k Frame` enabled) and ULN-2 (`Edge MADI 2`,
+`Native | Long`) tracking 1× ↔ 2× automatically with zero hum.
 
-1. **Test Stage 2 automatic USB rate following** at 44.1 ↔ 48 kHz first
-   (`FOLLOW_USB=1` was just enabled; verify `usb16x16-web` journal shows
-   automatic sync after Audio MIDI Setup changes).
-2. **Investigate the persistent 96 kHz hum downstream of the Pi:** at 96 kHz
-   (`startcheck` whole `15017/15016`, `restarts=0`, `usb_tx=0`, `net_render=0`),
-   the Pi transmitted pure digital zeros while the operator heard noise then a
-   persistent hum. Check Ferrofish Pulse 16 DX / MADI SMUX / ULN-2 clock and
-   channel routing at 2× (88.2 / 96 kHz) before relying on 2× rates.
-3. Re-pin `install/dev-unit/access.sha256` if updating the dev-unit bundle, and
-   complete the clean from-scratch installer validation below.
+1. **Overhead ADAT at 2× (if needed):** The RME Fireface UC (feeding overhead
+   channels via Ferrofish ADAT) uses ADAT S/MUX; verify overhead monitoring at
+   88.2 / 96 kHz if mixing in immersive at 2×.
+2. **Optional polish / packaging:** Re-pin `install/dev-unit/access.sha256` if
+   updating the dev-unit bundle, and complete the clean from-scratch installer
+   validation below (`docs/install/TO-VERIFY.md` 24–30).
 
 ## Earlier — 2026-12-19
 
