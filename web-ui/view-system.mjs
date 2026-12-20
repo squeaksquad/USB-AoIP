@@ -136,7 +136,7 @@ export function systemView(S) {
     ${S.connected && S.dante ? '<section class="panel" id="discovery-panel" aria-label="Dante network"><div class="row-head"><strong class="title">Dante network</strong><button type="button">Scan network</button></div><div role="status" class="muted">Check device sample rates and the PTP leader’s word clock. A scan takes four seconds and leaves audio settings unchanged.</div><div class="rate-control"></div></section>' : ''}
     <section class="panel" aria-label="Display"><div class="row-head split"><div><strong class="title">Display</strong> <span class="muted">Larger controls suit a tablet or touch screen; the page gets taller. This is remembered in this browser only.</span></div>
       <button type="button" class="toggle" data-act="big-toggle" ${pressed(S.big)}>${S.big ? 'Larger controls: on' : 'Larger controls: off'}</button></div></section>
-    ${S.connected ? '<section class="panel" id="grid-panel" aria-label="Grid VSN1R">Loading Grid settings…</section>' : ''}
+    ${S.connected ? '<section class="panel" id="grid-panel" aria-label="Grid VSN1R"><div class="row-head split"><div><strong class="title">Grid VSN1R</strong> <span class="muted">USB MIDI monitor controller (MIO profile).</span></div><span class="muted">Loading settings…</span></div></section>' : ''}
     ${safetyPanel(S)}
     ${clockTimestampsPanel(S)}
     ${actionsPanel(S)}
@@ -151,6 +151,99 @@ export function systemView(S) {
       <p class="muted" id="log-count" role="status">${esc(S.logCount)}</p></section>`;
 }
 
+function gridResolveSlots(saved, rows, count) {
+  return Array.from({length: count}, (_, i) => (saved?.length ? saved[i] : rows[i]?.id) || null);
+}
+
+function gridDuplicates(values) {
+  const seen = new Set(), dup = new Set();
+  for (const id of values) {
+    if (!id) continue;
+    if (seen.has(id)) dup.add(id);
+    seen.add(id);
+  }
+  return dup;
+}
+
+/** Pure: the Grid VSN1R hardware layout (2x4 key deck + rotary knob) and controls. */
+export function gridPanelBody(settings, monitor, ui = {}) {
+  const sources = monitor?.topology?.sources || [];
+  const outputs = (monitor?.topology?.sets || []).filter(row => row.kind === 'speakers');
+  const savedSources = Array.isArray(settings?.sources) ? settings.sources : [];
+  const savedOutputs = Array.isArray(settings?.outputs) ? settings.outputs : [];
+  const enabled = Boolean(settings?.enabled);
+  const busy = Boolean(ui.busy);
+  const draftSources = ui.sources ?? gridResolveSlots(savedSources, sources, 4);
+  const draftOutputs = ui.outputs ?? gridResolveSlots(savedOutputs, outputs, 3);
+  const srcDup = gridDuplicates(draftSources);
+  const outDup = gridDuplicates(draftOutputs);
+  const hasDup = srcDup.size > 0 || outDup.size > 0;
+  const isCustom = savedSources.length > 0 || savedOutputs.length > 0;
+  const dirty = Boolean(ui.dirty);
+
+  const renderKey = (group, rows, values, dupSet, i, keyNum, roleLabel) => {
+    const selected = values[i] || '';
+    const liveIds = new Set(rows.map(row => row.id));
+    const choices = new Map(rows.map(row => [row.id, row.label || row.id]));
+    for (const id of [...(group === 'sources' ? savedSources : savedOutputs), ...values]) {
+      if (id && !choices.has(id)) choices.set(id, `${id} (unavailable)`);
+    }
+    const isDup = Boolean(selected && dupSet.has(selected));
+    const isMissing = Boolean(selected && !liveIds.has(selected));
+    const cls = ['grid-key', !selected ? 'is-unused' : '', isDup ? 'is-dup' : '', isMissing ? 'is-missing' : ''].filter(Boolean).join(' ');
+    const badge = isDup ? '<span class="tag grid-tag-bad">Duplicate</span>'
+      : isMissing ? '<span class="tag grid-tag-warn">Unavailable</span>' : '';
+    return `<label class="${cls}"><span class="grid-key-head"><span class="grid-key-num">${keyNum}</span><span class="grid-key-role">${esc(roleLabel)} ${i + 1}</span>${badge}</span>
+      <select name="${group}" data-slot="${i}" aria-label="Key ${keyNum}: ${esc(roleLabel)} ${i + 1}" ${disabledAttr(busy)}><option value="">Unused</option>
+        ${[...choices].map(([id, label]) => `<option value="${esc(id)}" ${selected === id ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select></label>`;
+  };
+
+  const note = ui.note
+    || (hasDup ? {text: 'Assign each item to only one button.', tone: 'bad'}
+      : dirty ? {text: 'Unsaved key assignments', tone: 'warn'}
+      : isCustom ? {text: 'Custom assignments', tone: 'muted'}
+      : {text: 'Using preset order', tone: 'muted'});
+
+  return `<div class="row-head split">
+      <div><strong class="title">Grid VSN1R</strong> <span class="muted">USB MIDI monitor controller (MIO profile). Changes apply immediately without restarting audio.</span></div>
+      <button type="button" class="toggle" data-grid="enabled" ${pressed(enabled)} ${disabledAttr(busy)}>${enabled ? 'USB MIDI: on' : 'USB MIDI: off'}</button>
+    </div>
+    <div class="grid-surface${enabled ? '' : ' is-off'}">
+      <div class="grid-deck">
+        <div class="grid-group">
+          <span class="overline">Top row · Sources</span>
+          <div class="grid-row">${Array.from({length: 4}, (_, i) => renderKey('sources', sources, draftSources, srcDup, i, i + 1, 'Source')).join('')}</div>
+        </div>
+        <div class="grid-group">
+          <span class="overline">Bottom row · Speakers &amp; Dim</span>
+          <div class="grid-row">
+            ${Array.from({length: 3}, (_, i) => renderKey('outputs', outputs, draftOutputs, outDup, i, i + 5, 'Output')).join('')}
+            <div class="grid-key is-fixed">
+              <span class="grid-key-head"><span class="grid-key-num">8</span><span class="grid-key-role">Dim</span><span class="tag">Fixed</span></span>
+              <div class="grid-fixed-val">Toggle dim</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="grid-knob-card">
+        <span class="overline">Rotary knob</span>
+        <div class="grid-dial" aria-hidden="true"><span class="grid-dial-ptr"></span></div>
+        <dl class="grid-knob-map">
+          <div><dt>Turn</dt><dd>Level (−96 to 0 dB)</dd></div>
+          <div><dt>Press</dt><dd>Toggle mute</dd></div>
+        </dl>
+        <span class="muted grid-knob-note">Controls active speakers. Headphones stay independent.</span>
+      </div>
+    </div>
+    <div class="grid-foot">
+      <div class="toolbar">
+        <button type="button" class="${dirty && !hasDup ? 'primary' : ''}" data-grid="save" ${disabledAttr(busy || hasDup)}>Save assignments</button>
+        <button type="button" data-grid="auto" ${disabledAttr(busy || (!isCustom && !dirty))}>Use preset order</button>
+      </div>
+      <span role="status" class="action-note${note.tone ? ` tone-${esc(note.tone)}` : ''}">${esc(note.text)}</span>
+    </div>`;
+}
+
 export async function loadGrid(panel) {
   if (!panel) return;
   try {
@@ -161,36 +254,85 @@ export async function loadGrid(panel) {
     }));
     const sources = monitor.topology?.sources || [];
     const outputs = (monitor.topology?.sets || []).filter(row => row.kind === 'speakers');
-    const keys = (group, rows, count, title) => {
-      const values = settings[group];
-      const choices = new Map(rows.map(row => [row.id, row.label || row.id]));
-      for (const id of values) if (id && !choices.has(id)) choices.set(id, id + ' (unavailable)');
-      return `<div class="toolbar">${Array.from({length: count}, (_, i) => {
-        const selected = values.length ? values[i] : rows[i]?.id;
-        return `<label class="inline">${title} ${i+1} <select name="${group}"><option value="">Unused</option>
-          ${[...choices].map(([id, label]) => `<option value="${esc(id)}" ${selected === id ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select></label>`;
-      }).join('')}</div>`;
+    let saved = {enabled: Boolean(settings.enabled), sources: [...(settings.sources || [])], outputs: [...(settings.outputs || [])]};
+    let draft = {sources: gridResolveSlots(saved.sources, sources, 4), outputs: gridResolveSlots(saved.outputs, outputs, 3)};
+    let busy = false, note = null;
+
+    const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+    const isDirty = () => !same(draft.sources, gridResolveSlots(saved.sources, sources, 4))
+      || !same(draft.outputs, gridResolveSlots(saved.outputs, outputs, 3));
+
+    const draw = () => {
+      const active = document.activeElement;
+      const focusSel = panel.contains(active)
+        ? (active.matches('select[name][data-slot]') ? `select[name="${active.name}"][data-slot="${active.dataset.slot}"]`
+          : active.matches('button[data-grid]') ? `button[data-grid="${active.dataset.grid}"]` : null)
+        : null;
+      panel.innerHTML = gridPanelBody(saved, monitor, {sources: draft.sources, outputs: draft.outputs, dirty: isDirty(), busy, note});
+      if (focusSel) panel.querySelector(focusSel)?.focus();
     };
-    panel.innerHTML = `<div class="row-head"><strong class="title">Grid VSN1R</strong>
-      <label><input type="checkbox" name="enabled" ${settings.enabled ? 'checked' : ''}> Enable USB MIDI control</label></div>
-      <p class="muted">Top row selects a source. Bottom row selects speakers. The last key toggles dim. Press the knob to mute.</p>
-      ${keys('sources', sources, 4, 'Source')}${keys('outputs', outputs, 3, 'Output')}
-      <div class="toolbar"><button type="button" name="save">Save assignments</button>
-      <button type="button" name="auto">Use preset order</button><span role="status">${settings.sources.length ? 'Custom assignments' : 'Using preset order'}</span></div>`;
-    panel.onclick = async event => {
-      const action = event.target.name;
-      if (!['save', 'auto'].includes(action)) return;
-      const read = name => action === 'auto' ? [] : [...panel.querySelectorAll('select[name=' + name + ']')].map(s => s.value || null);
-      const body = {enabled: panel.querySelector('[name=enabled]').checked, sources: read('sources'), outputs: read('outputs')};
-      const status = panel.querySelector('[role=status]');
+
+    const postGrid = async (body, onSuccess) => {
+      busy = true;
+      note = {text: 'Saving…', tone: 'busy'};
+      draw();
       try {
         const response = await fetch('/api/grid', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-USB-AoIP': '1'}, body: JSON.stringify(body)});
-        if (!response.ok) throw new Error((await response.json()).error || 'Could not save assignments');
-        if (action === 'auto') await loadGrid(panel);
-        else status.textContent = 'Assignments saved';
-      } catch (err) { status.textContent = err.message; }
+        if (!response.ok) {
+          const data = await response.json().catch(() => ({}));
+          throw new Error(data.error || 'Could not save Grid settings');
+        }
+        onSuccess();
+      } catch (err) {
+        note = {text: err.message, tone: 'bad'};
+      } finally {
+        busy = false;
+        draw();
+      }
     };
-  } catch (err) { panel.textContent = err.message; }
+
+    panel.onchange = event => {
+      const select = event.target;
+      if (!select.matches('select[name][data-slot]')) return;
+      const slot = Number(select.dataset.slot);
+      if (select.name === 'sources' || select.name === 'outputs') {
+        draft[select.name][slot] = select.value || null;
+        note = null;
+        draw();
+      }
+    };
+
+    panel.onclick = async event => {
+      const button = event.target.closest('button[data-grid]');
+      if (!button || busy) return;
+      const action = button.dataset.grid;
+      if (action === 'enabled') {
+        const nextEnabled = !saved.enabled;
+        await postGrid({enabled: nextEnabled, sources: saved.sources, outputs: saved.outputs}, () => {
+          saved = {...saved, enabled: nextEnabled};
+          note = {text: nextEnabled ? 'USB MIDI control enabled' : 'USB MIDI control disabled', tone: ''};
+        });
+      } else if (action === 'save') {
+        if (gridDuplicates(draft.sources).size || gridDuplicates(draft.outputs).size) return;
+        const nextSources = [...draft.sources], nextOutputs = [...draft.outputs];
+        await postGrid({enabled: saved.enabled, sources: nextSources, outputs: nextOutputs}, () => {
+          saved = {...saved, sources: nextSources, outputs: nextOutputs};
+          note = {text: 'Assignments saved', tone: ''};
+        });
+      } else if (action === 'auto') {
+        await postGrid({enabled: saved.enabled, sources: [], outputs: []}, () => {
+          saved = {...saved, sources: [], outputs: []};
+          draft = {sources: gridResolveSlots([], sources, 4), outputs: gridResolveSlots([], outputs, 3)};
+          note = {text: 'Using preset order', tone: ''};
+        });
+      }
+    };
+
+    draw();
+  } catch (err) {
+    panel.innerHTML = `<div class="row-head split"><div><strong class="title">Grid VSN1R</strong> <span class="muted">USB MIDI monitor controller (MIO profile).</span></div><span class="tag">Unavailable</span></div>
+      <p class="muted">${esc(err.message || 'Grid settings unavailable')}</p>`;
+  }
 }
 
 // Operator-triggered snapshot. Health refreshes must never initiate scans.

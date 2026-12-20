@@ -994,7 +994,14 @@ function renderChrome() {
   $('#pill-text').textContent = state.text;
   pill.dataset.state = state.state; pill.title = state.title;
   const rate = health ? formatRate(health.audio?.sampleRate) : null;
-  $('#format-line').textContent = `${rate ? `${rate} · ` : ''}${health?.audio?.inputs ?? 16} in, ${health?.audio?.outputs ?? 16} out`;
+  const rateBox = $('#format-rate');
+  if (rateBox) {
+    rateBox.textContent = rate || '—';
+    rateBox.dataset.empty = rate ? 'false' : 'true';
+    rateBox.title = rate ? `Sample rate: ${rate}` : 'Sample rate unknown';
+  }
+  const channels = $('#format-channels');
+  if (channels) channels.textContent = `${health?.audio?.inputs ?? 16} in, ${health?.audio?.outputs ?? 16} out`;
   const name = deviceName(health);
   document.title = name || 'USB-AoIP';
   const brand = $('#brand-device');

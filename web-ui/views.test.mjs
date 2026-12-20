@@ -842,3 +842,73 @@ test('Dante rate control disabled (MADI): clear message, preview allowed, no syn
   // A scan without rateControl is treated as disabled.
   assert.equal(ratePlan({leader: 'L', devices: scan.devices}).canSync, false);
 });
+
+test('Grid VSN1R: 2x4 key deck + rotary knob, preset order vs custom, duplicates, unavailable IDs, no inline attrs', async () => {
+  const {gridPanelBody} = await import('./view-system.mjs');
+  const monitor = {
+    topology: {
+      sources: [{id: 'usb', label: 'Mac USB'}, {id: 'dante', label: 'Dante <1>'}],
+      sets: [
+        {id: 'mains', kind: 'speakers', label: 'Mains'},
+        {id: 'nearfield', kind: 'speakers', label: 'Nearfield'},
+        {id: 'phones', kind: 'headphones', label: 'Phones'},
+      ],
+    },
+  };
+  // Default: disabled, preset order
+  const def = gridPanelBody({enabled: false, sources: [], outputs: []}, monitor);
+  noInline(def, 'Grid VSN1R default');
+  assert.match(def, /data-grid="enabled" aria-pressed="false"[^>]*>USB MIDI: off</);
+  assert.match(def, /class="grid-surface is-off"/);
+  assert.equal((def.match(/<select name="sources"/g) || []).length, 4);
+  assert.equal((def.match(/<select name="outputs"/g) || []).length, 3);
+  assert.match(def, /Toggle dim/);
+  assert.match(def, /Rotary knob/);
+  assert.match(def, /Toggle mute/);
+  assert.match(def, /Dante &lt;1&gt;/);
+  assert.doesNotMatch(def, /Phones/, 'headphones stay independent of speaker output keys');
+  assert.match(def, /data-grid="auto" disabled/);
+  assert.match(def, /Using preset order/);
+
+  // Enabled with custom assignments, including an unavailable saved ID
+  const custom = gridPanelBody(
+    {enabled: true, sources: ['dante', 'gone', null, null], outputs: ['nearfield', null, null]},
+    monitor,
+  );
+  noInline(custom, 'Grid VSN1R custom');
+  assert.match(custom, /data-grid="enabled" aria-pressed="true"[^>]*>USB MIDI: on</);
+  assert.match(custom, /class="grid-surface"/);
+  assert.match(custom, /is-missing/);
+  assert.match(custom, /gone \(unavailable\)/);
+  assert.match(custom, /Custom assignments/);
+  assert.doesNotMatch(custom, /data-grid="auto" disabled/);
+
+  // Dirty + duplicate detection disables Save and flags conflicting slots
+  const dup = gridPanelBody(
+    {enabled: true, sources: [], outputs: []},
+    monitor,
+    {sources: ['usb', 'usb', null, null], outputs: ['mains', null, null], dirty: true},
+  );
+  assert.equal((dup.match(/class="grid-key is-dup"/g) || []).length, 2);
+  assert.match(dup, /data-grid="save" disabled/);
+  assert.match(dup, /tone-bad">Assign each item to only one button\.</);
+
+  // Dirty without duplicates highlights Save as primary
+  const dirty = gridPanelBody(
+    {enabled: true, sources: [], outputs: []},
+    monitor,
+    {sources: ['dante', 'usb', null, null], outputs: ['mains', null, null], dirty: true},
+  );
+  assert.match(dirty, /class="primary" data-grid="save"\s*>/);
+  assert.match(dirty, /tone-warn">Unsaved key assignments/);
+});
+
+test('Top bar holds the sample rate in a constant-width rate box', async () => {
+  const {readFileSync} = await import('node:fs');
+  const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
+  const css = readFileSync(new URL('./style.css', import.meta.url), 'utf8');
+  assert.match(html, /<span class="format-line" id="format-line"><span class="rate-box" id="format-rate"/);
+  assert.match(html, /<span class="format-channels" id="format-channels">/);
+  assert.match(css, /\.rate-box\s*\{[^}]*\bwidth:\s*[\d.]+(?:em|px|ch);[^}]*\bwhite-space:\s*nowrap;/);
+  assert.match(css, /\.rate-box\s*\{[^}]*\bfont-variant-numeric:\s*tabular-nums;/);
+});
