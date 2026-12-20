@@ -180,11 +180,15 @@ export function discoveryResults(scan) {
   const count = scan.devices.length;
   if (!count) return `<p class="muted">No Dante heartbeats detected at ${esc(when)}. Check the audio network connection and scan again.</p>`;
   const summary = {agree: 'Sample rates match', mixed: 'Sample rates differ', unknown: 'Rate comparison unavailable'}[scan.rateAgreement];
+  // Dante-clock mode (rate control enabled): the leader runs from PTP and
+  // external word clock is not used, so its lock state is not a fault.
+  const danteClock = !!scan.rateControl?.enabled;
   const rows = scan.devices.map(device => {
     const leader = scan.leader === device.id;
     const rate = device.rate ? esc(device.rate / 1000) + ' kHz' : 'Rate unknown';
-    const lock = device.clock?.locked;
-    const clock = lock === true ? 'Word clock locked' : lock === false ? 'Word clock unlocked' :
+    const lock = danteClock ? undefined : device.clock?.locked;
+    const clock = danteClock ? (leader ? 'Dante clock (word clock not used)' : '') :
+      lock === true ? 'Word clock locked' : lock === false ? 'Word clock unlocked' :
       leader ? ({failed: 'Clock request failed', 'no-match': 'Clock request skipped'}[scan.clockQuery] || 'Word clock unknown') : '';
     return `<div><dt><strong>${esc(device.name || device.id)}</strong>
       ${device.local ? '<span class="tag">This Pi</span>' : ''}${leader ? '<span class="tag on">PTP leader</span>' : ''}

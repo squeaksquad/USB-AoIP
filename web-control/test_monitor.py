@@ -5,12 +5,14 @@ and usb16x16-apply 1.11.0's monitor-limits and monitor-reference kinds and
 its modinfo fallback for the support bundle.
 Run from the repo root: python3 -m unittest web-control/test_monitor.py"""
 import io
+import http.client
 import json
 import os
 import re
 import stat
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -426,6 +428,50 @@ class MonitorServerCase(base.ServerCase):
         self.state = self.spool / "state"
         self.set_snapshot()
         self.write_status(status_text())
+        # The event streams' wakeup and its watcher, as main() wires them.
+        self.events = self.web.MonitorEvents()
+        self.web.Handler.monitor.events = self.events
+        self.web.Handler.monitor_events = self.events
+        self.events_stop = threading.Event()
+        collector = self.web.Handler.collector
+        threading.Thread(target=self.events.watch, args=(self.events_stop, lambda: self.web.monitor_signature(collector), 0.02),
+                         daemon=True).start()
+
+    def tearDown(self):
+        self.events.close()
+        self.events_stop.set()
+        super().tearDown()
+
+    def open_events(self, auth=True, headers=None):
+        """GET /api/monitor/events, the response left open for read_event."""
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        sent = dict(self.basic() if auth else {})
+        sent.update(headers or {})
+        connection.request("GET", "/api/monitor/events", headers=sent)
+        response = connection.getresponse()
+        self.addCleanup(connection.close)
+        return response
+
+    @staticmethod
+    def read_event(response):
+        """The next event as (name, data), or ("comment", text). None at the stream's end."""
+        name, data = None, []
+        while True:
+            line = response.readline()
+            if not line:
+                return None
+            line = line.decode().rstrip("\n")
+            if line == "":
+                if name or data:
+                    return name or "message", "\n".join(data)
+                continue
+            if line.startswith(":"):
+                return "comment", line[1:].strip()
+            field, _, value = line.partition(": ")
+            if field == "event":
+                name = value
+            elif field == "data":
+                data.append(value)
 
     def set_snapshot(self, dante="active", apply=True):
         self.web.Handler.collector._snapshot = {
@@ -613,6 +659,171 @@ class MonitorRouteTests(MonitorServerCase):
         self.clock.now += 2.5
         self.assertTrue(self.web.Handler.monitor.tick())
         self.assertEqual(self.web.parse_monitor_state((self.keep_dir / "state").read_text())[1]["sets"]["mains"]["levelDb"], -10.0)
+
+
+class MonitorEventsTests(MonitorServerCase):
+    """GET /api/monitor/events: Server-Sent Events carrying GET /api/monitor's answer."""
+
+    def next_monitor(self, response, want=lambda body: True, tries=10):
+        for _ in range(tries):
+            event = self.read_event(response)
+            self.assertIsNotNone(event, "the stream ended")
+            if event[0] == "monitor":
+                body = json.loads(event[1])
+                if want(body):
+                    return body
+        self.fail("no matching monitor event")
+
+    def test_the_first_event_is_the_monitor_answer_at_once(self):
+        response = self.open_events()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.getheader("Content-Type"), "text/event-stream; charset=utf-8")
+        self.assertEqual(response.getheader("Cache-Control"), "no-cache")
+        self.assertEqual(response.getheader("X-Accel-Buffering"), "no")
+        first = self.next_monitor(response)
+        self.assertEqual(first, self.get())
+
+    def test_a_knob_move_is_pushed(self):
+        response = self.open_events()
+        self.next_monitor(response)
+        started = time.monotonic()
+        status, _ = self.post({"set": "mains", "levelDb": -40})
+        self.assertEqual(status, 200)
+        pushed = self.next_monitor(response, lambda b: b["state"]["sets"]["mains"]["levelDb"] == -40.0)
+        self.assertEqual(pushed["seq"], 1)
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_a_change_the_store_writes_without_a_post_is_pushed(self):
+        """The Grid worker's path: MonitorStore.change straight from a thread."""
+        response = self.open_events()
+        self.next_monitor(response)
+        status, _ = self.web.monitor_available(self.web.Handler.collector.snapshot())
+        self.web.Handler.monitor.change({"set": "mains", "levelDb": -25.0}, status, 0.0)
+        self.next_monitor(response, lambda b: b["state"]["sets"]["mains"]["levelDb"] == -25.0)
+
+    def test_an_owner_status_change_is_pushed(self):
+        response = self.open_events()
+        self.next_monitor(response)
+        self.write_status(status_text(seq="8", active="phones"))
+        pushed = self.next_monitor(response, lambda b: b["effective"]["active"] == "phones")
+        self.assertEqual(pushed["effective"]["seq"], 8)
+
+    def test_the_dante_unit_stopping_is_pushed(self):
+        response = self.open_events()
+        self.next_monitor(response)
+        self.set_snapshot(dante="inactive")
+        pushed = self.next_monitor(response, lambda b: b["available"] is False)
+        self.assertIn("inactive", pushed["reason"])
+
+    def test_a_quiet_stream_sends_keepalives(self):
+        with mock.patch.object(self.web, "MONITOR_KEEPALIVE_S", 0.1):
+            response = self.open_events()
+            self.next_monitor(response)
+            self.assertEqual(self.read_event(response), ("comment", "keepalive"))
+
+    def test_streams_past_the_limit_get_503_and_others_are_served(self):
+        self.events = self.web.MonitorEvents(limit=2)
+        self.web.Handler.monitor_events = self.events
+        streams = [self.open_events() for _ in range(2)]
+        for response in streams:
+            self.assertEqual(response.status, 200)
+            self.next_monitor(response)
+        status, response, data = self.call("GET", "/api/monitor/events")
+        self.assertEqual(status, 503)
+        self.assertFalse(json.loads(data)["ok"])
+        # Ordinary requests still answer while the streams hold their threads.
+        self.assertTrue(self.get()["available"])
+        status, _, _ = self.call("GET", "/api/health")
+        self.assertEqual(status, 200)
+
+    def test_a_slot_is_given_back_when_a_client_goes(self):
+        self.events = self.web.MonitorEvents(limit=1)
+        self.web.Handler.monitor_events = self.events
+        response = self.open_events()
+        self.next_monitor(response)
+        response.close()
+        # The stream finds the client gone at its next write: a change or a keepalive.
+        with mock.patch.object(self.web, "MONITOR_KEEPALIVE_S", 0.05):
+            deadline = time.monotonic() + 3
+            while self.events.streams and time.monotonic() < deadline:
+                self.events.notify()
+                time.sleep(0.05)
+        self.assertEqual(self.events.streams, 0)
+        again = self.open_events()
+        self.assertEqual(again.status, 200)
+
+    def test_close_ends_every_stream(self):
+        streams = [self.open_events() for _ in range(3)]
+        for response in streams:
+            self.next_monitor(response)
+        self.assertEqual(self.events.streams, 3)
+        self.events.close()
+        for response in streams:
+            while self.read_event(response) is not None:
+                pass
+        deadline = time.monotonic() + 2
+        while self.events.streams and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.events.streams, 0)
+        status, _, _ = self.call("GET", "/api/monitor/events")
+        self.assertEqual(status, 503, "no new stream after close")
+
+    def test_no_event_source_answers_503(self):
+        self.web.Handler.monitor_events = None
+        status, _, _ = self.call("GET", "/api/monitor/events")
+        self.assertEqual(status, 503)
+
+    def test_head_sends_the_headers_only(self):
+        status, response, data = self.call("HEAD", "/api/monitor/events")
+        self.assertEqual((status, data), (200, b""))
+        self.assertEqual(response.getheader("Content-Type"), "text/event-stream; charset=utf-8")
+        self.assertEqual(self.events.streams, 0)
+
+    def test_signed_out_is_challenged(self):
+        status, response, _ = self.call("GET", "/api/monitor/events", auth=False)
+        self.assertEqual(status, 401)
+        self.assertEqual(self.events.streams, 0)
+
+
+class MonitorEventsUnitTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.web = base.load(base.make_spool(Path(tmp.name)), Path(tmp.name) / "aes67.conf")
+
+    def test_the_watcher_notifies_only_on_a_change_and_only_with_a_stream(self):
+        events = self.web.MonitorEvents()
+        values = iter([1, 1, 2, 2, 2, 3] + [3] * 1000)
+        looks = []
+
+        def signature():
+            value = next(values)
+            looks.append(value)
+            return value
+        stop = threading.Event()
+        thread = threading.Thread(target=events.watch, args=(stop, signature, 0.005), daemon=True)
+        thread.start()
+        time.sleep(0.05)
+        self.assertEqual(looks, [], "no stream: no look")
+        self.assertTrue(events.acquire())
+        deadline = time.monotonic() + 2
+        while len(looks) < 8 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(events.generation, 2)
+        events.release()
+        stop.set()
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+
+    def test_close_wakes_a_waiter_and_refuses_new_streams(self):
+        events = self.web.MonitorEvents()
+        got = []
+        thread = threading.Thread(target=lambda: got.append(events.wait(events.generation, 10)), daemon=True)
+        thread.start()
+        events.close()
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(events.acquire())
 
 
 class MonitorApplyRouteTests(MonitorServerCase):

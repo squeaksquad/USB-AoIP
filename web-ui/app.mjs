@@ -10,7 +10,7 @@ import { resetBand } from './reset-band.mjs';
 import { getBus, applyBusLayout, setHeadphoneMode, setHeadphonePair, setHeadphoneMatrix, createHeadphoneBus, removeBus, setBusEqLink, setBusOutputs, speakerGroupSourceIds, addSpeakerSet, speakerSetSize, subShareChoices } from './buses.mjs';
 import { resetEq, setEqBypass, mirrorLinkedEq, exportEq, importEq } from './eq-tools.mjs';
 import { polarityNote } from './crossover-notes.mjs';
-import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, deviceModeLabel, formatRate, deviceName, fetchLogs, systemFacts, browserStore, piStore, POLL_MS, requestProfile, fetchApplyStatus, applyFinished, applyLine, applyStepLabel, profileChoices, APPLY_POLL_MS, compileDraft, compileOtherRates, runningRate, monitorEngine, presetSummary, requestPreset, removePreset, userPresets, fetchMeters, METER_POLL_MS, liveState, requestLive, requestCommit, awaitReceipt, requestShutdown, requestReboot, requestRestartAudio, requestRestartClock, requestPtpTimestamps, requestBundle, requestPassword, fetchSupportBundle, stackTerms, statusCards, meterRows, TAP_MAX_CHANNELS, preFaderBank, fetchMonitor, postMonitor, requestMonitorLimits, requestMonitorReference, sourcesEngine, sourcesProblem, stripsEngine, stripsProblem, sourceBanks, sourceGrMap, usbReturnEngine, deviceIo, deviceUsbReturn, requestUsbReturn, danteRxProblem, danteTxEngine, deviceDanteTx, requestDanteTx, danteTxProblem } from './backend.mjs';
+import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, deviceModeLabel, formatRate, deviceName, fetchLogs, systemFacts, browserStore, piStore, POLL_MS, requestProfile, fetchApplyStatus, applyFinished, applyLine, applyStepLabel, profileChoices, APPLY_POLL_MS, compileDraft, compileOtherRates, runningRate, monitorEngine, presetSummary, requestPreset, removePreset, userPresets, fetchMeters, METER_POLL_MS, liveState, requestLive, requestCommit, awaitReceipt, requestShutdown, requestReboot, requestRestartAudio, requestRestartClock, requestPtpTimestamps, requestBundle, requestPassword, fetchSupportBundle, stackTerms, statusCards, meterRows, TAP_MAX_CHANNELS, preFaderBank, fetchMonitor, MonitorStream, postMonitor, requestMonitorLimits, requestMonitorReference, sourcesEngine, sourcesProblem, stripsEngine, stripsProblem, sourceBanks, sourceGrMap, usbReturnEngine, deviceIo, deviceUsbReturn, requestUsbReturn, danteRxProblem, danteTxEngine, deviceDanteTx, requestDanteTx, danteTxProblem } from './backend.mjs';
 import { confirmDialog, passwordProblem, actionNote, bundlePath, BUNDLE_FILE } from './actions.mjs';
 import { reduceMonitor, Overlay, patchKeys, monitorValues, MonitorSender, setPatch, patchKey, soloPress, mutePress, setLabels, controlRoom, safetyNotes, clampLevel, clampTrim, clampMax,
   monitorOffered, monitorKind, readGroups, saveGroups, addGroup, removeGroup, peakText, dbWords, ledRing, knobAngle, stateLine,
@@ -932,6 +932,7 @@ function render() {
   const anchorTop = anchorEl ? anchorEl.getBoundingClientRect().top : null;
   // Wide matrices scroll sideways on a phone: keep each one where it was.
   const sideways = sameTab ? [...view.querySelectorAll('.table-scroll')].map(el => el.scrollLeft) : [];
+  syncMonitorStream();
   if (tab === 'control') renderControl();
   else { view.dataset.tab = tab; view.innerHTML = tab === 'status' ? statusView(S) : tab === 'system' ? systemView(S) : processorView(S); }
   if (tab === 'system') {
@@ -1093,28 +1094,52 @@ function monitorFingerprint() {
 async function refreshMonitor() {
   if (!health || monitorReading) return;
   monitorReading = true;
-  try {
-    const next = reduceMonitor(await fetchMonitor());
-    if (next) {
-      monitor = next;
-      if (next.available) overlay.settle(next.effective.seq, Date.now());
-    }
-  } finally { monitorReading = false; }
+  let body = null;
+  try { body = await fetchMonitor(); } finally { monitorReading = false; }
+  applyMonitor(body);
+}
+
+/** One GET /api/monitor answer, polled or pushed (monitorStream): the same path either way. */
+function applyMonitor(body) {
+  if (!health) return;
+  const next = reduceMonitor(body);
+  if (next) {
+    monitor = next;
+    if (next.available) overlay.settle(next.effective.seq, Date.now());
+  }
   if (tab === 'control') {
-    // The monitor role has nowhere else to go: the tab says it is not available.
-    if (monitor && !monitor.available && operatorRole(role)) { toast(`The Control Room is not available: ${monitor.reason || 'the device did not say why'}`); tab = 'status'; render(); }
+    // Keep the operator on Control Room across brief restarts (e.g. rate switch or
+    // preset apply) whenever the device's engine supports the monitor; SSE restores it.
+    if (monitor && !monitor.available && operatorRole(role) && !monitorEngine(health)) { toast(`The Control Room is not available: ${monitor.reason || 'the device did not say why'}`); tab = 'status'; render(); }
     else if (knobDrag?.moved) return;
     else if (monitorFingerprint() !== lastMonitorFp || $('#view').dataset.tab !== 'control') renderControl();
   } else if (tab === 'system') renderLive();
 }
-setInterval(() => { if (tab === 'control' && monitorOffered(health) && !document.hidden) refreshMonitor(); }, MONITOR_POLL_MS);
+// The Control Room's event stream: open while the tab is on screen and the
+// device offers (or supports) the monitor; the poll below stands in while it is
+// not healthy (no EventSource, refused, reconnecting).
+// Made at the first sync (render may run before this line is reached).
+let monitorStream = null;
+function monitorStreamWanted() { return tab === 'control' && (monitorOffered(health) || monitorEngine(health)) && !document.hidden; }
+function syncMonitorStream() {
+  monitorStream ??= new MonitorStream({onMonitor: applyMonitor});
+  monitorStream.want(monitorStreamWanted());
+}
+setInterval(() => {
+  syncMonitorStream();
+  if (monitorStreamWanted() && !monitorStream.healthy) refreshMonitor();
+}, MONITOR_POLL_MS);
 
 function controlHtml() {
   if (!operatorRole(role) && (!monitorOffered(health) || (monitor && !monitor.available))) {
     crModel = null;
     return controlUnavailableView(monitorOffered(health) ? monitor.reason : health?.control?.monitor?.reason || '');
   }
-  if (!monitor?.available) { crModel = null; return '<p class="muted">Reading the Control Room from the device…</p>'; }
+  if (!monitor?.available) {
+    crModel = null;
+    const reason = monitor && !monitor.available ? monitor.reason : '';
+    return `<p class="muted">${reason ? `Control Room reconnecting (${esc(reason)})…` : 'Reading the Control Room from the device…'}</p>`;
+  }
   // The monitor role reads no presets: the labels are the device's own.
   const operator = operatorRole(role);
   crModel = controlRoom({model: monitor, values: monitorValues(monitor, overlay), labels: setLabels(monitor.sets, operator ? presetForLiveProfile(health)?.document : null),
@@ -2567,7 +2592,7 @@ async function pollHealth() {
     }
     if (!next) { cancelLiveCompile(); liveQueue.cancel(); liveLastSent = null; sender.cancel(); overlay.clear(); monitor = null; }
     // The Control Room is drawn only while the device offers it.
-    if (tab === 'control' && !monitorOffered(next) && operator) { tab = 'status'; render(); }
+    if (tab === 'control' && !monitorOffered(next) && !monitorEngine(next) && operator) { tab = 'status'; render(); }
     if (tab === 'control' && monitorOffered(next) && !monitor) refreshMonitor();
     if (tab === 'system' && monitorKind(next, 'monitor-limits')) refreshMonitor();
     // Self-heal: the engine runs something other than what this page last
@@ -2597,6 +2622,7 @@ function startPolling() {
   pollTimer = setInterval(() => { if (!document.hidden) pollHealth(); }, POLL_MS);
 }
 document.addEventListener('visibilitychange', () => {
+  syncMonitorStream();
   if (!document.hidden) {
     pollHealth();
     if ((tab === 'control' && monitorOffered(health)) || (tab === 'system' && monitorKind(health, 'monitor-limits'))) refreshMonitor();

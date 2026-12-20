@@ -1226,3 +1226,77 @@ test('a 32-channel device says 32 in the header, the cards and the device panel 
   assert.match(meterRows(null, true)[0].note, /USB 1–16/);
   assert.equal(meterRows(null)[0].note, 'USB, before the processing');
 });
+
+// ---- the Control Room's event stream (GET /api/monitor/events)
+import { MonitorStream, parseMonitorEvent, MONITOR_EVENTS_PATH, METER_POLL_MS } from './backend.mjs';
+
+class FakeSource {
+  constructor(url) { this.url = url; this.readyState = 0; this.closed = false; this.listeners = {}; FakeSource.made.push(this); }
+  addEventListener(name, fn) { (this.listeners[name] ??= []).push(fn); }
+  emit(name, event = {}) { for (const fn of this.listeners[name] ?? []) fn(event); }
+  close() { this.closed = true; this.readyState = 2; }
+}
+FakeSource.made = [];
+const monitorBody = seq => ({ok: true, available: true, version: 1, seq, state: {}, effective: {seq}, topology: {sets: []}, limits: {}});
+
+test('meters are read at the tap\'s own 20 Hz', () => {
+  assert.equal(METER_POLL_MS, 50);
+});
+
+test('parseMonitorEvent takes GET /api/monitor\'s body and nothing else', () => {
+  assert.deepEqual(parseMonitorEvent(JSON.stringify(monitorBody(3))), monitorBody(3));
+  assert.equal(parseMonitorEvent('{"ok":false}'), null);
+  assert.equal(parseMonitorEvent('[1]'), null);
+  assert.equal(parseMonitorEvent('not json'), null);
+});
+
+test('MonitorStream: opens on want, is healthy after an event, hands the body on, closes on unwant', () => {
+  FakeSource.made = [];
+  const got = [];
+  const stream = new MonitorStream({onMonitor: body => got.push(body.seq), create: url => new FakeSource(url)});
+  stream.want(true);
+  stream.want(true);
+  assert.equal(FakeSource.made.length, 1, 'one stream, however often it is wanted');
+  const source = FakeSource.made[0];
+  assert.equal(source.url, MONITOR_EVENTS_PATH);
+  assert.equal(stream.healthy, false, 'not healthy before the first event: the poll still runs');
+  source.readyState = 1;
+  source.emit('monitor', {data: JSON.stringify(monitorBody(5))});
+  source.emit('monitor', {data: 'garbage'});
+  assert.deepEqual(got, [5]);
+  assert.equal(stream.healthy, true);
+  stream.want(false);
+  assert.equal(source.closed, true);
+  assert.equal(stream.healthy, false);
+  source.emit('monitor', {data: JSON.stringify(monitorBody(6))});
+  assert.deepEqual(got, [5], 'a closed stream hands nothing on');
+});
+
+test('MonitorStream: a reconnecting stream is not healthy; one the browser gave up on waits before trying again', () => {
+  FakeSource.made = [];
+  let now = 1000;
+  const stream = new MonitorStream({onMonitor: () => {}, create: url => new FakeSource(url), now: () => now, retryMs: 30000});
+  stream.want(true);
+  const first = FakeSource.made[0];
+  first.emit('monitor', {data: JSON.stringify(monitorBody(1))});
+  assert.equal(stream.healthy, true);
+  first.readyState = 0; first.emit('error');
+  assert.equal(stream.healthy, false, 'reconnecting: the poll stands in');
+  assert.equal(first.closed, false, 'EventSource reconnects by itself');
+  first.emit('monitor', {data: JSON.stringify(monitorBody(2))});
+  assert.equal(stream.healthy, true, 'back after the reconnect');
+  first.readyState = 2; first.emit('error');   // e.g. a 503: too many streams
+  assert.equal(stream.healthy, false);
+  stream.want(true);
+  assert.equal(FakeSource.made.length, 1, 'not again at once');
+  now += 30000;
+  stream.want(true);
+  assert.equal(FakeSource.made.length, 2, 'tried again after the wait');
+});
+
+test('MonitorStream: without EventSource it never opens and is never healthy', () => {
+  const stream = new MonitorStream({onMonitor: () => {}, create: null});
+  stream.want(true);
+  assert.equal(stream.healthy, false);
+  assert.equal(stream.source, null);
+});

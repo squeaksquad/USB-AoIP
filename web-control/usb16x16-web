@@ -90,7 +90,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse, parse_qs
 
-VERSION = "1.21.0"
+VERSION = "1.22.0"
 
 RUN_DIR = Path(os.environ.get("USB16X16_RUN_DIR", "/run/usb16x16"))
 DAEMON_API = os.environ.get("USB16X16_DAEMON_API", "http://127.0.0.1:8080")
@@ -270,7 +270,16 @@ SECURITY_HEADERS = (
 HSTS = "max-age=31536000"
 # What a request without credentials may reach under --open-monitor
 # (Handler.open_route): these reads, the static files, and POST /api/monitor.
-OPEN_MONITOR_READS = frozenset(("/api/health", "/api/meters", "/api/monitor"))
+OPEN_MONITOR_READS = frozenset(("/api/health", "/api/meters", "/api/monitor", "/api/monitor/events"))
+# GET /api/monitor/events (Server-Sent Events): at most this many streams at
+# once, each holding one of MAX_CONCURRENT_CONNECTIONS' threads; one more is
+# answered 503 and the page polls GET /api/monitor instead. A comment line is
+# sent after this long without an event, so a gone client is found by a write.
+MONITOR_STREAMS_MAX = 8
+MONITOR_KEEPALIVE_S = 15.0
+# How often the one watcher thread stats the owner's status file, the limits
+# file and the Dante unit's state while a stream is open (never otherwise).
+MONITOR_WATCH_S = 0.1
 
 # What a state-changing request must carry (see Handler.cross_site_refusal).
 CSRF_HEADER = "X-USB-AoIP"
@@ -1281,7 +1290,7 @@ class Collector:
                      "startCheck": parse_startcheck(read_text(STARTCHECK_STATUS, 1024))}
             meters = read_meters()
             state["meters"] = {"available": meters["available"], "endpoint": "/api/meters",
-                               "pollMsMin": 100, "reason": meters.get("reason", ""),
+                               "pollMsMin": 50, "reason": meters.get("reason", ""),
                                "windowMs": meters.get("windowMs"), "stages": sorted(meters.get("taps", {}))}
             return state
         state: dict = {"bridge": {"present": False}}
@@ -1332,7 +1341,7 @@ class Collector:
         state["dspLive"] = read_live_status()
         meters = read_meters()
         state["meters"] = {"available": meters["available"], "endpoint": "/api/meters",
-                           "pollMsMin": 100, "reason": meters.get("reason", ""),
+                           "pollMsMin": 50, "reason": meters.get("reason", ""),
                            "windowMs": meters.get("windowMs"), "stages": sorted(meters.get("taps", {}))}
         return state
 
@@ -3808,7 +3817,15 @@ class MonitorStore:
         # one says MONITOR v=2), and the version of the run file now there.
         self.version = 1
         self.run_version = 0
+        # MonitorEvents told of every state this store writes (main and the tests set it).
+        self.events: "MonitorEvents | None" = None
         self.load()
+
+    def _changed(self) -> None:
+        """A new state is written: wake the persister and the event streams."""
+        self._wake.set()
+        if self.events is not None:
+            self.events.notify()
 
     def load(self) -> None:
         for path, is_run in ((self.run_path, True), (self.keep_path, False)):
@@ -3858,7 +3875,7 @@ class MonitorStore:
             return
         self.state, self.seq, self.run_written = state, seq, True
         self.dirty, self.last_change = True, self.clock()
-        self._wake.set()
+        self._changed()
 
     def follow_version(self, status: dict | None) -> None:
         """The version to write is the last valid status's (no status: keep
@@ -3881,7 +3898,7 @@ class MonitorStore:
             return
         self.state, self.seq = state, self.seq + 1
         self.dirty, self.last_change = True, self.clock()
-        self._wake.set()
+        self._changed()
 
     def write_run(self, seq: int, state: dict) -> None:
         write_monitor_file(self.run_path, render_monitor_state(seq, state, self.version).encode("ascii"))
@@ -3977,7 +3994,7 @@ class MonitorStore:
             self.write_run(seq, state)
             self.state, self.seq, self.run_written = state, seq, True
             self.dirty, self.last_change = True, self.clock()
-            self._wake.set()
+            self._changed()
             return self.shown(state), seq
 
     def shown(self, state: dict) -> dict:
@@ -4067,6 +4084,90 @@ class MonitorStore:
                     stop.set = orig_set
                 except AttributeError:
                     pass
+
+
+class MonitorEvents:
+    """The wakeup behind GET /api/monitor/events: a generation counter under
+    a Condition. MonitorStore bumps it on every state it writes (a POST, the
+    Grid worker, an adopt); `watch` bumps it when the owner's status file,
+    root's limits file or the Dante unit's state changes. A stream waits for
+    the generation to move, builds the same answer as GET /api/monitor and
+    sends it when it differs from the last one it sent. `close` ends every
+    stream (shutdown). Nothing here reads a file: the watcher only stats."""
+
+    def __init__(self, limit: int = MONITOR_STREAMS_MAX) -> None:
+        self._cond = threading.Condition()
+        self.generation = 0
+        self.closed = False
+        self.streams = 0
+        self._slots = threading.BoundedSemaphore(limit)
+
+    def notify(self) -> None:
+        with self._cond:
+            self.generation += 1
+            self._cond.notify_all()
+
+    def close(self) -> None:
+        with self._cond:
+            self.closed = True
+            self._cond.notify_all()
+
+    def acquire(self) -> bool:
+        """A stream's slot, without waiting; False when all are taken or closed."""
+        if self.closed or not self._slots.acquire(blocking=False):
+            return False
+        with self._cond:
+            self.streams += 1
+            self._cond.notify_all()
+        return True
+
+    def release(self) -> None:
+        with self._cond:
+            self.streams -= 1
+        self._slots.release()
+
+    def wait(self, seen: int, timeout: float) -> int:
+        """The generation once it differs from `seen`, or after `timeout`."""
+        with self._cond:
+            self._cond.wait_for(lambda: self.closed or self.generation != seen, timeout)
+            return self.generation
+
+    def watch(self, stop: threading.Event, signature, period: float = MONITOR_WATCH_S) -> None:
+        """While at least one stream is open, look at `signature()` every
+        `period` and notify when it changes. Idle (no stream) it sleeps on
+        the condition and costs nothing."""
+        last = None
+        while not stop.is_set() and not self.closed:
+            with self._cond:
+                if self.streams == 0:
+                    last = None
+                    self._cond.wait_for(lambda: self.streams > 0 or self.closed or stop.is_set(), 1.0)
+                    continue
+            try:
+                now = signature()
+            except Exception as error:     # a look that fails is tried again next period
+                print(f"monitor events: {error}", file=sys.stderr, flush=True)
+                now = last
+            if last is not None and now != last:
+                self.notify()
+            last = now
+            stop.wait(period)
+
+
+def _file_identity(path) -> tuple | None:
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return (info.st_mtime_ns, info.st_size, info.st_ino)
+
+
+def monitor_signature(collector) -> tuple:
+    """What GET /api/monitor's answer depends on besides the state this
+    service writes: the owner's status file, root's limits and whether the
+    Dante unit is up. Stats only."""
+    unit = (((collector.snapshot().get("services") or {}).get("dante")) or {}).get("state")
+    return (stack(), unit, _file_identity(MONITOR_STATUS), _file_identity(APPLY_STATE / MONITOR_LIMITS))
 
 
 # ------------------------------------------------------------------ presets
@@ -4458,7 +4559,9 @@ def sync_dante(body, collector):
             raise ValueError("The endpoint rate changed or the endpoint is not ready")
         if (not port or port[0] != "Slave" or port[1][:16] != body["leader"]
                 or snapshot.get("clock", {}).get("state") != "locked"):
-            raise ValueError("The Pi is not following the configured PTP leader")
+            # Statime can leave Slave for a moment while the leader changes
+            # band; synchronize() waits this out for a few seconds.
+            raise control.NotSettled("The Pi is not following the configured PTP leader")
 
     def send(source, target, rate):
         control.send_rate(AOIP_INTERFACE, source, target, rate)
@@ -4513,6 +4616,8 @@ class Handler(BaseHTTPRequestHandler):
     role: str = "operator"
     # The monitor's state (MonitorStore); None until main() makes it.
     monitor: "MonitorStore | None" = None
+    # The event streams' wakeup (MonitorEvents); None: GET /api/monitor/events answers 503.
+    monitor_events: "MonitorEvents | None" = None
 
     # ---- plumbing
 
@@ -4559,6 +4664,8 @@ class Handler(BaseHTTPRequestHandler):
         ("GET", "/api/monitor"),
         ("HEAD", "/api/monitor"),
         ("POST", "/api/monitor"),
+        ("GET", "/api/monitor/events"),
+        ("HEAD", "/api/monitor/events"),
         ("GET", "/api/apply/status"),
         ("HEAD", "/api/apply/status"),
     ))
@@ -4646,8 +4753,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def open_route(self, route: str) -> bool:
         """Whether a request without credentials may have this route: only
-        under --open-monitor, and only the static files, the three reads the
-        Control Room polls, and its knob route. /signin is never open."""
+        under --open-monitor, and only the static files, the reads the
+        Control Room polls (and its event stream), and its knob route. /signin is never open."""
         if not self.open_monitor:
             return False
         if self.command in ("GET", "HEAD"):
@@ -4783,6 +4890,8 @@ class Handler(BaseHTTPRequestHandler):
             # Fresh on every request, as /api/meters: a stat of the owner's
             # status file, parsed again only when it changed.
             self.api_monitor_get()
+        elif route == "/api/monitor/events":
+            self.api_monitor_events()
         elif route == "/api/apply/status":
             # Read fresh rather than from the 1 Hz snapshot: the page polls
             # this while an operation runs and it is one small file.
@@ -5445,20 +5554,77 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- the monitor (phase 3)
 
-    def api_monitor_get(self) -> None:
+    def monitor_document(self) -> dict:
         """The state the page asked for, what the owner has in force, the
-        running preset's sets and outputs, and root's limits."""
+        running preset's sets and outputs, and root's limits: GET
+        /api/monitor's answer, and each monitor event's data."""
         limits = read_monitor_limits()
         status, reason = monitor_available(self.collector.snapshot())
         if status is None or self.monitor is None:
-            self.send_json({"ok": True, "available": False,
-                            "reason": reason or "This service was started without a monitor state.",
-                            "limits": limits})
-            return
+            return {"ok": True, "available": False,
+                    "reason": reason or "This service was started without a monitor state.",
+                    "limits": limits}
         state, seq = self.monitor.view(status)
-        self.send_json({"ok": True, "available": True, "version": monitor_status_version(status), "state": state,
-                        "effective": monitor_effective(status), "topology": monitor_topology(status),
-                        "limits": limits, "seq": seq})
+        return {"ok": True, "available": True, "version": monitor_status_version(status), "state": state,
+                "effective": monitor_effective(status), "topology": monitor_topology(status),
+                "limits": limits, "seq": seq}
+
+    def api_monitor_get(self) -> None:
+        self.send_json(self.monitor_document())
+
+    def api_monitor_events(self) -> None:
+        """GET /api/monitor/events: Server-Sent Events. One `monitor` event
+        at once, then one whenever the answer of GET /api/monitor changes
+        (MonitorEvents wakes the stream), and a comment after
+        MONITOR_KEEPALIVE_S of quiet. 503 when MONITOR_STREAMS_MAX are open
+        or there is no event source: the page polls then. The stream ends
+        when the client goes (a write fails) or the service stops."""
+        events = self.monitor_events
+        if events is None or not events.acquire():
+            self.send_response(HTTPStatus.SERVICE_UNAVAILABLE)
+            body = json.dumps({"ok": False, "error": "Too many monitor event streams; poll /api/monitor"}).encode()
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Retry-After", "30")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+            return
+        try:
+            self.close_connection = True
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            self.wfile.write(b"retry: 2000\n\n")
+            sent, seen = None, events.generation
+            quiet_since = time.monotonic()
+            while not events.closed:
+                body = json.dumps(self.monitor_document(), separators=(",", ":")).encode()
+                if body != sent:
+                    self.wfile.write(b"event: monitor\ndata: " + body + b"\n\n")
+                    self.wfile.flush()
+                    sent, quiet_since = body, time.monotonic()
+                while not events.closed:
+                    left = MONITOR_KEEPALIVE_S - (time.monotonic() - quiet_since)
+                    if left <= 0:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        quiet_since = time.monotonic()
+                        continue
+                    now = events.wait(seen, left)
+                    if now != seen:
+                        seen = now
+                        break
+        except (OSError, ValueError):
+            pass    # the client went (or the socket closed under us at shutdown)
+        finally:
+            events.release()
 
     def api_monitor_post(self) -> None:
         """A knob move: a patch merged into the state and the state file
@@ -5916,6 +6082,9 @@ def main() -> int:
     Handler.open_monitor = arguments.open_monitor
     monitor = MonitorStore(Path(arguments.monitor_run_dir), Path(arguments.monitor_state_dir))
     Handler.monitor = monitor
+    events = MonitorEvents()
+    monitor.events = events
+    Handler.monitor_events = events
     monitor_stop = threading.Event()
 
     thread = threading.Thread(target=collector.loop, name="collector", daemon=True)
@@ -5925,6 +6094,8 @@ def main() -> int:
 
     grid = threading.Thread(target=grid_worker, args=(monitor_stop, monitor, collector), name="grid", daemon=True)
     grid.start()
+    threading.Thread(target=events.watch, args=(monitor_stop, lambda: monitor_signature(collector)),
+                     name="monitor-events", daemon=True).start()
     if stack() == "dante" and os.environ.get("USB_AOIP_DANTE_FOLLOW_USB") == "1":
         config = discovery_modules()[1].policy(os.environ)
         if config["follow"]:
@@ -5953,6 +6124,7 @@ def main() -> int:
         pass
     finally:
         collector.stop()
+        events.close()      # every open event stream ends at its next wakeup
         monitor_stop.set()
         grid.join(timeout=1)
         monitor.flush()

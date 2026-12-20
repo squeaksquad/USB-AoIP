@@ -19,8 +19,9 @@ OPEN = (
     ("GET", "/"), ("HEAD", "/"), ("GET", "/index.html"),
     ("GET", "/api/health"), ("HEAD", "/api/health"),
     ("GET", "/api/meters"), ("GET", "/api/monitor"), ("HEAD", "/api/monitor"),
-    ("POST", "/api/monitor"),
+    ("HEAD", "/api/monitor/events"), ("POST", "/api/monitor"),
 )
+# GET /api/monitor/events is open too; it is a stream, so tested on its own below.
 
 # Every other route in do_GET, do_POST, do_PUT and do_DELETE, and some that
 # are not routes at all.
@@ -73,6 +74,12 @@ class FlagOffTests(OpenMonitorCase):
                 self.assertIn("Basic", response.getheader("WWW-Authenticate") or "")
         self.assertFalse((self.run_dir / "state").exists(), "no knob move got through")
 
+    def test_the_event_stream_challenges_an_unsigned_request(self):
+        status, response, _ = self.call("GET", "/api/monitor/events", auth=False)
+        self.assertEqual(status, 401)
+        self.assertIn("Basic", response.getheader("WWW-Authenticate") or "")
+        self.assertEqual(self.events.streams, 0)
+
     def test_signin_exists_without_the_flag(self):
         status, response, _ = self.call("GET", "/signin")
         self.assertEqual((status, response.getheader("Location")), (303, "/"))
@@ -82,6 +89,13 @@ class FlagOffTests(OpenMonitorCase):
 
 
 class FlagOnTests(OpenMonitorCase):
+    def test_the_event_stream_answers_an_unsigned_request(self):
+        response = self.open_events(auth=False)
+        self.assertEqual(response.status, 200)
+        name, data = self.read_event(response)
+        self.assertEqual(name, "monitor")
+        self.assertTrue(json.loads(data)["available"])
+
     def test_the_open_routes_answer_an_unsigned_request(self):
         for method, path in OPEN:
             with self.subTest(method=method, path=path):

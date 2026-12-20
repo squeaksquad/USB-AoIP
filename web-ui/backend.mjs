@@ -10,10 +10,10 @@
 export const HEALTH_PATH = '/api/health';
 export const POLL_MS = 2000;
 // The bridge's meter tap (2026-09-11): one window every 50 ms on the Pi, read
-// at up to 10 Hz while the Outputs page is visible. Absent or stale, the page
-// draws its synthetic display activity, labelled as such.
+// at up to 20 Hz (the tap's own rate) while a page with meters is visible.
+// Absent or stale, the page draws its synthetic display activity, labelled as such.
 export const METERS_PATH = '/api/meters';
-export const METER_POLL_MS = 100;
+export const METER_POLL_MS = 50;
 
 import { actionNote, isActionReceipt } from './actions.mjs';
 import { isDefaultUsbOnlySources, USB_RETURN_CHANNELS, DANTE_TX_CHANNELS } from './sources.mjs';
@@ -1146,6 +1146,67 @@ export async function fetchMonitor(fetchImpl = globalThis.fetch, signal) {
     const body = await response.json();
     return isObject(body) && body.ok === true ? body : null;
   } catch { return null; }
+}
+
+// GET /api/monitor/events: Server-Sent Events, each `monitor` event's data
+// the same body as GET /api/monitor, sent at once and on every change (a knob
+// move from any browser or the Grid, the owner's status, the limits). The
+// page polls GET /api/monitor only while no stream is healthy. A stream the
+// service refused (503: too many open) or that closed for good is tried again
+// after MONITOR_STREAM_RETRY_MS; a dropped one EventSource reconnects itself.
+export const MONITOR_EVENTS_PATH = '/api/monitor/events';
+export const MONITOR_STREAM_RETRY_MS = 30000;
+
+/** A monitor event's data as the body fetchMonitor would give, or null. */
+export function parseMonitorEvent(data) {
+  try {
+    const body = JSON.parse(String(data));
+    return isObject(body) && body.ok === true ? body : null;
+  } catch { return null; }
+}
+
+/** The Control Room's event stream. `want(true)` opens it (unless a recent
+ * failure says wait), `want(false)` closes it; `healthy` is true only while
+ * it is open and has delivered an event, so the caller's poll stands in
+ * otherwise. `create(url)` makes the EventSource (injectable for tests);
+ * without EventSource in the browser the stream is never healthy. */
+export class MonitorStream {
+  constructor({onMonitor, create, now = () => Date.now(), retryMs = MONITOR_STREAM_RETRY_MS} = {}) {
+    this.onMonitor = onMonitor;
+    this.create = create ?? (globalThis.EventSource ? url => new globalThis.EventSource(url) : null);
+    this.now = now; this.retryMs = retryMs;
+    this.source = null; this.live = false; this.failedAt = null;
+  }
+
+  get healthy() { return Boolean(this.source && this.live); }
+
+  want(on) {
+    if (!on) { this.close(); return; }
+    if (this.source || !this.create) return;
+    if (this.failedAt !== null && this.now() - this.failedAt < this.retryMs) return;
+    let source;
+    try { source = this.create(MONITOR_EVENTS_PATH); } catch { this.failedAt = this.now(); return; }
+    this.source = source; this.live = false;
+    source.addEventListener('monitor', event => {
+      if (this.source !== source) return;
+      const body = parseMonitorEvent(event.data);
+      if (!body) return;
+      this.live = true; this.failedAt = null;
+      this.onMonitor?.(body);
+    });
+    source.addEventListener('error', () => {
+      if (this.source !== source) return;
+      this.live = false;
+      // CLOSED (2): the browser gives up (a 503, a 401, a wrong type): wait, then try again.
+      if (source.readyState === 2) { this.failedAt = this.now(); this.close(); }
+    });
+  }
+
+  close() {
+    const source = this.source;
+    this.source = null; this.live = false;
+    try { source?.close(); } catch { /* already closed */ }
+  }
 }
 
 /** One change to the monitor ({set|sets, levelDb, ...}, {active}, {solo}, ...). Resolves with {seq, state}. */

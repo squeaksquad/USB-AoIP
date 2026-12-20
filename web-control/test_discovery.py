@@ -60,6 +60,28 @@ class DiscoveryTests(base.ServerCase):
             self.assertEqual(json.loads(data)["results"][0]["status"], "verified")
             send.assert_called_once_with(self.web.AOIP_INTERFACE, local["ip"], device["ip"], 48000)
 
+    def test_sync_waits_out_brief_ptp_flap(self):
+        self.web._stack['name'] = 'dante'
+        leader = "0200000000010000"
+        body = {"leader": leader, "rate": 48000, "devices": [leader]}
+        state = {"mode": {"running": True}, "profile": {"rate": 48000}, "clock": {"state": "locked"}}
+        device = {"id": leader, "ip": "192.0.2.2", "rate": 44100, "local": False}
+        local = {"id": "local", "ip": "192.0.2.1", "rate": 48000, "local": True}
+        scan = {"address": local["ip"], "leader": leader, "devices": [device, local]}
+        after = {**scan, "devices": [{**device, "rate": 48000}, local]}
+        slave = ("Slave", leader + "0001", 0)
+        ports = [slave, ("Listening", "", 0), slave]
+        _, module = self.web.discovery_modules()
+        with patch.dict(self.web.os.environ, {"USB_AOIP_DANTE_CLOCK": "dante", "USB_AOIP_DANTE_MANAGED": leader}), \
+                patch.object(self.web, 'scan_dante', side_effect=[scan, after]), \
+                patch.object(self.web, 'read_port_state', side_effect=ports), \
+                patch.object(self.web.Handler.collector, 'snapshot', return_value=state), \
+                patch.object(module.time, 'sleep') as sleep, \
+                patch.object(module, 'send_rate'):
+            result = self.web.sync_dante(body, self.web.Handler.collector)
+            self.assertTrue(result["ok"], result)
+            sleep.assert_called_once()
+
     def test_follow_only_new_usb_receipt_once(self):
         from unittest.mock import Mock
         import time

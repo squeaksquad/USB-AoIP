@@ -218,8 +218,9 @@ page on the management network use the Control Room without signing in.
 Operators still sign in for everything else.
 
 **What a request without a login may do.** It may load the page, read
-`/api/health`, `/api/meters` and `/api/monitor`, and send `POST
-/api/monitor`, the knob route. Nothing else: no preset, no Apply, no log, no
+`/api/health`, `/api/meters` and `/api/monitor`, open the monitor's event
+stream `/api/monitor/events` (web 1.22.0), and send `POST /api/monitor`, the
+knob route. Nothing else: no preset, no Apply, no log, no
 support bundle, no limits or reference request, no System action. The
 service decides by the route alone, before it reads the body. A request that
 carries a login is checked as on every route, and a wrong password is a

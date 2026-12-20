@@ -4,10 +4,18 @@ import re
 import secrets
 import socket
 import struct
+import time
 from pathlib import Path
 
 RATES = (44100, 48000, 88200, 96000)
 ID = re.compile(r"[0-9a-f]{16}")
+VERIFY_SCANS = 5      # about 20 s of 4 s heartbeat windows, Dante Switcher's timeout
+SETTLE_SECONDS = 6.0  # PTP may leave Slave briefly while the leader changes band
+SETTLE_STEP = 0.5
+
+
+class NotSettled(ValueError):
+    """ready(): a transient PTP state worth waiting out, not a hard refusal."""
 
 
 def policy(env):
@@ -78,9 +86,11 @@ def check_scan(scan, body):
     return targets
 
 
-def synchronize(config, body, scan, send, ready):
+def synchronize(config, body, scan, send, ready, sleep=None,
+                settle=SETTLE_SECONDS, step=SETTLE_STEP, scans=VERIFY_SCANS):
     """No retries of writes. Verify by fresh heartbeats, including after a partial failure."""
     validate_request(config, body)
+    sleep = sleep or time.sleep
     rate, leader, ids = body["rate"], body["leader"], body["devices"]
     first = scan()
     targets = check_scan(first, body)
@@ -88,24 +98,64 @@ def synchronize(config, body, scan, send, ready):
     results = {key: {"id": key, "status": "unchanged" if row["rate"] == rate else "pending",
                      "rate": row["rate"]} for key, row in targets.items()}
 
+    def settled():
+        # Only NotSettled is waited out; any other refusal stands at once.
+        tries = max(1, int(settle / step) + 1) if step > 0 else 1
+        for attempt in range(tries):
+            try:
+                return ready()
+            except NotSettled as error:
+                if attempt == tries - 1:
+                    raise NotSettled(f"{error} (not settled after {settle:g} s)") from None
+                sleep(step)
+
+    def observe(fresh):
+        """One fresh scan. Raises only on a hard change; returns the transient
+        reason the group is not yet confirmed, or "" once it is."""
+        if fresh.get("address") != source:
+            raise ValueError("Pi address changed during sync")
+        rows = fresh.get("devices") or []
+        local = [d for d in rows if d.get("local")]
+        if len(local) > 1 or (local and local[0].get("ip") != source):
+            raise ValueError("Pi address changed during sync")
+        if local and local[0].get("rate") != rate:
+            raise ValueError("The Pi rate changed during sync")
+        waiting = "" if local else "Pi heartbeat missing"
+        if fresh.get("leader") != leader:
+            waiting = waiting or "PTP leader not matched yet"
+        for key in ids:
+            matches = [d for d in rows if d.get("id") == key]
+            if not matches:
+                waiting = waiting or f"{key} heartbeat missing"
+                continue
+            if len(matches) != 1 or matches[0].get("local"):
+                raise ValueError(f"{key} is duplicated or local")
+            row = matches[0]
+            if row.get("ip") != targets[key]["ip"]:
+                raise ValueError("Device address changed during sync")
+            if row.get("rate") not in RATES:
+                waiting = waiting or f"{key} rate missing"
+                continue
+            item = results[key]
+            item["rate"] = row["rate"]
+            if item["status"] == "sent" and row["rate"] == rate:
+                item["status"] = "verified"
+            elif item["status"] in ("verified", "unchanged") and row["rate"] != rate:
+                raise ValueError(f"{key} moved away from the target rate")
+        return waiting
+
     def verify(keys):
         # The scanner opens new sockets after the write. A previous heartbeat
-        # cannot acknowledge a new rate. Stop on a changed leader or USB rate.
-        for _ in range(3):
-            fresh = scan()
-            rows = check_scan(fresh, body)
-            if fresh["address"] != source or any(rows[k]["ip"] != targets[k]["ip"] for k in ids):
-                raise ValueError("Device address changed during sync")
-            for key, row in rows.items():
-                item = results[key]
-                item["rate"] = row["rate"]
-                if item["status"] == "sent" and row["rate"] == rate:
-                    item["status"] = "verified"
-                elif item["status"] in ("verified", "unchanged") and row["rate"] != rate:
-                    raise ValueError(f"{key} moved away from the target rate")
-            if all(rows[k]["rate"] == rate for k in keys):
+        # cannot acknowledge a new rate. A missed heartbeat window or a brief
+        # leader flap while devices switch is waited out; a changed address,
+        # a changed Pi rate or a confirmed device moving away stops at once.
+        last = "no scan"
+        for _ in range(scans):
+            last = observe(scan())
+            if not last and all(results[k]["status"] in ("verified", "unchanged") for k in keys):
                 return
-        raise ValueError("Rate not confirmed by heartbeat")
+            last = last or "target rate not reported yet"
+        raise ValueError(f"Rate not confirmed by heartbeat ({last})")
 
     try:
         # In Dante-clock mode external word-clock validity is not PTP lock.
@@ -118,17 +168,17 @@ def synchronize(config, body, scan, send, ready):
                 if results[key]["rate"] == rate:
                     results[key]["status"] = "unchanged"
                     continue
-                ready()
+                settled()
                 try:
                     send(source, targets[key]["ip"], rate)
-                except OSError:
+                except (OSError, ValueError):
                     results[key]["status"] = "send failed"
                     raise
                 results[key]["status"] = "sent"
                 sent = True
             if sent:
                 verify(group)
-        ready()
+        settled()
         return {"ok": True, "results": list(results.values())}
     except (OSError, ValueError) as error:
         for item in results.values():

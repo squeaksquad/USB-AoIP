@@ -734,3 +734,29 @@ applies the pinned monitor-level96 patch to a build copy of the accepted USB32
 source. Before downgrading, bring saved levels, references and startup levels
 back into the old range. An older reader can reject a whole file containing
 a level below −60 dB, including its other monitor settings.
+
+### Monitor event stream and 20 Hz meters (web 1.22.0)
+
+`GET /api/monitor/events` is a Server-Sent Events stream for the Control
+Room. Its first `monitor` event is sent on connect, with the same body as
+`GET /api/monitor`. Another is sent when that body changes. The causes are a
+knob move from any browser or the Grid (MonitorStore notifies at once), a
+change to the owner's `monitor.status`, a change to root's limits, or the
+Dante unit going up or down. A watcher thread stats those files every 100 ms,
+and only while a stream is open. A file is read only after it changes. A
+`: keepalive` comment follows 15 s of quiet. At most 8 streams may be open,
+each on one of the 32 connection threads; a ninth gets 503 and that page
+polls instead. Stopping the service ends every stream. The route has the same
+access as `GET /api/monitor`: open in the monitor role under `--open-monitor`,
+behind a login otherwise.
+
+The page opens the stream while the Control Room is on screen and the tab is
+visible. It closes the stream otherwise. It polls `GET /api/monitor` every
+500 ms only while the stream is not healthy, for example when EventSource is
+missing, the stream is reconnecting or the service refused it. A refused
+stream is tried again after 30 s. Pushed and polled answers go through the
+same handler.
+
+Meters are still polled, now at 50 ms (`pollMsMin` 50, `METER_POLL_MS` 50).
+That matches the owner's 20 Hz tap. Static files were already sent with
+`Cache-Control: no-cache` and an ETag, so a reload revalidates every module.

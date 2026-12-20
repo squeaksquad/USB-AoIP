@@ -765,6 +765,12 @@ test('Dante scan distinguishes rate mismatch, missing status and confirmed exter
     assert.ok(discoveryResults(scan).includes(locked ? 'Word clock locked' : 'Word clock unlocked'));
   }
   assert.match(discoveryResults({...scan, devices: []}), /No Dante heartbeats/);
+  // Dante-clock mode: an unlocked word clock is neither red nor a word-clock fault.
+  row.clock = {locked: false};
+  const dante = discoveryResults({...scan, rateControl: {enabled: true}});
+  assert.match(dante, /<span class="muted">Dante clock \(word clock not used\)<\/span>/);
+  assert.doesNotMatch(dante, /Word clock unlocked|warn-text">Dante/);
+  assert.ok(discoveryResults({...scan, rateControl: {enabled: false}}).includes('Word clock unlocked'));
 });
 
 test('Dante rate control: Pi rate is the target, leader first, managed vs excluded, preview never sendable', async () => {

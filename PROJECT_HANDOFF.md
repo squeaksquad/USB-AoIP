@@ -19827,3 +19827,61 @@ This suggests a possible loop through the far end. Verify the internal
 Ferrofish and MADI routing before selecting that return. No routing was
 changed. Consider an independent source on an unused pair, preserving
 the existing loopback test paths.
+
+## 2026-12-19 / 2026-12-20 — Dante Stereo fix, VSN1R −96 dB verified, SSE web 1.22.0, and live Dante rate sync
+
+**VSN1R −96 dB verified.** Operator swept VSN1R down to −96.0 dB and checked
+Mute/DIM at the floor: `/run/usb16x16-dante/monitor.status`,
+`/run/usb-aoip-monitor/state`, and `/var/lib/usb-aoip-monitor/state` all
+recorded `level_db=-96.0` (`seq=2350`, `applied=653`, `refused=0`, zero audio
+faults). A stale browser tab had cached pre-1.21.0 `monitor.mjs` (`LEVEL_MIN=-60`),
+wrapping the knob pointer to +63°; hard reload fixed it.
+
+**Dante Stereo buzz resolved.** Confirmed closed digital feedback loop:
+`Dante Stereo` read Pi RX 1–2 (`first=0`), which subscribed to Ferrofish
+Outputs 17–18, fed by the MADI/ULN-2 loopback from Ferrofish Inputs 17–18 ←
+Pi TX 1–2 (Speakers L/R). Operator subscribed unused Pi **RX 17–18** to
+`D2USB-6152f1` `CH1`/`CH2` in Dante Controller (leaving RX 1–16 untouched for
+the Ferrofish loopback) and moved `Dante Stereo` to `first=16 width=2`.
+Verified clean independent playback with no buzz.
+
+**Web 1.22.0 (SSE + 20 Hz meters + Control Room reconnect).** Added
+`GET /api/monitor/events` (SSE, `OPEN_MONITOR_READS`, 8-stream cap via
+`BoundedSemaphore`, 15 s keepalive, `MonitorEvents` condition wakeup on
+`MonitorStore` writes and 100 ms stat watcher while streams are open) and
+lowered meter polling (`pollMsMin` / `METER_POLL_MS`) from 100 ms to 50 ms
+(20 Hz, matching the owner's tap). Updated `web-ui/app.mjs` so operators stay
+on Control Room (reconnecting via SSE) instead of being kicked to Status
+during brief `usb16x16-dante` rate-switch restarts. Deployed to `audio-dev`
+with backups `*.pre-1220` (web-only restart, zero audio interruption).
+
+**Dante rate-control review, hardening, and live sync.** Reviewed
+`dante/discovery/rate_control.py` against Dante Switcher: wire format matches
+byte for byte and `synchronize()` does not gate on external word-clock state.
+Live discovery confirmed `FF-PULSE-16-DX` reports `word_clock_state: 3`
+(`locked: true`) even with `Clock Source = Dante` and `Sync to External`
+unchecked, so `state == 3` must not be used as an external-clock refusal.
+Hardened `rate_control.py`: 5-scan (~20 s) transient tolerance in `verify()`
+for missed heartbeats or brief PTP leader flaps, 6 s bounded `NotSettled` PTP
+settle wait in `ready()`, `ValueError` classified as `send failed`, and
+Dante-clock wording in `web-ui/view-system.mjs`.
+
+Live rate-sync tests (Stage 1 manual sync, `USB_AOIP_DANTE_CLOCK=dante`,
+`USB_AOIP_DANTE_MANAGED="001dc11d27dc0000 001dc1fffe6152f1"`):
+- **44.1 / 48 kHz (1×):** Manual sync succeeded cleanly on both
+  `FF-PULSE-16-DX` and `D2USB-6152f1` with zero owner faults/resyncs.
+- **Competed controller found:** Early 2× attempts reverted because macOS
+  `/Applications/DanteSwitcher.app` (PID 1315) was still running in the menu
+  bar and pushed 44.1/48 kHz back from `169.254.130.58`. Quit
+  `DanteSwitcher.app` before using Pi rate control.
+- **96 kHz (2×, after quitting DanteSwitcher.app):** Pi and manual sync
+  succeeded cleanly (`startcheck: whole: 15017/15016 pkt/s`, `restarts=0`,
+  `tx_resyncs=0`, `net_errors=0`, `usb_tx=0`, `net_render=0`). However, the
+  operator heard noise followed by a **persistent hum** at 96 kHz while the Pi
+  transmitted pure digital zeros — pointing downstream to the **Ferrofish /
+  MADI SMUX / ULN-2** path at 2×. Needs hardware/routing investigation before
+  routine 2× use.
+- **Stage 2 enabled:** `USB_AOIP_DANTE_FOLLOW_USB=1` added to
+  `/etc/usb-aoip/web.env` and `usb16x16-web.service` restarted (audio stayed
+  running at 48 kHz; `dante` and `web` active). Rollback: restore
+  `/etc/usb-aoip/web.env.pre-1220` and restart `usb16x16-web.service`.

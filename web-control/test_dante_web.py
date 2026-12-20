@@ -657,7 +657,7 @@ class DanteWebTests(unittest.TestCase):
         for key in ("ok", "generated", "service", "host", "audio", "stack", "mode", "meters", "dsp", "owner",
                     "apply", "dspLive"):
             self.assertIn(key, snapshot)
-        self.assertEqual(snapshot["service"]["version"], "1.21.0")
+        self.assertEqual(snapshot["service"]["version"], "1.22.0")
         self.assertEqual((snapshot["audio"]["inputs"], snapshot["audio"]["outputs"]), (16, 16))
 
     def test_a_32_wide_owner_makes_the_audio_32_wide(self):
