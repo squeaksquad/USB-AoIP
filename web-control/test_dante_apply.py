@@ -929,6 +929,97 @@ class DanteApplyTest(DanteFixture):
         result = self.make(host=(96000, 96000)).apply(self.rate(96000))
         self.assertIn("only from the rate-request trigger", result["error"])
 
+    def test_kind_rate_from_the_page_through_the_inbox_moves_and_asks_the_mac(self):
+        # The operator's switcher (web 1.23.0): source "page" is the one inbox rate
+        # request taken. Nothing waits for the Mac; it is read once and asked to follow.
+        self.env.set_inferno(48000, "44100,48000,88200,96000")
+        runner = FakeRunner(self.env, host=(48000, 48000), rate_request=True)
+        request = self.rate(96000, source="page", requestedBy="page operator")
+        (self.env.inbox / f"{request['id']}.request").write_text(json.dumps(request))
+        result = self.make(runner=runner).consume()
+        self.assertEqual(result["state"], "done", result["error"])
+        self.assertEqual(result["rate"], {"from": 48000, "to": 96000, "source": "page"})
+        self.assertEqual(self.env.inferno_rate(), 96000)
+        self.assertEqual(self.env.conf_values(), {"METERS": "1", "RATE": "96000"})
+        self.assertEqual(self.commands(), ["systemctl stop", "systemctl start"])
+        writes = [c[-1] for c in runner.calls if c[:1] == ["amixer"] and c[3] == "cset"]
+        self.assertEqual(writes, ["96000"])
+        self.assertEqual(runner.host, (96000, 96000))
+        reads = [c for c in runner.calls if c[:1] == ["amixer"] and c[3] == "cget"]
+        self.assertEqual(len(reads), 2, "the Mac's two rates read once, no wait")
+        history = json.loads((self.env.state / "rate-history.json").read_text())
+        self.assertEqual((history["source"], history["overrode"]), ("page", 48000))
+        self.assertEqual(list(self.env.inbox.iterdir()), [])
+
+    def test_a_page_rate_does_not_wait_for_the_mac(self):
+        self.env.set_inferno(48000, "48000,96000")
+        runner = FakeRunner(self.env, host=(44100, 44100))
+        result = self.make(runner=runner).apply(self.rate(96000, source="page"))
+        self.assertEqual(result["state"], "done", result["error"])
+        # The Mac at another rate is read once (two controls), never polled.
+        stop_at = next(i for i, c in enumerate(runner.calls) if c[:2] == ["systemctl", "stop"])
+        self.assertEqual(len([c for c in runner.calls[:stop_at] if c[:1] == ["amixer"] and c[3] == "cget"]), 2)
+        self.assertEqual(json.loads((self.env.state / "rate-history.json").read_text())["overrode"], 44100)
+        # Unreadable or idle host: nothing overridden.
+        self.env.set_inferno(96000, "48000,96000")
+        self.env.conf.write_text("METERS=1\nRATE=96000\n")
+        (self.env.state / "rate-history.json").unlink()
+        result = self.make(host=None).apply(self.rate(48000, source="page"))
+        self.assertEqual(result["state"], "done", result["error"])
+        self.assertNotIn("overrode", json.loads((self.env.state / "rate-history.json").read_text()))
+
+    def test_a_page_rate_keeps_the_guards(self):
+        # offered rates, the running rate, and the tug-of-war window all still apply
+        self.env.set_inferno(48000, "48000,96000")
+        result = self.make().apply(self.rate(88200, source="page"))
+        self.assertEqual(result["state"], "refused")
+        self.assertIn("not an offered rate", result["error"])
+        result = self.make().apply(self.rate(48000, source="page"))
+        self.assertEqual(result["state"], "done")
+        self.assertIn("nothing restarted", result["steps"][-1]["detail"])
+        self.assertEqual(self.commands(), [])
+        self.assertEqual(self.make(host=(96000, 96000)).apply(self.rate(96000, source="page"))["state"], "done")
+        back = self.make(host=(96000, 96000)).apply(self.rate(48000, source="page"))
+        self.assertEqual(back["state"], "refused")
+        self.assertIn("tug-of-war", back["error"])
+        self.assertEqual(self.env.inferno_rate(), 96000)
+
+    def test_a_page_rate_that_fails_rolls_back_and_sends_the_mac_back(self):
+        self.env.set_inferno(48000, "48000,96000")
+        before = (self.env.conf.read_text(), self.env.inferno.read_text())
+        class NoNetstartOnce(FakeRunner):
+            starts = 0
+            def run(self, argv, timeout=60.0, env=None):
+                if argv[:2] == ["systemctl", "start"]:
+                    self.starts += 1
+                return super().run(argv, timeout, env)
+            def sleep(self, seconds):
+                super().sleep(seconds)
+                if self.starts == 1 and self.unit == "active" and self.ticks == 3:
+                    self.log.append("NETERROR count=1 last=-32 (Broken pipe) t=3.000")
+
+        runner = NoNetstartOnce(self.env, host=(48000, 48000), rate_request=True)
+        result = self.make(runner=runner).apply(self.rate(96000, source="page"))
+        self.assertEqual(result["state"], "rolled-back", result["error"])
+        self.assertEqual((self.env.conf.read_text(), self.env.inferno.read_text()), before)
+        writes = [c[-1] for c in runner.calls if c[:1] == ["amixer"] and c[3] == "cset"]
+        self.assertEqual(writes, ["96000", "48000"], "the Mac asked to follow, then sent back")
+
+    def test_inbox_rate_with_another_source_or_a_trigger_naming_page_is_refused(self):
+        self.env.set_inferno(48000, "48000,96000")
+        for source in ("dante", "usb", None, "elsewhere"):
+            fields = {} if source is None else {"source": source}
+            result = self.make(host=(96000, 96000)).apply(self.request(kind="rate", rate=96000, **fields))
+            self.assertEqual(result["state"], "refused", source)
+            self.assertIn("only from the rate-request trigger", result["error"])
+        result = self.make(host=(96000, 96000)).apply_rate(self.rate(96000, source="page"))
+        self.assertEqual(result["state"], "refused")
+        self.assertIn("only from the inbox", result["error"])
+        self.env.rate_request.write_text("rate=96000 source=page\n")
+        self.assertEqual(self.make().consume_rate_request()["state"], "refused")
+        self.assertEqual(self.commands(), [])
+        self.assertEqual(self.env.inferno_rate(), 48000)
+
     def test_a_malformed_rate_history_is_empty(self):
         self.env.set_inferno(48000, "48000,96000")
         history = self.env.state / "rate-history.json"

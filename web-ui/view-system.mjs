@@ -112,8 +112,27 @@ export function clockTimestampsPanel(S) {
     ).join('')}</div></section>`;
 }
 
+/**
+ * The operator's sample-rate switcher: drawn on a Dante unit whose service
+ * offers more than one rate and can apply (S.sampleRate set by app.mjs). The
+ * running rate is pressed; every button is off while a change is under way.
+ * S.sampleRate = {rates, rate, busy, note}.
+ */
+export function sampleRatePanel(S) {
+  const sr = S.sampleRate;
+  if (!S.connected || !sr || !Array.isArray(sr.rates) || sr.rates.length < 2) return '';
+  const label = rate => `${Number((rate / 1000).toFixed(1))} kHz`;
+  return `<section class="panel" id="sample-rate-panel" aria-label="Sample rate">
+    <div class="row-head split"><div><strong class="title">Sample rate</strong> <span class="muted">Switching restarts audio (${esc(S.outage)}) and asks the Mac’s USB-AoIP to follow, and the Dante devices too when Follow is on.</span></div>
+      <span role="status" class="action-note${sr.note ? ` tone-${esc(sr.note.tone)}` : ''}">${esc(sr.note?.text || '')}</span></div>
+    <div class="toolbar" role="group" aria-label="Sample rate">${sr.rates.map(rate =>
+      `<button type="button" data-act="sample-rate" data-v="${rate}" ${pressed(sr.rate === rate)} ${disabledAttr(Boolean(sr.busy))}>${esc(label(rate))}</button>`
+    ).join('')}</div></section>`;
+}
+
 export function systemView(S) {
   return `${devicePanel(S)}
+    ${sampleRatePanel(S)}
     ${S.connected && S.dante ? '<section class="panel" id="discovery-panel" aria-label="Dante network"><div class="row-head"><strong class="title">Dante network</strong><button type="button">Scan network</button></div><div role="status" class="muted">Check device sample rates and the PTP leader’s word clock. A scan takes four seconds and leaves audio settings unchanged.</div><div class="rate-control"></div></section>' : ''}
     <section class="panel" aria-label="Display"><div class="row-head split"><div><strong class="title">Display</strong> <span class="muted">Larger controls suit a tablet or touch screen; the page gets taller. This is remembered in this browser only.</span></div>
       <button type="button" class="toggle" data-act="big-toggle" ${pressed(S.big)}>${S.big ? 'Larger controls: on' : 'Larger controls: off'}</button></div></section>

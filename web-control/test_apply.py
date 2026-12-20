@@ -1058,6 +1058,14 @@ class InboxTests(PresetFixture):
         self.assertIn("only from the rate-request trigger", result["error"])
         self.assertOnlyShows(runner)
 
+    def test_kind_rate_from_the_page_is_unknown_on_aes67(self):
+        runner = FakeRunner(self.env)
+        self.env.request(kind="rate", rate=96000, source="page")
+        result = make(self.env, runner).consume()
+        self.assertEqual(result["state"], "refused")
+        self.assertIn("unknown request kind 'rate'", result["error"])
+        self.assertOnlyShows(runner)
+
     def test_the_envelope_is_checked_before_any_kind_acts(self):
         # A user preset installed and not live, a live push applied: the
         # starting point every kind below would act on.

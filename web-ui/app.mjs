@@ -10,7 +10,7 @@ import { resetBand } from './reset-band.mjs';
 import { getBus, applyBusLayout, setHeadphoneMode, setHeadphonePair, setHeadphoneMatrix, createHeadphoneBus, removeBus, setBusEqLink, setBusOutputs, speakerGroupSourceIds, addSpeakerSet, speakerSetSize, subShareChoices } from './buses.mjs';
 import { resetEq, setEqBypass, mirrorLinkedEq, exportEq, importEq } from './eq-tools.mjs';
 import { polarityNote } from './crossover-notes.mjs';
-import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, deviceModeLabel, formatRate, deviceName, fetchLogs, systemFacts, browserStore, piStore, POLL_MS, requestProfile, fetchApplyStatus, applyFinished, applyLine, applyStepLabel, profileChoices, APPLY_POLL_MS, compileDraft, compileOtherRates, runningRate, monitorEngine, presetSummary, requestPreset, removePreset, userPresets, fetchMeters, METER_POLL_MS, liveState, requestLive, requestCommit, awaitReceipt, requestShutdown, requestReboot, requestRestartAudio, requestRestartClock, requestPtpTimestamps, requestBundle, requestPassword, fetchSupportBundle, stackTerms, statusCards, meterRows, TAP_MAX_CHANNELS, preFaderBank, fetchMonitor, MonitorStream, postMonitor, requestMonitorLimits, requestMonitorReference, sourcesEngine, sourcesProblem, stripsEngine, stripsProblem, sourceBanks, sourceGrMap, usbReturnEngine, deviceIo, deviceUsbReturn, requestUsbReturn, danteRxProblem, danteTxEngine, deviceDanteTx, requestDanteTx, danteTxProblem } from './backend.mjs';
+import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, deviceModeLabel, formatRate, deviceName, fetchLogs, systemFacts, browserStore, piStore, POLL_MS, requestProfile, fetchApplyStatus, applyFinished, applyLine, applyStepLabel, profileChoices, APPLY_POLL_MS, compileDraft, compileOtherRates, runningRate, monitorEngine, presetSummary, requestPreset, removePreset, userPresets, fetchMeters, METER_POLL_MS, liveState, requestLive, requestCommit, awaitReceipt, requestShutdown, requestReboot, requestRestartAudio, requestRestartClock, requestPtpTimestamps, requestRate, offeredRates, requestBundle, requestPassword, fetchSupportBundle, stackTerms, statusCards, meterRows, TAP_MAX_CHANNELS, preFaderBank, fetchMonitor, MonitorStream, postMonitor, requestMonitorLimits, requestMonitorReference, sourcesEngine, sourcesProblem, stripsEngine, stripsProblem, sourceBanks, sourceGrMap, usbReturnEngine, deviceIo, deviceUsbReturn, requestUsbReturn, danteRxProblem, danteTxEngine, deviceDanteTx, requestDanteTx, danteTxProblem } from './backend.mjs';
 import { confirmDialog, passwordProblem, actionNote, bundlePath, BUNDLE_FILE } from './actions.mjs';
 import { reduceMonitor, Overlay, patchKeys, monitorValues, MonitorSender, setPatch, patchKey, soloPress, mutePress, setLabels, controlRoom, safetyNotes, clampLevel, clampTrim, clampMax,
   monitorOffered, monitorKind, readGroups, saveGroups, addGroup, removeGroup, peakText, dbWords, ledRing, knobAngle, stateLine,
@@ -37,7 +37,7 @@ import { deviceReturnHigh, deviceTxDirect, composeReturn, composeTx, setReturnHi
 import { setsView } from './view-sets.mjs';
 import { bassView } from './view-bass.mjs';
 import { chooserView } from './view-chooser.mjs';
-import { bindDiscovery, loadGrid, systemView, devicePanel, actionsPanel, presetsPanel, lastChangePanel, safetyPanel, clockTimestampsPanel } from './view-system.mjs';
+import { bindDiscovery, loadGrid, systemView, devicePanel, actionsPanel, presetsPanel, lastChangePanel, safetyPanel, clockTimestampsPanel, sampleRatePanel } from './view-system.mjs';
 
 // ------------------------------------------------------------------ state
 
@@ -127,7 +127,7 @@ const overlay = new Overlay();
 let crKeys = false, crSourceTrimsOpen = false, crRefOpen = {}, crGroups = readGroups(), crGroupEdit = null, knobDrag = null, stepHold = null, suppressStepClick = false;
 let meterCache = null;
 // What the Level safety and Clock timestamps panels say after their last request; null for nothing.
-let safetyNote = null, ptpTsNote = null;
+let safetyNote = null, ptpTsNote = null, rateNote = null;
 const sender = new MonitorSender({
   post: postMonitor,
   onSent: (body, result) => overlay.sent(body, result.seq, Date.now()),
@@ -857,6 +857,8 @@ function viewState() {
     facts: systemFacts(health), generated: health?.generated, big: prefs.big, busy: busyNow(), shutdownRequested, rebootRequested,
     actions: Array.isArray(health?.control?.apply?.actions) ? health.control.apply.actions : [], actionNote: actionLocal || actionNote(current),
     safety: monitorKind(health, 'monitor-limits') && monitor ? {limits: monitor.limits, notes: safetyNotes(monitor.limits), note: safetyNote, busy: busyNow(), sources: monitor.version >= 2} : null,
+    sampleRate: operatorRole(role) && health?.stack === 'dante' && choices.available && offeredRates(health).length > 1
+      ? {rates: offeredRates(health), rate: health?.audio?.sampleRate, note: rateNote, busy: busyNow()} : null,
     ptpTimestamps: operatorRole(role) && health?.clock?.timestamps?.changeable ? {...health.clock.timestamps, note: ptpTsNote, busy: busyNow()} : null,
     canApply: Boolean(health) && choices.available, applyReason: health && !choices.available ? (choices.reason || 'This device cannot switch presets.') : '',
     outage: terms().outage, presetRows: rowsNow(), editing: draftStoreName,
@@ -1049,10 +1051,10 @@ function renderLive() {
     const S = viewState(), view = $('#view');
     const selection = document.getSelection();
     if (selection && !selection.isCollapsed && view.contains(selection.anchorNode)) return;
-    const actions = actionsPanel(S), safety = safetyPanel(S), ptpTs = clockTimestampsPanel(S);
-    // The Actions, Level safety and Clock timestamps panels come and go with the device's lists: a redraw puts them in or takes them out.
-    if (Boolean(actions) !== Boolean(view.querySelector('#actions-panel')) || Boolean(safety) !== Boolean(view.querySelector('#safety-panel')) || Boolean(ptpTs) !== Boolean(view.querySelector('#clock-timestamps-panel'))) { if (!view.contains(document.activeElement)) render(); return; }
-    const panels = [['#device-panel', devicePanel(S)], ...(safety ? [['#safety-panel', safety]] : []), ...(ptpTs ? [['#clock-timestamps-panel', ptpTs]] : []), ...(actions ? [['#actions-panel', actions]] : []), ['#presets-panel', presetsPanel(S)], ...(health ? [['#change-panel', lastChangePanel(S)]] : [])];
+    const actions = actionsPanel(S), safety = safetyPanel(S), ptpTs = clockTimestampsPanel(S), rates = sampleRatePanel(S);
+    // The Actions, Level safety, Clock timestamps and Sample rate panels come and go with the device's lists: a redraw puts them in or takes them out.
+    if (Boolean(actions) !== Boolean(view.querySelector('#actions-panel')) || Boolean(safety) !== Boolean(view.querySelector('#safety-panel')) || Boolean(ptpTs) !== Boolean(view.querySelector('#clock-timestamps-panel')) || Boolean(rates) !== Boolean(view.querySelector('#sample-rate-panel'))) { if (!view.contains(document.activeElement)) render(); return; }
+    const panels = [['#device-panel', devicePanel(S)], ...(rates ? [['#sample-rate-panel', rates]] : []), ...(safety ? [['#safety-panel', safety]] : []), ...(ptpTs ? [['#clock-timestamps-panel', ptpTs]] : []), ...(actions ? [['#actions-panel', actions]] : []), ['#presets-panel', presetsPanel(S)], ...(health ? [['#change-panel', lastChangePanel(S)]] : [])];
     for (const [id, html] of panels) {
       const node = view.querySelector(id);
       if (!node) { if (!view.contains(document.activeElement)) render(); return; }
@@ -1331,6 +1333,31 @@ async function changePtpTimestamps(mode) {
     ptpTsNote = {text: `Clock timestamps set to ${labels[mode] || mode}.`, tone: 'ok'};
     toast(ptpTsNote.text);
   } catch (e) { ptpTsNote = {text: `Not changed: ${e.message}`, tone: 'bad'}; toast(ptpTsNote.text); }
+  applyBusy = false;
+  await pollHealth();
+  render();
+}
+
+/** The sample rate, from the page: confirmed, queued, followed to its receipt.
+ *  The applier restarts the endpoint and asks the Mac to follow. */
+async function changeRate(rate) {
+  if (!operatorRole(role) || health?.stack !== 'dante') return;
+  if (!offeredRates(health).includes(rate) || health?.audio?.sampleRate === rate || busyNow()) return;
+  const to = formatRate(rate) || `${rate} Hz`, from = formatRate(health?.audio?.sampleRate) || 'the current rate';
+  const drop = effectiveLive()?.previewing ? ' Changes you have not kept will be dropped.' : '';
+  const ok = await ask({
+    title: `Switch the sample rate to ${to}?`,
+    text: `Audio restarts at ${to} instead of ${from}: ${terms().outage}. The Mac’s USB-AoIP is asked to follow, and the Dante devices too when Follow is on. Stop playback first.${drop}`,
+    ok: `Switch to ${to}`,
+  });
+  if (!ok) return;
+  applyBusy = true; rateNote = {text: `Switching to ${to}…`, tone: 'busy'}; render();
+  try {
+    const result = await requestRate(rate);
+    await followApply(result.id);
+    rateNote = {text: `Sample rate set to ${to}.`, tone: 'ok'};
+    toast(rateNote.text);
+  } catch (e) { rateNote = {text: `Not changed: ${e.message}`, tone: 'bad'}; toast(rateNote.text); }
   applyBusy = false;
   await pollHealth();
   render();
@@ -2399,6 +2426,7 @@ function act(name, v, i) {
     case 'sf-start': if (monitor && monitor.limits.start !== v) changeLimits({start: v}); return;
     case 'sf-lock': if (monitor) changeLimits({lock: !monitor.limits.lock}); return;
     case 'ptp-ts': changePtpTimestamps(v); return;
+    case 'sample-rate': changeRate(Number(v)); return;
     case 'preset-run': { const [kind, target] = v.split(';'); runPreset(kind, target); return; }
     case 'preset-open': openPreset(v); return;
     case 'preset-rename': renamePreset(v); return;

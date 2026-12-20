@@ -190,10 +190,12 @@ def synchronize(config, body, scan, send, ready, sleep=None,
 
 
 def usb_event(receipt):
-    """Only a completed USB-origin change, never a rollback or Dante echo."""
+    """Only a completed USB- or page-origin change, never a rollback or Dante echo.
+    A page change (the operator's switcher on the web UI) moves the endpoint and
+    asks the Mac to follow; the managed Dante devices follow it the same way."""
     change = receipt.get("rate") or {}
     if (receipt.get("state") == "done" and receipt.get("kind") == "rate"
-            and change.get("source") == "usb" and change.get("to") in RATES
+            and change.get("source") in ("usb", "page") and change.get("to") in RATES
             and change.get("from") != change["to"]):
         return change["to"]
     return None

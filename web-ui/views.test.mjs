@@ -15,7 +15,7 @@ import { routingView, crosspoint } from './view-routing.mjs';
 import { setsView } from './view-sets.mjs';
 import { bassView } from './view-bass.mjs';
 import { chooserView } from './view-chooser.mjs';
-import { systemView, actionsPanel, safetyPanel, clockTimestampsPanel } from './view-system.mjs';
+import { systemView, actionsPanel, safetyPanel, clockTimestampsPanel, sampleRatePanel } from './view-system.mjs';
 import { ACTION_KINDS } from './actions.mjs';
 import { reduceMonitor, monitorValues, controlRoom, setLabels, safetyNotes } from './monitor.mjs';
 import { controlRoomView, controlUnavailableView } from './view-control.mjs';
@@ -154,6 +154,27 @@ test('System: only what the device can do today', () => {
   const noHw = clockTimestampsPanel(state(createConfig(), {connected: true, ptpTimestamps: {mode: 'software', hardwareAvailable: false, interface: 'end0', changeable: true, busy: false}}));
   assert.match(noHw, /data-act="ptp-ts" data-v="hardware" aria-pressed="false" disabled/);
   assert.match(noHw, /end0 has no hardware PTP clock/);
+});
+
+test('System: the sample-rate switcher shows the offered rates, the running one pressed', () => {
+  const sr = (extra = {}) => ({rates: [44100, 48000, 88200, 96000], rate: 48000, busy: false, note: null, ...extra});
+  const html = sampleRatePanel(state(createConfig(), {connected: true, outage: 'audio stops for a few seconds', sampleRate: sr()}));
+  assert.match(html, /id="sample-rate-panel"/);
+  const buttons = [...html.matchAll(/<button type="button" data-act="sample-rate" data-v="(\d+)" aria-pressed="(true|false)"\s*>([^<]+)<\/button>/g)].map(m => [m[1], m[2], m[3]]);
+  assert.deepEqual(buttons, [['44100', 'false', '44.1 kHz'], ['48000', 'true', '48 kHz'], ['88200', 'false', '88.2 kHz'], ['96000', 'false', '96 kHz']]);
+  assert.match(html, /restarts audio \(audio stops for a few seconds\)/);
+  assert.match(html, /USB-AoIP to follow/);
+  assert.match(html, /Dante devices too when Follow is on/);
+  assert.doesNotMatch(html, /style=|onclick=/i, 'no inline styles or handlers');
+  const busy = sampleRatePanel(state(createConfig(), {connected: true, sampleRate: sr({busy: true, note: {text: 'Switching to 96 kHz…', tone: 'busy'}})}));
+  assert.equal([...busy.matchAll(/data-act="sample-rate"[^>]* disabled/g)].length, 4, 'every button off while a change is under way');
+  assert.match(busy, /class="action-note tone-busy">Switching to 96 kHz…/);
+  // Nothing to switch between, not connected, or not offered (AES67, monitor role): no panel.
+  assert.equal(sampleRatePanel(state(createConfig(), {connected: true, sampleRate: sr({rates: [48000]})})), '');
+  assert.equal(sampleRatePanel(state(createConfig(), {connected: false, sampleRate: sr()})), '');
+  assert.equal(sampleRatePanel(state(createConfig(), {connected: true, sampleRate: null})), '');
+  assert.match(systemView(state(createConfig(), {connected: true, canApply: true, sampleRate: sr()})), /id="sample-rate-panel"/);
+  assert.doesNotMatch(systemView(state(createConfig(), {connected: true, canApply: true})), /id="sample-rate-panel"/);
 });
 
 test('Actions: each action the device lists, in order, and nothing it does not', () => {

@@ -19898,3 +19898,15 @@ Live rate-sync tests (Stage 1 manual sync, `USB_AOIP_DANTE_CLOCK=dante`,
   (left at 48 kHz, `startCheck: ok`, `rate=9014`, `restarts=0`). Note: the
   RME Fireface UC feeding overhead channels via Ferrofish ADAT still follows
   ADAT S/MUX separately if overhead monitoring is used at 2×.
+
+**Web 1.23.0 + applier 1.19.0 (System sample-rate switcher, zero Mac software).**
+Added operator-only `POST /api/apply/rate` (requires auth + CSRF, not open
+under `--open-monitor`), `audio.offeredRates` in `/api/health`, inbox
+`kind="rate"` support for `source="page"` only in `usb16x16-apply` 1.19.0
+(triggers `Device Rate Request` USB clock interrupt so macOS `USB-AoIP`
+follows, and rolls back both on failure), `usb_event()` following `source in
+("usb", "page")` in `rate_control.py` (so `FF-PULSE-16-DX`, `D2USB-6152f1`,
+and ULN-2 over MADI `96k Frame` follow automatically too), and a **Sample
+rate** panel (44.1 / 48 / 88.2 / 96 kHz) on System in `web-ui/`. Deployed to
+`audio-dev` with backups `*.pre-1230` (web-only restart, zero audio
+interruption; `audio.offeredRates: [44100, 48000, 88200, 96000]`).

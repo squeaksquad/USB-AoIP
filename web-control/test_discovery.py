@@ -96,3 +96,18 @@ class DiscoveryTests(base.ServerCase):
         with patch.object(self.web, "apply_state", side_effect=receipts), patch.object(self.web, "sync_dante") as sync:
             self.web.follow_usb(stop, None, config, "old")
             sync.assert_called_once_with({"leader": "leader", "devices": config["managed"], "rate": 96000}, None)
+
+    def test_follow_a_page_receipt_too(self):
+        from unittest.mock import Mock
+        import time
+        stop = Mock()
+        stop.wait.side_effect = [False, False, False, True]
+        def state(ident, source, to):
+            return {"current": {"id": ident, "kind": "rate", "state": "done",
+                                "finishedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                "rate": {"from": 48000, "to": to, "source": source}}}
+        receipts = [state("echo", "dante", 96000), state("page1", "page", 88200), state("page1", "page", 88200)]
+        config = {"managed": ["leader", "second"]}
+        with patch.object(self.web, "apply_state", side_effect=receipts), patch.object(self.web, "sync_dante") as sync:
+            self.web.follow_usb(stop, None, config, "old")
+            sync.assert_called_once_with({"leader": "leader", "devices": config["managed"], "rate": 88200}, None)

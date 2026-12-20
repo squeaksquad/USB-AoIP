@@ -198,7 +198,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "1.18.0"
+VERSION = "1.19.0"
 
 INBOX_DIR = Path(os.environ.get("USB16X16_APPLY_INBOX", "/var/spool/usb-aoip/inbox"))
 STATE_DIR = Path(os.environ.get("USB16X16_APPLY_STATE", "/var/lib/usb16x16-apply"))
@@ -2541,10 +2541,16 @@ class Applier:
         self.state.setdefault("startLines", {})[label] = [
             v[:400] for v in self.bridge_log_head() if v.startswith(keep)][:12]
 
-    def check_kind(self, kind, rate_trigger: bool) -> None:
-        """After the envelope, before any kind acts."""
-        if kind == "rate" and not rate_trigger:
-            raise Refused("kind 'rate' is taken only from the rate-request trigger, never from the inbox")
+    def check_kind(self, kind, rate_trigger: bool, source=None) -> None:
+        """After the envelope, before any kind acts. A rate change comes from the
+        rate-request trigger (the Mac or the Dante side), or from the inbox only
+        when the page asks for it (source "page", the operator's switcher); an
+        inbox request naming another source is refused."""
+        if kind == "rate" and not rate_trigger and source != "page":
+            raise Refused("kind 'rate' is taken only from the rate-request trigger, never from the inbox, "
+                          "unless the page asks for it (source 'page')")
+        if kind == "rate" and rate_trigger and source == "page":
+            raise Refused("source 'page' is taken only from the inbox, never from the rate-request trigger")
 
     def apply(self, request: dict, rate_trigger: bool = False) -> dict:
         self.ensure_state()
@@ -2566,7 +2572,7 @@ class Applier:
         }
         try:
             self.validate_envelope(request)
-            self.check_kind(kind, rate_trigger)
+            self.check_kind(kind, rate_trigger, request.get("source"))
             if kind in SYSTEM_KINDS:
                 return self.system(kind, request)
             conf = self.conf()
@@ -3918,17 +3924,25 @@ class DanteApplier(Applier):
         # the Mac follows is not taken for a new choice (mac_followed).
         overrode = None
         deadline = self.runner.now() + RATE_HOST_WAIT_S
-        while True:
+        # The page is the operator's own choice: nothing on the Mac to wait for.
+        # The Mac is read once, its other rate recorded as overridden, and the
+        # change asks it to follow (change_rate, Device Rate Request).
+        if source == "page":
             host = self.host_rates()
-            if host is None or all(value in (0, rate) for value in host):
-                break
-            if self.runner.now() >= deadline:
-                if source == "usb":
-                    raise Refused(f"the Mac's USB 16x16 is at {max(host)} Hz, not the {rate} Hz asked for; "
-                                  "the Mac changed again, nothing changes")
+            if host is not None and any(value not in (0, rate) for value in host):
                 overrode = max(host)
-                break
-            self.runner.sleep(self.poll)
+        else:
+            while True:
+                host = self.host_rates()
+                if host is None or all(value in (0, rate) for value in host):
+                    break
+                if self.runner.now() >= deadline:
+                    if source == "usb":
+                        raise Refused(f"the Mac's USB 16x16 is at {max(host)} Hz, not the {rate} Hz asked for; "
+                                      "the Mac changed again, nothing changes")
+                    overrode = max(host)
+                    break
+                self.runner.sleep(self.poll)
         live = dante_profile_of(conf)
         row = self.table().get(live)
         if row is None:
@@ -4148,7 +4162,7 @@ class DanteApplier(Applier):
             self.state["request"]["rates"] = sorted(str(key)[:6] for key in request["rateArtifacts"])
         try:
             self.validate_envelope(request)
-            self.check_kind(kind, rate_trigger)
+            self.check_kind(kind, rate_trigger, request.get("source"))
             if kind in SYSTEM_KINDS:
                 return self.system(kind, request)
             conf = self.conf()

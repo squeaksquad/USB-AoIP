@@ -35,7 +35,7 @@ GATED = (
     ("POST", "/api/apply/restart-audio"), ("POST", "/api/apply/restart-clock"),
     ("POST", "/api/apply/ptp-timestamps"),
     ("POST", "/api/apply/bundle"), ("POST", "/api/apply/password"),
-    ("POST", "/api/apply/dante-tx"),
+    ("POST", "/api/apply/dante-tx"), ("POST", "/api/apply/rate"),
     ("POST", "/api/apply/monitor-limits"), ("POST", "/api/apply/monitor-reference"),
     ("POST", "/api/nothing"), ("POST", "/"), ("POST", "/api/meters"), ("POST", "/api/health"),
     ("PUT", "/api/presets/Room"), ("PUT", "/api/monitor"), ("PUT", "/"),
@@ -116,6 +116,15 @@ class FlagOnTests(OpenMonitorCase):
                 self.assertIn("Basic", response.getheader("WWW-Authenticate") or "")
         self.assertEqual(self.requests(), [], "nothing reached the applier's inbox")
         self.assertFalse((self.presets_dir / "Room.json").exists())
+
+    def test_the_rate_switcher_is_operator_only(self):
+        # A real rate body, with the cross-site header, still needs a login.
+        self.web.Handler.collector._snapshot["audio"] = {"sampleRate": 48000, "offeredRates": [48000, 96000]}
+        status, response, _ = self.call("POST", "/api/apply/rate", headers=CHANGE,
+                                        body=json.dumps({"rate": 96000}).encode(), auth=False)
+        self.assertEqual(status, 401)
+        self.assertIn("Basic", response.getheader("WWW-Authenticate") or "")
+        self.assertEqual(self.requests(), [], "nothing reached the applier's inbox")
 
     def test_the_gated_routes_still_answer_a_signed_in_request(self):
         for path in ("/api/apply/status", "/api/presets"):

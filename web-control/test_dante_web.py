@@ -271,10 +271,35 @@ class DanteWebTests(unittest.TestCase):
         slow = {"services": {}, "profile": {"selected": "direct", "profiles": [], "rate": 96000}}
         self.assertEqual(self.snapshot(slow)["audio"]["sampleRate"], 96000)
         slow["profile"]["rate"] = 44100
-        self.assertEqual(self.snapshot(slow)["audio"], {"sampleRate": 44100, "inputs": 16, "outputs": 16})
+        self.assertEqual(self.snapshot(slow)["audio"], {"sampleRate": 44100, "inputs": 16, "outputs": 16,
+                                                        "offeredRates": []})
         slow["profile"]["rate"] = None   # owner.conf's RATE= garbled
         self.assertEqual(self.snapshot(slow)["audio"]["sampleRate"], 48000)
         self.assertEqual(self.snapshot({"services": {}})["audio"]["sampleRate"], 48000, "before the slow tier ran")
+
+    def test_offered_rates_parse(self):
+        offered = self.web.offered_rates
+        self.assertEqual(offered('pcm.inferno {\n\tSAMPLE_RATE "48000"\n\tSUPPORTED_SAMPLE_RATES "96000,44100, 48000,88200"\n}\n'),
+                         [44100, 48000, 88200, 96000])
+        self.assertEqual(offered('\tSAMPLE_RATE "48000"\n'), [48000], "no list: the running rate alone")
+        self.assertEqual(offered('\tSAMPLE_RATE "48000"\n\tSUPPORTED_SAMPLE_RATES "48000,32000,12345"\n'), [48000],
+                         "only Dante rates")
+        self.assertEqual(offered('# SUPPORTED_SAMPLE_RATES "96000"\n'), [])
+        self.assertEqual(offered(None), [])
+        self.assertEqual(offered(""), [])
+
+    def test_health_offers_the_inferno_configs_rates(self):
+        (self.root / "asound-inferno-owner.conf").write_text(
+            'pcm.inferno {\n\ttype inferno\n\tSAMPLE_RATE "48000"\n\tSUPPORTED_SAMPLE_RATES "44100,48000,88200,96000"\n}\n')
+        collector = self.web.Collector(self.root, self.root)
+        self.web.run = lambda argv, timeout=4.0: "\n".join(["active"] * max(1, len(argv) - 2))
+        collector._slow = collector.collect_slow()
+        collector._fast = collector.collect_fast()
+        collector._daemon = {"owner": {"present": False}}
+        self.assertEqual(collector.build()["audio"]["offeredRates"], [44100, 48000, 88200, 96000])
+        (self.root / "asound-inferno-owner.conf").unlink()
+        collector._slow = collector.collect_slow()
+        self.assertEqual(collector.build()["audio"]["offeredRates"], [])
 
     def test_device_name(self):
         text = ('# NAME "commented"\n</usr/share/alsa/alsa.conf>\npcm.inferno {\n\ttype inferno\n'
@@ -657,7 +682,7 @@ class DanteWebTests(unittest.TestCase):
         for key in ("ok", "generated", "service", "host", "audio", "stack", "mode", "meters", "dsp", "owner",
                     "apply", "dspLive"):
             self.assertIn(key, snapshot)
-        self.assertEqual(snapshot["service"]["version"], "1.22.0")
+        self.assertEqual(snapshot["service"]["version"], "1.23.0")
         self.assertEqual((snapshot["audio"]["inputs"], snapshot["audio"]["outputs"]), (16, 16))
 
     def test_a_32_wide_owner_makes_the_audio_32_wide(self):
@@ -750,3 +775,85 @@ class DanteWebTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+import json  # noqa: E402
+import sys   # noqa: E402
+
+sys.path.insert(0, str(HERE))
+import test_web as base   # noqa: E402  (a module, so its TestCases are not collected twice)
+
+
+class DanteRateRouteTests(base.ServerCase):
+    """POST /api/apply/rate (web 1.23.0): the operator's sample-rate switcher."""
+
+    def setUp(self):
+        super().setUp()
+        self.web._stack["name"] = "dante"
+        self.inbox = self.spool / "inbox"
+        self.set_snapshot()
+
+    def set_snapshot(self, available=True, rate=48000, offered=(44100, 48000, 88200, 96000)):
+        self.web.Handler.collector._snapshot = {
+            "ok": True,
+            "control": {"apply": {"available": available, "reason": None if available else "applier is inactive"}},
+            "profile": {"selected": "direct", "profiles": []},
+            "audio": {"sampleRate": rate, "inputs": 16, "outputs": 16, "offeredRates": list(offered)},
+        }
+
+    def post(self, body, headers=base.CHANGE, auth=True):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        return self.call("POST", "/api/apply/rate", headers=headers, body=data, auth=auth)
+
+    def requests(self):
+        return [json.loads(p.read_text()) for p in sorted(self.inbox.glob("*.request"))]
+
+    def test_an_offered_rate_is_queued_as_a_page_rate_request(self):
+        status, _, data = self.post({"rate": 96000})
+        self.assertEqual(status, 202, data)
+        answer = json.loads(data)
+        self.assertEqual({k: answer[k] for k in ("ok", "kind", "rate")}, {"ok": True, "kind": "rate", "rate": 96000})
+        [request] = self.requests()
+        self.assertEqual(request["id"], answer["id"])
+        self.assertEqual((request["kind"], request["source"], request["rate"]), ("rate", "page", 96000))
+        self.assertEqual(request["requestedBy"], f"page {self.USER}")
+        self.assertIsNone(request["expectedProfile"])
+
+    def test_refusals(self):
+        for body, code in (({"rate": 32000}, 400), ({"rate": "96000"}, 400), ({"rate": True}, 400), ({}, 400),
+                           ({"rate": 96000, "source": "usb"}, 400), ([96000], 400), (b"not json", 400),
+                           ({"rate": 48000}, 409)):
+            with self.subTest(body=body):
+                status, _, data = self.post(body)
+                self.assertEqual(status, code, data)
+        self.set_snapshot(offered=(48000, 96000))
+        status, _, data = self.post({"rate": 88200})
+        self.assertEqual(status, 400, data)
+        self.assertIn("not offered", json.loads(data)["error"])
+        self.set_snapshot(offered=())
+        self.assertEqual(self.post({"rate": 96000})[0], 400)
+        self.assertEqual(self.requests(), [])
+
+    def test_aes67_stack_is_refused(self):
+        self.web._stack["name"] = "aes67"
+        status, _, data = self.post({"rate": 96000})
+        self.assertEqual(status, 409, data)
+        self.assertEqual(self.requests(), [])
+
+    def test_needs_apply_and_one_at_a_time(self):
+        self.set_snapshot(available=False)
+        status, _, data = self.post({"rate": 96000})
+        self.assertEqual(status, 503, data)
+        self.set_snapshot()
+        self.assertEqual(self.post({"rate": 96000})[0], 202)
+        self.assertEqual(self.post({"rate": 88200})[0], 409)
+        self.assertEqual(len(self.requests()), 1)
+
+    def test_gated_like_every_apply_route(self):
+        status, _, _ = self.post({"rate": 96000}, headers={"Content-Type": "application/json"})
+        self.assertEqual(status, 403, "no X-USB-AoIP header")
+        status, _, _ = self.post({"rate": 96000}, headers={**base.CHANGE, "Origin": "http://evil.example"})
+        self.assertEqual(status, 403, "foreign Origin")
+        status, _, _ = self.post({"rate": 96000}, auth=False)
+        self.assertEqual(status, 401, "not signed in")
+        self.assertEqual(self.requests(), [])

@@ -628,6 +628,37 @@ test('Dante: apply steps and receipts are worded for the endpoint', () => {
   assert.equal(applyLine({current: {kind: 'rate', state: 'rolled-back', rate: {from: 48000, to: 96000}, error: 'timeout'}}), 'Could not switch sample rate to 96 kHz; rolled back to 48 kHz. timeout');
   assert.equal(applyLine({current: {kind: 'rate', state: 'failed', request: {rate: 96000}, error: 'both'}}), 'Sample rate change to 96 kHz failed and the rollback failed too: both. Check the Pi.');
   assert.equal(applyLine({current: {kind: 'rate', state: 'refused', error: 'rate locked'}}), 'Refused: rate locked');
+  // The page's own switcher (source page): who asked is the page's operator.
+  assert.equal(applyLine({current: {kind: 'rate', state: 'done', finishedAt: 'T', rate: {from: 48000, to: 88200, source: 'page'}, request: {requestedBy: 'page tester', source: 'page'}}}),
+    'Sample rate set to 88.2 kHz by page tester · live since T.');
+  // A request for the running rate: done, nothing recorded, nothing restarted.
+  assert.equal(applyLine({current: {kind: 'rate', state: 'done', request: {rate: 48000, source: 'page'}}}), 'Already at 48 kHz; nothing restarted.');
+  assert.equal(applyLine({current: {kind: 'rate', state: 'validating', request: {rate: 96000}}}), 'Validating the request (96 kHz)…');
+});
+
+import { offeredRates, requestRate } from './backend.mjs';
+
+test('offeredRates: the device list, sorted, integers only; [] when it does not say', () => {
+  assert.deepEqual(offeredRates({audio: {offeredRates: [96000, 44100, 48000, 88200]}}), [44100, 48000, 88200, 96000]);
+  assert.deepEqual(offeredRates({audio: {offeredRates: [48000, 48000, '96000', 0, -1, 44.1, null]}}), [48000]);
+  assert.deepEqual(offeredRates({audio: {sampleRate: 48000}}), []);
+  assert.deepEqual(offeredRates({audio: {offeredRates: 'all'}}), []);
+  assert.deepEqual(offeredRates(null), []);
+});
+
+test('requestRate posts the rate with the page header and surfaces refusals', async () => {
+  const calls = [];
+  const result = await requestRate(96000, async (url, init) => { calls.push([url, init]); return ok({ok: true, id: 'abc123', kind: 'rate', rate: 96000}); });
+  assert.equal(result.id, 'abc123');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], '/api/apply/rate');
+  assert.equal(calls[0][1].method, 'POST');
+  assert.equal(calls[0][1].headers[REQUEST_HEADER], '1');
+  assert.deepEqual(JSON.parse(calls[0][1].body), {rate: 96000});
+  assert.deepEqual(JSON.parse((await (async () => { const c = []; await requestRate('44100', async (u, i) => { c.push(i); return ok({ok: true, id: 'x'}); }); return c[0]; })()).body), {rate: 44100}, 'a button value is sent as a number');
+  await assert.rejects(requestRate(48000, async () => fail(409, {ok: false, error: 'The endpoint already runs at 48000 Hz'})), /already runs at 48000/);
+  await assert.rejects(requestRate(32000, async () => fail(400, {ok: false, error: '32000 Hz is not offered'})), /not offered/);
+  await assert.rejects(requestRate(96000, async () => fail(503, {})), /Sample rate request failed \(503\)/);
 });
 
 test('Dante: the DSP row says ready or running, never under development', () => {

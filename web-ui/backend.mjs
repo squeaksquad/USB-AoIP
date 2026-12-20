@@ -735,7 +735,9 @@ export function applyLine(status) {
     const prev = current.rate?.from;
     const prevLabel = formatRate(prev) || (prev ? `${prev} Hz` : 'previous');
     switch (current.state) {
-      case 'done': return `Sample rate set to ${rateLabel}${who} · live since ${current.finishedAt || '?'}.`;
+      // A request for the running rate finishes done with no change recorded.
+      case 'done': return current.rate ? `Sample rate set to ${rateLabel}${who} · live since ${current.finishedAt || '?'}.`
+        : `Already at ${rateLabel}${who}; nothing restarted.`;
       case 'rolled-back': return `Could not switch sample rate to ${rateLabel}; rolled back to ${prevLabel}. ${current.error || ''}`.trim();
       case 'failed': return `Sample rate change to ${rateLabel} failed and the rollback failed too: ${current.error || 'no detail'}. Check the Pi.`;
       case 'refused': return `Refused: ${current.error || 'no detail'}`;
@@ -977,6 +979,15 @@ export async function compileDraftRates(config, importImpl, {shape = 'fixed', ra
   return byRate;
 }
 
+/** The rates the device offers (health audio.offeredRates, from the Inferno
+ *  config's SUPPORTED_SAMPLE_RATES), sorted, positive integers only; [] when
+ *  the device does not say (AES67, an older service, an unreadable config). */
+export function offeredRates(health) {
+  const list = health?.audio?.offeredRates;
+  if (!Array.isArray(list)) return [];
+  return [...new Set(list.filter(rate => Number.isInteger(rate) && rate > 0))].sort((a, b) => a - b);
+}
+
 /** The rate the endpoint runs at, from the health snapshot (owner.conf's RATE;
  *  48 kHz when the snapshot does not say, as before rates existed). */
 export function runningRate(health) {
@@ -1128,6 +1139,8 @@ export const requestRestartAudio = (fetchImpl = globalThis.fetch) => requestActi
 export const requestRestartClock = (fetchImpl = globalThis.fetch) => requestAction('/api/apply/restart-clock', {confirm: 'restart-clock'}, 'Restart clock service', fetchImpl);
 /** Switch Statime's PTP timestamping mode (software | auto | hardware). */
 export const requestPtpTimestamps = (mode, fetchImpl = globalThis.fetch) => requestAction('/api/apply/ptp-timestamps', {mode: String(mode)}, 'Clock timestamps', fetchImpl);
+/** The operator's sample-rate switcher (web 1.23.0): one offered rate, queued as a page rate change. */
+export const requestRate = (rate, fetchImpl = globalThis.fetch) => requestAction('/api/apply/rate', {rate: Number(rate)}, 'Sample rate', fetchImpl);
 export const requestBundle = (fetchImpl = globalThis.fetch) => requestAction('/api/apply/bundle', {}, 'Support bundle', fetchImpl);
 /** The password goes to the service, which hashes it; it is never kept by the page. */
 export const requestPassword = (password, fetchImpl = globalThis.fetch) => requestAction('/api/apply/password', {password: String(password)}, 'Password', fetchImpl);

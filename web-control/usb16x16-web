@@ -90,7 +90,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse, parse_qs
 
-VERSION = "1.22.0"
+VERSION = "1.23.0"
 
 RUN_DIR = Path(os.environ.get("USB16X16_RUN_DIR", "/run/usb16x16"))
 DAEMON_API = os.environ.get("USB16X16_DAEMON_API", "http://127.0.0.1:8080")
@@ -1398,6 +1398,7 @@ class Collector:
                 state["profile"] = {"selected": None, "profiles": [], "reason": f"{DANTE_CONF} unreadable"}
             inferno_text = read_text(INFERNO_CONF, 1 << 16)
             dante_rx, dante_tx = inferno_widths(inferno_text)
+            self._offered_rates = offered_rates(inferno_text)
             state["device"] = {"name": parse_device_name(inferno_text), "danteRx": dante_rx, "danteTx": dante_tx}
             statime_text = read_text(STATIME_CONF, 1 << 14)
             self._statime_loglevel = parse_statime_loglevel(statime_text)
@@ -1633,7 +1634,8 @@ class Collector:
             "service": {"name": "usb16x16-web", "version": VERSION,
                         "uptimeSeconds": int(time.time() - self._started)},
             "host": self._host,
-            "audio": {"sampleRate": rate if isinstance(rate, int) else 48000, "inputs": 16, "outputs": 16},
+            "audio": {"sampleRate": rate if isinstance(rate, int) else 48000, "inputs": 16, "outputs": 16,
+                      "offeredRates": list(getattr(self, "_offered_rates", None) or [])},
             "stack": "dante",
             "device": {"name": DEFAULT_DEVICE_NAME},
             "startCheck": {"state": "unknown", "rate": None, "restarts": None, "time": None},
@@ -1834,6 +1836,23 @@ USB_RETURN_OUTPUTS = 16
 USB_RETURN_WIDE = 32          # --usb-channels 32: the owner's status says `usb 32`
 USB_RETURN_MAX_RX = 32
 USB_RETURN_STATES = ("default", "applied", "clamped", "invalid")
+
+
+# The Dante rates the applier takes (usb16x16-apply's DANTE_RATES).
+DANTE_RATES = (44100, 48000, 88200, 96000, 176400, 192000)
+
+
+def offered_rates(text: str | None) -> list[int]:
+    """SUPPORTED_SAMPLE_RATES of the Inferno config (patches/0004), sorted, the
+    Dante rates only; with no list the one SAMPLE_RATE, as the applier reads
+    it; empty when unreadable."""
+    listed = re.findall(r'(?m)^\s*SUPPORTED_SAMPLE_RATES\s+"([\d, ]+)"\s*$', text or "")
+    if listed:
+        found = [int(r) for r in listed[0].split(",") if r.strip()]
+    else:
+        current = re.findall(r'(?m)^\s*SAMPLE_RATE\s+"(\d+)"\s*$', text or "")
+        found = [int(current[0])] if len(current) == 1 else []
+    return sorted({rate for rate in found if rate in DANTE_RATES})
 
 
 def inferno_widths(text: str | None) -> tuple[int, int]:
@@ -5041,6 +5060,8 @@ class Handler(BaseHTTPRequestHandler):
             self.api_apply_usb_return()
         elif route == "/api/apply/dante-tx":
             self.api_apply_dante_tx()
+        elif route == "/api/apply/rate":
+            self.api_apply_rate()
         elif route == "/api/apply/monitor-limits":
             self.api_apply_monitor_limits()
         elif route == "/api/apply/monitor-reference":
@@ -5451,6 +5472,52 @@ class Handler(BaseHTTPRequestHandler):
             "restart-clock": f"Queued. The clock service restarts and the {w['engine']} restarts with it; {w['outage']}.",
         }
         self.queue_action(kind, notes[kind])
+
+    def api_apply_rate(self) -> None:
+        """The operator's sample-rate switcher: {"rate": N}, one of the rates the
+        Inferno config offers. Queued as kind "rate", source "page"; the applier
+        moves the endpoint, asks the Mac to follow (Device Rate Request), and
+        holds it to the same guards as a change from the Mac or Dante."""
+        body = self.small_body()
+        if body is None:
+            return
+        if stack() != "dante":
+            self.send_error_json(HTTPStatus.CONFLICT, "The sample rate is changed from the page on the Dante stack only")
+            return
+        unknown = sorted(str(key)[:24] for key in body if key != "rate")
+        if unknown:
+            self.send_error_json(HTTPStatus.BAD_REQUEST, f"unknown key {unknown[0]!r}")
+            return
+        rate = body.get("rate")
+        if not isinstance(rate, int) or isinstance(rate, bool) or rate not in DANTE_RATES:
+            self.send_error_json(HTTPStatus.BAD_REQUEST,
+                                 f"rate must be a Dante rate ({', '.join(str(r) for r in DANTE_RATES)})")
+            return
+        snapshot = self.collector.snapshot()
+        audio = snapshot.get("audio") or {}
+        offered = audio.get("offeredRates") or []
+        if rate not in offered:
+            self.send_error_json(HTTPStatus.BAD_REQUEST,
+                                 f"{rate} Hz is not offered (offered: {', '.join(str(r) for r in offered) or 'none'})")
+            return
+        if audio.get("sampleRate") == rate:
+            self.send_error_json(HTTPStatus.CONFLICT, f"The endpoint already runs at {rate} Hz")
+            return
+        gate = self.apply_gate(None)
+        if gate is None:
+            return
+        _, live = gate
+        user = self.current_user()
+        try:
+            ident = write_apply_request(live or "none", None, f"page {user}" if user else "page",
+                                        extra={"kind": "rate", "source": "page", "rate": rate})
+        except OSError as error:
+            self.send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, f"Could not queue the request: {error}")
+            return
+        self.send_json({"ok": True, "id": ident, "kind": "rate", "rate": rate,
+                        "note": f"Queued. The {words()['service']} restarts at {rate} Hz; {words()['outage']}. "
+                                "The Mac is asked to follow."},
+                       HTTPStatus.ACCEPTED)
 
     def api_apply_ptp_timestamps(self) -> None:
         """Switch Statime's hardware-clock timestamping mode (software|auto|hardware)."""

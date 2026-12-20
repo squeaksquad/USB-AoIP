@@ -4,9 +4,10 @@
 
 Read the 2026-12-19 / 2026-12-20 entry at the end of [the handoff](../PROJECT_HANDOFF.md).
 The installed stack on `aoip` (`audio-dev`) is owner `3fc13d28` (−96 dB floor,
-VSN1R live-verified), web **1.22.0** (SSE `/api/monitor/events`, 20 Hz meters,
-hardened `rate_control.py`, Control Room stays on screen during rate restarts),
-and applier `1.18.0`. `Dante Stereo` is now on unused Pi RX 17–18 ← `D2USB-6152f1`
+VSN1R live-verified), web **1.23.0** (SSE `/api/monitor/events`, 20 Hz meters,
+System sample-rate switcher via `POST /api/apply/rate`, hardened
+`rate_control.py`, Control Room stays on screen during rate restarts), and
+applier **1.19.0**. `Dante Stereo` is now on unused Pi RX 17–18 ← `D2USB-6152f1`
 CH1–2 (buzz resolved; RX 1–16 loopback intact). `USB_AOIP_DANTE_CLOCK=dante`,
 `USB_AOIP_DANTE_MANAGED="001dc11d27dc0000 001dc1fffe6152f1"`, and
 `USB_AOIP_DANTE_FOLLOW_USB=1` are enabled in `/etc/usb-aoip/web.env` (keep

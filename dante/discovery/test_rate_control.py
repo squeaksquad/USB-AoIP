@@ -161,3 +161,12 @@ class RateTests(unittest.TestCase):
         self.assertEqual(rc.usb_event(receipt), 96000)
         for patch in [{"state": "rolled-back"}, {"kind": "profile"}, {"rate": {**change, "source": "dante"}}]:
             self.assertIsNone(rc.usb_event({**receipt, **patch}))
+
+    def test_follow_page_receipt(self):
+        change = {"source": "page", "from": 48000, "to": 88200}
+        receipt = {"kind": "rate", "state": "done", "rate": change}
+        self.assertEqual(rc.usb_event(receipt), 88200)
+        for patch in [{"state": "rolled-back"}, {"state": "refused"}, {"state": "failed"}, {"kind": "profile"},
+                      {"rate": {**change, "to": 48000}}, {"rate": {**change, "to": 32000}},
+                      {"rate": {**change, "source": "elsewhere"}}, {"rate": {**change, "source": None}}, {"rate": None}]:
+            self.assertIsNone(rc.usb_event({**receipt, **patch}), patch)
