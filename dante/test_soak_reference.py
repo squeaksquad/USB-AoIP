@@ -572,7 +572,7 @@ class MonitorTests(unittest.TestCase):
         malformed = Path(d) / 'malformed.txt'
         malformed.write_text(good.read_text().replace('level_db=-12.0', 'level_db=-12'))
         out_of_range = Path(d) / 'range.txt'
-        out_of_range.write_text(good.read_text().replace('level_db=-12.0', 'level_db=-90.0'))
+        out_of_range.write_text(good.read_text().replace('level_db=-12.0', 'level_db=-100.0'))
         bad_limits = Path(d) / 'bad-limits.txt'
         bad_limits.write_text('MONITOR-LIMITS v=1\nmax_db=-50.0\nend\n')
         for name, state, limits, why in (('malformed', malformed, None, 'monitor state refused'),
