@@ -57,7 +57,7 @@ def slots(items, config, count):
 
 class Surface:
     def __init__(self, effective, topology, config):
-        speakers = {s['id']: s['id'].replace('-', ' ').title()
+        speakers = {s['id']: (s.get('label') or '').strip() or s['id'].replace('-', ' ').title()
                     for s in topology['sets'] if s['kind'] == 'speakers'}
         active = effective['active']
         if active == 'all' and len(speakers) == 1:

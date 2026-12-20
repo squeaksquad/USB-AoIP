@@ -3544,18 +3544,74 @@ def monitor_effective(status: dict) -> dict:
     return effective
 
 
-def monitor_topology(status: dict) -> dict:
+def monitor_topology(status: dict, set_labels: dict[str, str] | None = None) -> dict:
     """The running preset's shape. A version 2+ status adds `sources`, in the
     preset's order: id, from (usb or dante), first and width (channels on
     that side, from 0), label, and offer (the set ids that may select it)."""
-    topology = {"sets": [{"id": s["id"], "kind": s["kind"], "folds": s["folds"],
-                          "outputs": [{"n": o["n"], "role": o["role"], "label": o["label"]}
-                                      for o in status["outputs"] if o["set"] == s["id"]]}
-                         for s in status["sets"]]}
+    labels = set_labels or {}
+    sets = []
+    for s in status["sets"]:
+        row = {"id": s["id"], "kind": s["kind"], "folds": s["folds"],
+               "outputs": [{"n": o["n"], "role": o["role"], "label": o["label"]}
+                           for o in status["outputs"] if o["set"] == s["id"]]}
+        label = (labels.get(s["id"]) or "").strip()
+        if label:
+            row["label"] = label
+        sets.append(row)
+    topology = {"sets": sets}
     if status.get("version", 1) >= 2:
         topology["sources"] = [{k: (list(src[k]) if k == "offer" else src[k])
                                 for k in ("id", "from", "first", "width", "label", "offer")} for src in status["sources"]]
     return topology
+
+
+_SET_LABEL_CACHE: dict[str, tuple[tuple, dict[str, str]]] = {}
+
+
+def _profile_slug(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")[:24].rstrip("-")
+    return slug if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,23}", slug) else ""
+
+
+def live_set_labels(snapshot: dict, presets: "PresetStore | None") -> dict[str, str]:
+    """Display labels for the running preset's speaker/headphone sets from the
+    preset store (cached on the store directory's mtime and active profile)."""
+    if presets is None or not isinstance(snapshot, dict):
+        return {}
+    selected = (snapshot.get("profile") or {}).get("selected")
+    if not isinstance(selected, str) or not (selected.startswith("dante-") or selected.startswith("user-")):
+        return {}
+    want = re.sub(r"^(?:dante|user)-", "", selected)
+    try:
+        info = os.stat(presets.directory)
+        stamp = (str(presets.directory), selected, info.st_mtime_ns)
+    except OSError:
+        return {}
+    cached = _SET_LABEL_CACHE.get(str(presets.directory))
+    if cached and cached[0] == stamp:
+        return cached[1]
+    found: dict[str, str] = {}
+    try:
+        for entry in sorted(presets.directory.glob("*.json")):
+            try:
+                doc = json.loads(entry.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(doc, dict):
+                continue
+            name = doc.get("name") or entry.stem
+            if _profile_slug(str(name)) != want and _profile_slug(entry.stem) != want:
+                continue
+            for bus in doc.get("buses") or []:
+                if isinstance(bus, dict) and isinstance(bus.get("id"), str) and isinstance(bus.get("label"), str):
+                    text = bus["label"].strip()
+                    if text:
+                        found[bus["id"]] = text[:32]
+            break
+    except OSError:
+        return {}
+    _SET_LABEL_CACHE[str(presets.directory)] = (stamp, found)
+    return found
 
 
 def monitor_number(body: dict, key: str, low: float, high: float) -> float:
@@ -4525,14 +4581,17 @@ def read_grid(monitor):
         return {"enabled": False, "sources": [], "outputs": []}
 
 
-def grid_worker(stop, monitor, collector):
+def grid_worker(stop, monitor, collector, presets=None):
     import grid_monitor
 
     def snapshot():
-        status, _ = monitor_available(collector.snapshot())
+        snap = collector.snapshot()
+        status, _ = monitor_available(snap)
         if status is None:
             return None
-        return grid_monitor.Surface(monitor_effective(status), monitor_topology(status), read_grid(monitor))
+        return grid_monitor.Surface(monitor_effective(status),
+                                    monitor_topology(status, live_set_labels(snap, presets)),
+                                    read_grid(monitor))
 
     def apply(body):
         status, _ = monitor_available(collector.snapshot())
@@ -5626,14 +5685,16 @@ class Handler(BaseHTTPRequestHandler):
         running preset's sets and outputs, and root's limits: GET
         /api/monitor's answer, and each monitor event's data."""
         limits = read_monitor_limits()
-        status, reason = monitor_available(self.collector.snapshot())
+        snap = self.collector.snapshot()
+        status, reason = monitor_available(snap)
         if status is None or self.monitor is None:
             return {"ok": True, "available": False,
                     "reason": reason or "This service was started without a monitor state.",
                     "limits": limits}
         state, seq = self.monitor.view(status)
         return {"ok": True, "available": True, "version": monitor_status_version(status), "state": state,
-                "effective": monitor_effective(status), "topology": monitor_topology(status),
+                "effective": monitor_effective(status),
+                "topology": monitor_topology(status, live_set_labels(snap, getattr(self, "presets", None))),
                 "limits": limits, "seq": seq}
 
     def api_monitor_get(self) -> None:
@@ -6159,7 +6220,7 @@ def main() -> int:
     threading.Thread(target=monitor.run, args=(monitor_stop, 0.5, lambda: monitor_available(collector.snapshot())[0]),
                      name="monitor", daemon=True).start()
 
-    grid = threading.Thread(target=grid_worker, args=(monitor_stop, monitor, collector), name="grid", daemon=True)
+    grid = threading.Thread(target=grid_worker, args=(monitor_stop, monitor, collector, Handler.presets), name="grid", daemon=True)
     grid.start()
     threading.Thread(target=events.watch, args=(monitor_stop, lambda: monitor_signature(collector)),
                      name="monitor-events", daemon=True).start()

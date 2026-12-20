@@ -100,6 +100,7 @@ export function reduceMonitor(body) {
   const eff = isObject(body.effective) ? body.effective : {};
   const sets = (Array.isArray(body.topology?.sets) ? body.topology.sets : []).filter(s => isObject(s) && typeof s.id === 'string')
     .map(s => ({id: s.id, kind: s.kind === 'headphones' ? 'headphones' : 'speakers',
+      ...(typeof s.label === 'string' && s.label.trim() ? {label: s.label.trim()} : {}),
       // `off` is the compiler's reserved fold (MONITOR-FILES.md): not one to listen in.
       folds: (() => { const listed = Array.isArray(s.folds) ? s.folds.map(String).filter(f => f !== 'off') : []; return listed.length ? listed : ['full']; })(),
       outputs: (Array.isArray(s.outputs) ? s.outputs : []).filter(o => Number.isInteger(o?.n) && o.n >= 0 && o.n < 16)
@@ -401,7 +402,8 @@ export function setLabels(sets, document = null) {
   return Object.fromEntries(sets.map(s => {
     counts[s.kind] += 1;
     const generic = `${s.kind === 'headphones' ? 'Headphones' : 'Speakers'}${counts[s.kind] > 1 ? ` ${counts[s.kind]}` : ''}`;
-    return [s.id, own ? buses.find(b => b.id === s.id).label.trim() : generic];
+    const fromApi = typeof s.label === 'string' && s.label.trim() ? s.label.trim() : '';
+    return [s.id, own ? buses.find(b => b.id === s.id).label.trim() : fromApi || generic];
   }));
 }
 
