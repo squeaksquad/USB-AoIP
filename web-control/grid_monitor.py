@@ -36,13 +36,18 @@ def cc(number, value):
     return bytes((176, number, value))
 
 
+def short_code(label, width=4):
+    text = ''.join(c for c in label if ' ' <= c <= '~')[:18]
+    words = text.split()
+    return (''.join(w[0] for w in words) if len(words) > 1 else text).upper()[:width]
+
+
 def names(rows, base):
     result = bytearray()
     for index, label in enumerate(rows):
         text = ''.join(c for c in label if ' ' <= c <= '~')[:18]
-        words = text.split()
-        short = (''.join(w[0] for w in words) if len(words) > 1 else text).upper()
-        for slot, value in ((base + index, text), (base + index + 16, short[:3 if base else 4])):
+        short = short_code(label, 3 if base else 4)
+        for slot, value in ((base + index, text), (base + index + 16, short)):
             result.extend(cc(80, slot))
             for char in value:
                 result.extend(cc(81, ord(char)))
@@ -68,18 +73,35 @@ class Surface:
                    if active in s['offer']}
         self.inputs = slots(sources, config.get('sources'), 4)
         self.outputs = slots(speakers, config.get('outputs'), 3)
-        self.labels = ([sources.get(i, '') for i in self.inputs],
+        selected_map = effective.get('sel', {}).get(active, {})
+        ordered = [s for s in self.inputs if s and s in selected_map]
+        ordered += [s for s in selected_map if s not in ordered]
+        self.selected = ordered
+        self.sum_mode = bool((self.row or {}).get('sum'))
+        self.source = ordered[0] if len(ordered) == 1 and not self.sum_mode else None
+        if self.sum_mode or len(ordered) > 1:
+            self.extra_source = 'SUM'
+        elif self.source and self.source not in self.inputs:
+            self.extra_source = sources.get(self.source, self.source)
+        else:
+            self.extra_source = ''
+        self.labels = ([sources.get(i, '') for i in self.inputs] + [self.extra_source],
                        [speakers.get(i, '') for i in self.outputs])
-        selected = list(effective.get('sel', {}).get(active, {}))
-        self.source = selected[0] if len(selected) == 1 else None
 
     def feedback(self):
         row = self.row or {}
         db = row.get('levelDb', 0)
         tenths = round(abs(db) * 10)
+        if self.source and self.source in self.inputs:
+            source_index = self.inputs.index(self.source)
+        elif self.extra_source:
+            source_index = 4
+        else:
+            source_index = 127
+        source_mask = sum(1 << i for i, s in enumerate(self.inputs) if s and s in self.selected)
         values = {73: tenths // 10, 74: tenths % 10, 75: int(db >= 0),
                   78: 127 * (row.get('fold') == 'mono'), 79: 127 * bool(row),
-                  70: self.inputs.index(self.source) if self.source and self.source in self.inputs else 127,
+                  70: source_index, 83: source_mask,
                   71: self.outputs.index(self.target) if self.target and self.target in self.outputs else 127,
                   76: 127 * bool(row.get('mute')), 77: 127 * bool(row.get('dim')),
                   72: max(0, min(127, round((db + 96) * 127 / 96))) if row else 0}
@@ -103,7 +125,11 @@ class Surface:
         elif status == 144 and value and key == 39:
             patch['dim'] = not self.row['dim']
         elif status == 144 and value and 32 <= key <= 35 and self.inputs[key - 32]:
-            patch.update(source=self.inputs[key - 32], sum=False)
+            src = self.inputs[key - 32]
+            if self.row.get('sum'):
+                patch['select'] = {src: src not in self.selected}
+            else:
+                patch['source'] = src
         elif status == 177 and key == 40 and value in (0, 1):
             patch['mute'] = not self.row['mute']
         else:
@@ -179,6 +205,8 @@ def session(fd, stop, snapshot, apply, trace=False, enabled=lambda: True):
             if now >= refresh or previous.get(key) != value or (key == 72 and packet):
                 packet.extend(cc(key, value))
                 previous[key] = value
+                if key == 70:
+                    previous.pop(83, None)
         if now >= refresh:
             refresh = now + 1
         if packet and os.write(fd, packet) != len(packet):
