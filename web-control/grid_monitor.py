@@ -6,6 +6,9 @@ import time
 from pathlib import Path
 
 
+DIM_HOLD_SECONDS = 3.0
+
+
 def messages():
     """Incremental MIDI parser including running status and interleaved clock."""
     status = None
@@ -15,7 +18,7 @@ def messages():
         if byte >= 248:
             continue
         if byte >= 128:
-            status = byte if byte in (144, 176, 177) else None
+            status = byte if byte in (128, 144, 176, 177) else None
             data = []
         elif status:
             data.append(byte)
@@ -109,6 +112,11 @@ class Surface:
             values[82] = round(db) + 97
         return values
 
+    def toggle_sum(self):
+        if not self.row or 'sum' not in self.row:
+            return None
+        return {'set': self.target, 'sum': not self.row['sum']}
+
     def change(self, event):
         status, key, value = event
         if status == 144 and value and 36 <= key <= 38:
@@ -150,13 +158,15 @@ def devices():
             continue
 
 
-def session(fd, stop, snapshot, apply, trace=False, enabled=lambda: True):
+def session(fd, stop, snapshot, apply, trace=False, enabled=lambda: True, dim_hold=DIM_HOLD_SECONDS):
     parser = messages()
     next(parser)
     previous = {}
     labels = None
     refresh = rename = echo = 0
     surface = None
+    dim_down = None
+    dim_held = False
     while not stop.is_set() and enabled():
         readable, _, _ = select.select([fd], [], [], 0.08)
         events = []
@@ -174,11 +184,35 @@ def session(fd, stop, snapshot, apply, trace=False, enabled=lambda: True):
                 os.write(fd, cc(79, 0) + cc(72, 0))
                 refresh = now + 1
             previous, labels, surface = {}, None, None
+            dim_down, dim_held = None, False
             continue
-        if surface and surface.target == current.target and surface.labels == current.labels:
+        if not surface or surface.target != current.target:
+            echo = 0
+            previous.clear()
+            dim_down, dim_held = None, False
+        else:
+            same_labels = surface.labels == current.labels
             # Coalesce an encoder burst, keeping button presses in order.
             for i, event in enumerate(events):
                 if event[:2] == (176, 40) and i + 1 < len(events) and events[i+1][:2] == event[:2]:
+                    continue
+                status, key, value = event
+                if key == 39 and status in (128, 144):
+                    if status == 144 and value:
+                        if same_labels and current.row and dim_down is None:
+                            dim_down = now
+                            dim_held = False
+                    elif dim_down is not None:
+                        held = dim_held
+                        elapsed = now - dim_down
+                        dim_down, dim_held = None, False
+                        if not held and not trace:
+                            patch = (current.toggle_sum() if elapsed >= dim_hold
+                                     else current.change((144, 39, 1)))
+                            if patch:
+                                apply(patch)
+                    continue
+                if not same_labels:
                     continue
                 patch = current.change(event)
                 if patch and not trace:
@@ -186,10 +220,13 @@ def session(fd, stop, snapshot, apply, trace=False, enabled=lambda: True):
                     if 'levelDb' in patch:
                         echo = now + 0.35
                     if 'active' in patch:
+                        dim_down, dim_held = None, False
                         break
-        if not surface or surface.target != current.target:
-            echo = 0
-            previous.clear()
+        if dim_down is not None and not dim_held and now - dim_down >= dim_hold:
+            dim_held = True
+            patch = current.toggle_sum()
+            if patch and not trace:
+                apply(patch)
         surface = current
         packet = bytearray()
         if labels != current.labels or now >= rename:

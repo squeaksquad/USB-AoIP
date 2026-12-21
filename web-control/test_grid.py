@@ -47,6 +47,23 @@ class GridTests(monitor.MonitorServerCase):
         self.assertEqual(rem_patch, {"set": "mains", "select": {"usb": False}})
         self.assertEqual(self.post(rem_patch)[0], 200)
 
+    def test_toggle_sum(self):
+        on_patch = self.surface.toggle_sum()
+        self.assertEqual(on_patch, {"set": "mains", "sum": True})
+        self.assertEqual(self.post(on_patch)[0], 200)
+
+        eff_on = dict(self.data["effective"],
+                      sets={**self.data["effective"]["sets"],
+                            "mains": {**self.data["effective"]["sets"]["mains"], "sum": True}})
+        off_patch = Surface(eff_on, self.data["topology"], {}).toggle_sum()
+        self.assertEqual(off_patch, {"set": "mains", "sum": False})
+        self.assertEqual(self.post(off_patch)[0], 200)
+
+        # v1 status without 'sum' key must not produce a sum patch.
+        v1_row = {k: v for k, v in self.data["effective"]["sets"]["mains"].items() if k != "sum"}
+        v1_eff = dict(self.data["effective"], sets={**self.data["effective"]["sets"], "mains": v1_row})
+        self.assertIsNone(Surface(v1_eff, self.data["topology"], {}).toggle_sum())
+
     def test_floor(self):
         self.surface.row['levelDb'] = -96
         values = self.surface.feedback()
@@ -84,6 +101,65 @@ class GridTests(monitor.MonitorServerCase):
                 device.sendall(bytes([144, 39, 1, 144, 39, 0]))
                 self.assertTrue(stop.wait(2))
                 self.assertEqual(changes, [{"set": "mains", "dim": not self.surface.row["dim"]}])
+            finally:
+                stop.set()
+                thread.join(2)
+
+    def test_dim_hold_toggles_sum(self):
+        # Holding Dim toggles sum on/off without toggling dim; releasing after the hold
+        # (even across a label change to "SUM") must not toggle dim, and a subsequent tap still dims.
+        stop = threading.Event()
+        changed = threading.Event()
+        changes = []
+        state = {"sum": False, "dim": False}
+
+        def make_surface():
+            eff = dict(self.data["effective"],
+                       sets={**self.data["effective"]["sets"],
+                             "mains": {**self.data["effective"]["sets"]["mains"],
+                                       "sum": state["sum"], "dim": state["dim"]}})
+            return Surface(eff, self.data["topology"], {})
+
+        def apply(patch):
+            changes.append(patch)
+            if "sum" in patch:
+                state["sum"] = patch["sum"]
+            if "dim" in patch:
+                state["dim"] = patch["dim"]
+            changed.set()
+
+        host, device = socket.socketpair()
+        with host, device:
+            device.settimeout(2)
+            thread = threading.Thread(
+                target=session,
+                args=(host.fileno(), stop, make_surface, apply),
+                kwargs={"dim_hold": 0.15},
+            )
+            thread.start()
+            try:
+                self.assertIn(bytes([176, 82, make_surface().feedback()[82]]), device.recv(4096))
+
+                # 1. Hold Dim -> toggles sum ON while held; release does not toggle dim.
+                device.sendall(bytes([144, 39, 1]))
+                self.assertTrue(changed.wait(1))
+                self.assertEqual(changes, [{"set": "mains", "sum": True}])
+                changed.clear()
+                device.sendall(bytes([144, 39, 0]))
+                self.assertFalse(changed.wait(0.2))
+
+                # 2. Hold Dim again -> toggles sum OFF; Note Off (128) release clears hold cleanly.
+                device.sendall(bytes([144, 39, 1]))
+                self.assertTrue(changed.wait(1))
+                self.assertEqual(changes[-1], {"set": "mains", "sum": False})
+                changed.clear()
+                device.sendall(bytes([128, 39, 0]))
+                self.assertFalse(changed.wait(0.2))
+
+                # 3. Quick tap of Dim -> toggles dim on release.
+                device.sendall(bytes([144, 39, 1, 144, 39, 0]))
+                self.assertTrue(changed.wait(1))
+                self.assertEqual(changes[-1], {"set": "mains", "dim": True})
             finally:
                 stop.set()
                 thread.join(2)

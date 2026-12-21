@@ -660,8 +660,9 @@ needed for the knob.
 
 The knob controls the active speaker set in 1 dB steps from −96 to 0 dB,
 subject to the configured ceiling. Press to toggle mute. The four top keys
-select one offered source exclusively, leaving sum mode. The bottom keys
-select three speaker sets and toggle dim. Headphones stay independent.
+select one offered source exclusively, or toggle sources in and out when
+sum mode is on. The bottom keys select three speaker sets and toggle dim
+(tap to toggle dim; hold 3 seconds to toggle sum mode). Headphones stay independent.
 With several speaker sets active together, select one before adjusting it.
 Unassigned buttons and missing preset IDs are inactive. The bar is gain,
 not a signal meter. Names refresh every 30 seconds and state every second
