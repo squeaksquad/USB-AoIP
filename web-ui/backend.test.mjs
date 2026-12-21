@@ -1331,3 +1331,17 @@ test('MonitorStream: without EventSource it never opens and is never healthy', (
   assert.equal(stream.healthy, false);
   assert.equal(stream.source, null);
 });
+
+test('compileDraft with an input strip computes shapeKey and plainShapeKey without throwing', async () => {
+  const { addSource } = await import('./sources.mjs');
+  const { addStripToSource } = await import('./strip.mjs');
+  const draft = createConfig();
+  addSource(draft, {from: 'dante', layout: '2.0', first: 0});
+  const withoutStrip = await compileDraft(draft, undefined, {monitor: true, sources: true});
+  addStripToSource(draft, draft.sources[1].id, 'monitor');
+  const withStrip = await compileDraft(draft, undefined, {monitor: true, sources: true});
+  assert.match(withStrip.artifact, /\nstrips 1\n/);
+  assert.match(withStrip.artifact, /\nmonitor 2\n/);
+  assert.notEqual(withStrip.shapeKey, withoutStrip.shapeKey, 'adding a strip changes the artifact shape');
+  assert.equal(withStrip.plainShapeKey, withoutStrip.plainShapeKey, 'plainShapeKey hashes the base pipeline under strips and monitor');
+});

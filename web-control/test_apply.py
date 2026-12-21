@@ -505,11 +505,11 @@ class PresetTests(PresetFixture):
         result = self.make(PresetRunner(self.env)).consume()
         self.assertEqual(result["state"], "refused")
         self.assertIn("collide", result["error"])
-        for n in range(7):
+        for n in range(apply_module.USER_PROFILE_CAP - 1):
             self.preset_request(id=f"{n:010x}", slug=f"p{n}", expectedProfile="dsp-direct")
             self.assertEqual(self.make(PresetRunner(self.env)).consume()["state"], "done")
             self.env.set_profile("dsp-direct")
-        self.preset_request(id="aaaaaaaaaa", slug="ninth", expectedProfile="dsp-direct")
+        self.preset_request(id="aaaaaaaaaa", slug="over-cap", expectedProfile="dsp-direct")
         result = self.make(PresetRunner(self.env)).consume()
         self.assertIn("remove one first", result["error"])
 

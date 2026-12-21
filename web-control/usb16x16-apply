@@ -209,7 +209,7 @@ BRIDGE_BINARY = Path(os.environ.get("USB16X16_BRIDGE", "/usr/local/libexec/usb16
 UNIT = "usb16x16-aes67.service"
 DSP_DIR = Path(os.environ.get("USB16X16_DSP_DIR", "/etc/usb16x16/dsp"))
 OFFLINE_RUNNER = os.environ.get("USB16X16_DSP_OFFLINE", "/usr/local/libexec/usb16x16-dsp-offline")
-USER_PROFILE_CAP = 8
+USER_PROFILE_CAP = 32
 # The loaded preset the 600 s all-16 soak passed carried 308 biquads
 # (DSP_MODE_DESIGN.md, MEASURED 2026-09-10/11); a user preset may not exceed it.
 MAX_BIQUADS = 308

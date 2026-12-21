@@ -131,7 +131,7 @@ PRESET_ARTIFACT_MAX = 1 << 18
 # at its own rate; this process only checks form and size.
 OTHER_RATES = ("44100", "88200", "96000", "176400", "192000")
 DANTE_RATE_KEYS = ("44100", "48000", "88200", "96000", "176400", "192000")
-USER_PRESET_CAP = 8
+USER_PRESET_CAP = 32
 USER_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
 
 UNITS = {
@@ -1393,9 +1393,11 @@ class Collector:
                 rate = owner_conf.get("RATE", "48000")
                 # The rate the endpoint runs at (owner.conf's RATE; absent is 48 kHz).
                 state["profile"] = {"selected": selected, "profiles": rows,
-                                    "rate": int(rate) if rate.isdigit() else None}
+                                    "rate": int(rate) if rate.isdigit() else None,
+                                    "userPresetCap": USER_PRESET_CAP}
             else:
-                state["profile"] = {"selected": None, "profiles": [], "reason": f"{DANTE_CONF} unreadable"}
+                state["profile"] = {"selected": None, "profiles": [], "userPresetCap": USER_PRESET_CAP,
+                                    "reason": f"{DANTE_CONF} unreadable"}
             inferno_text = read_text(INFERNO_CONF, 1 << 16)
             dante_rx, dante_tx = inferno_widths(inferno_text)
             self._offered_rates = offered_rates(inferno_text)
@@ -1414,9 +1416,11 @@ class Collector:
             conf_text = read_text(AES67_CONF, 1 << 20)
             if conf_text is not None:
                 conf = parse_conf(conf_text)
-                state["profile"] = {"selected": conf.get("PROFILE") or None, "profiles": conf_profiles(conf)}
+                state["profile"] = {"selected": conf.get("PROFILE") or None, "profiles": conf_profiles(conf),
+                                    "userPresetCap": USER_PRESET_CAP}
             else:
-                state["profile"] = {"selected": None, "profiles": [], "reason": f"{AES67_CONF} unreadable"}
+                state["profile"] = {"selected": None, "profiles": [], "userPresetCap": USER_PRESET_CAP,
+                                    "reason": f"{AES67_CONF} unreadable"}
         applier = active[len(names)] if len(active) > len(names) else "unknown"
         inbox_problem = inbox_unwritable()
         reason = None
@@ -3066,7 +3070,7 @@ _RE_MONITOR_STATUS_SET = re.compile(
 )
 _RE_MONITOR_STATUS_SET_V2_TAIL = re.compile(rf" sum=([01]) follow=([01]) sum_db=({_DB}|-inf)")
 _RE_MONITOR_STATUS_SRC = re.compile(
-    rf'src id=({_ID}) from=(usb|dante) first=([0-9]{{1,2}}) width=([0-9]{{1,2}}) label="({_TEXT}{{0,64}})" '
+    rf'src id=({_ID}) from=(usb|dante) first=([0-9]{{1,3}}) width=([0-9]{{1,2}}) label="({_TEXT}{{0,64}})" '
     rf"trim_db=({_DB}) offer=(all|{_ID}(?:,{_ID}){{0,7}})"
 )
 _RE_MONITOR_STATUS_OUT = re.compile(
@@ -3445,7 +3449,11 @@ def parse_monitor_status(text: str) -> dict:
             match = line(_RE_MONITOR_STATUS_SRC, "src")
             ident, first, width = match.group(1), int(match.group(3)), int(match.group(4))
             offer = order if match.group(7) == "all" else match.group(7).split(",")
-            if (ident in offers or len(offers) >= MONITOR_SOURCES_MAX or not 1 <= width <= 32 or first + width > 32
+            # Monitor-tap input strips route mix rows through ext slots (first >= 32),
+            # resolved back to physical channels by _resolve_strip_source_first. Physical
+            # channels (first < 32) must still fit within the 32-channel side.
+            if (ident in offers or len(offers) >= MONITOR_SOURCES_MAX or not 1 <= width <= 32
+                    or (first < 32 and first + width > 32) or first > 255
                     or len(set(offer)) != len(offer) or any(o not in ids for o in offer)):
                 raise ValueError(f"line {at}: source {ident} is repeated, out of range or offered to an unknown set")
             offers[ident] = set(offer)
@@ -3491,6 +3499,34 @@ _monitor_status_cache: dict = {"identity": None, "status": None, "reason": ""}
 _monitor_status_lock = threading.Lock()
 
 
+def _resolve_strip_source_first(status: dict) -> None:
+    """When the owner reports an ext-slot `first` for a monitor-striped source
+    (first + width > 32), replace it with the source's physical first channel
+    from the running preset's `strips 1` section so source meters stay accurate."""
+    sources = status.get("sources") or []
+    if not any(s["first"] + s["width"] > 32 for s in sources):
+        return
+    conf_text = read_text(DANTE_CONF, 1 << 16)
+    preset_path = parse_owner_conf(conf_text).get("DSP_PRESET") if conf_text else None
+    artifact = read_text(Path(preset_path), PRESET_ARTIFACT_MAX + 1) if preset_path else None
+    if not artifact:
+        return
+    strip_first: dict[str, int] = {}
+    lines = artifact.splitlines()
+    for i, raw in enumerate(lines):
+        if raw.startswith("strip ") and i + 1 < len(lines) and lines[i + 1].startswith("ch "):
+            parts = raw.split()
+            ch_parts = lines[i + 1].split()
+            if len(parts) >= 3 and len(ch_parts) >= 2 and ch_parts[1].isdigit():
+                strip_first[parts[1]] = int(ch_parts[1])
+    for src in sources:
+        if src["first"] + src["width"] > 32 and src["id"] in strip_first:
+            side = 16 if src["from"] == "dante" else 0
+            phys = strip_first[src["id"]] - side
+            if 0 <= phys and phys + src["width"] <= 32:
+                src["first"] = phys
+
+
 def read_monitor_status() -> tuple[dict | None, str]:
     """The owner's status, parsed once per file version (stat, then a read
     only when it changed, as read_meters does), and why it is None."""
@@ -3503,6 +3539,7 @@ def read_monitor_status() -> tuple[dict | None, str]:
         if _monitor_status_cache["identity"] != identity:
             try:
                 status, reason = parse_monitor_status(read_monitor_file(MONITOR_STATUS, MONITOR_STATUS_MAX)), ""
+                _resolve_strip_source_first(status)
             except (OSError, ValueError) as error:
                 status, reason = None, f"The monitor status could not be read: {error}"
             _monitor_status_cache.update(identity=identity, status=status, reason=reason)

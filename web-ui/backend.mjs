@@ -836,8 +836,12 @@ export async function compileDraft(config, importImpl, {shape = 'fixed', rate = 
   const sections = (artifact.match(/^-?\d*\.?\d+(e[-+]?\d+)? -?\S+ -?\S+ -?\S+ -?\S+$/gm) || [])
     .filter(line => !/^preset /.test(line)).length;
   const shapeKey = await compiler.artifactShapeKey(artifact);
-  const at = artifact.indexOf('\nmonitor ');
-  const plainShapeKey = at < 0 ? shapeKey : await compiler.artifactShapeKey(`${artifact.slice(0, at + 1)}end\n`);
+  // Strip any optional `strips 1` and/or `monitor` tail so plainShapeKey hashes
+  // the base DSP pipeline alone (strips precede monitor in the artifact).
+  const stripsAt = artifact.indexOf('\nstrips ');
+  const monitorAt = artifact.indexOf('\nmonitor ');
+  const cut = stripsAt >= 0 && (monitorAt < 0 || stripsAt < monitorAt) ? stripsAt : monitorAt;
+  const plainShapeKey = cut < 0 ? shapeKey : await compiler.artifactShapeKey(`${artifact.slice(0, cut + 1)}end\n`);
   const sha256 = await compiler.sha256Hex(artifact);
   return {artifact, report: result.report, delay, sections, shapeKey, plainShapeKey, sha256, sourcesSection: hasSourcesSection(artifact)};
 }
@@ -1054,6 +1058,12 @@ export function userPresets(health) {
     name: row.name, slug: row.name.replace(/^(user|dante)-/, ''), description: row.description || '',
     live: row.name === health?.profile?.selected,
   }));
+}
+
+/** The maximum number of user presets the device can install, from health (32 by default). */
+export function userPresetCap(health) {
+  const cap = health?.profile?.userPresetCap;
+  return Number.isInteger(cap) && cap > 0 ? cap : 32;
 }
 
 // ------------------------------------------------------- live coefficient updates

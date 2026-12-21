@@ -10,7 +10,7 @@ import { resetBand } from './reset-band.mjs';
 import { getBus, applyBusLayout, setHeadphoneMode, setHeadphonePair, setHeadphoneMatrix, createHeadphoneBus, removeBus, setBusEqLink, setBusOutputs, speakerGroupSourceIds, addSpeakerSet, speakerSetSize, subShareChoices } from './buses.mjs';
 import { resetEq, setEqBypass, mirrorLinkedEq, exportEq, importEq } from './eq-tools.mjs';
 import { polarityNote } from './crossover-notes.mjs';
-import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, deviceModeLabel, formatRate, deviceName, fetchLogs, systemFacts, browserStore, piStore, POLL_MS, requestProfile, fetchApplyStatus, applyFinished, applyLine, applyStepLabel, profileChoices, APPLY_POLL_MS, compileDraft, compileOtherRates, runningRate, monitorEngine, presetSummary, requestPreset, removePreset, userPresets, fetchMeters, METER_POLL_MS, liveState, requestLive, requestCommit, awaitReceipt, requestShutdown, requestReboot, requestRestartAudio, requestRestartClock, requestPtpTimestamps, requestRate, offeredRates, requestBundle, requestPassword, fetchSupportBundle, stackTerms, statusCards, meterRows, TAP_MAX_CHANNELS, preFaderBank, fetchMonitor, MonitorStream, postMonitor, requestMonitorLimits, requestMonitorReference, sourcesEngine, sourcesProblem, stripsEngine, stripsProblem, sourceBanks, sourceGrMap, usbReturnEngine, deviceIo, deviceUsbReturn, requestUsbReturn, danteRxProblem, danteTxEngine, deviceDanteTx, requestDanteTx, danteTxProblem } from './backend.mjs';
+import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, deviceModeLabel, formatRate, deviceName, fetchLogs, systemFacts, browserStore, piStore, POLL_MS, requestProfile, fetchApplyStatus, applyFinished, applyLine, applyStepLabel, profileChoices, APPLY_POLL_MS, compileDraft, compileOtherRates, runningRate, monitorEngine, presetSummary, requestPreset, removePreset, userPresets, userPresetCap, fetchMeters, METER_POLL_MS, liveState, requestLive, requestCommit, awaitReceipt, requestShutdown, requestReboot, requestRestartAudio, requestRestartClock, requestPtpTimestamps, requestRate, offeredRates, requestBundle, requestPassword, fetchSupportBundle, stackTerms, statusCards, meterRows, TAP_MAX_CHANNELS, preFaderBank, fetchMonitor, MonitorStream, postMonitor, requestMonitorLimits, requestMonitorReference, sourcesEngine, sourcesProblem, stripsEngine, stripsProblem, sourceBanks, sourceGrMap, usbReturnEngine, deviceIo, deviceUsbReturn, requestUsbReturn, danteRxProblem, danteTxEngine, deviceDanteTx, requestDanteTx, danteTxProblem } from './backend.mjs';
 import { confirmDialog, passwordProblem, actionNote, bundlePath, BUNDLE_FILE } from './actions.mjs';
 import { reduceMonitor, Overlay, patchKeys, monitorValues, MonitorSender, setPatch, patchKey, soloPress, mutePress, setLabels, controlRoom, safetyNotes, clampLevel, clampTrim, clampMax,
   monitorOffered, monitorKind, readGroups, saveGroups, addGroup, removeGroup, peakText, dbWords, ledRing, knobAngle, stateLine,
@@ -28,7 +28,7 @@ import { defaultStrip, addStripToSource, removeStripFromSource, setStripTap, grF
 import { knobSpec, toFrac, fromFrac, knobText, knobDefault, knobGeometry, stripField, grHeight, grReadout, xferGeometry, eqGraphGeometry, eqFromGraph, bandPillText, isPassBand } from './strip-ui.mjs';
 import { sourcesView } from './view-sources.mjs';
 import { readPrefs, savePrefs } from './prefs.mjs';
-import { presetSlug, storeName, nameProblem, presetRows } from './presets.mjs';
+import { presetSlug, storeName, nameProblem, presetCapacityProblem, presetRows } from './presets.mjs';
 import { esc, parseNumber, parseSend, msText, dbText } from './ui.mjs';
 import { statusView } from './view-status.mjs';
 import { outputsView, eqView, BAND_COLORS } from './view-outputs.mjs';
@@ -459,19 +459,30 @@ function began() { applyStatus = {current: null, pending: true, inFlight: false}
 async function applyDraft({saveAs = false} = {}) {
   const problem = sourcesProblem(config, health) || stripsProblem(config, health) || danteRxProblem(config, health) || danteTxProblem(config, health);
   if (problem) { toast(problem); return; }
-  const taken = Object.keys(presetStore.cache || {});
+  const installed = userPresets(health);
+  const cap = userPresetCap(health);
+  const taken = [...Object.keys(presetStore.cache || {}), ...installed.map(p => p.slug)];
   const own = !saveAs && !fresh ? storeName(config.name) : null;
-  const name = await ask({title: saveAs ? 'Save as a new preset' : 'Apply and restart audio',
-    text: `The preset is installed on the device under this name and audio restarts on it: ${terms().outage}. Stop playback first.`,
-    input: saveAs ? `${storeName(config.name)} copy`.slice(0, 64) : storeName(config.name), ok: 'Continue',
-    validate: value => nameProblem(value, taken, own)});
-  if (name === null) return;
+  const updating = !saveAs && !fresh && Boolean(draftStoreName) && storeName(config.name) === draftStoreName && !nameProblem(draftStoreName, taken, draftStoreName);
+  let name = updating ? draftStoreName : null;
+  if (!name) {
+    name = await ask({title: saveAs ? 'Save as a new preset' : 'Apply and restart audio',
+      text: `The preset is installed on the device under this name and audio restarts on it: ${terms().outage}. Stop playback first.`,
+      input: saveAs ? `${storeName(config.name)} copy`.slice(0, 64) : storeName(config.name), ok: 'Continue',
+      validate: value => nameProblem(value, taken, own)});
+    if (name === null) return;
+  }
+  const capProblem = presetCapacityProblem(name, installed, cap);
+  if (capProblem) { toast(capProblem); return; }
+  const replacing = installed.some(p => p.slug === presetSlug(name));
   const previous = config.name;
   config.name = name;
   let compiled;
   try { validateConfig(config); compiled = await compileDraft(config, undefined, {monitor: monitorFlag(), sources: sourcesFlag()}); }
   catch (e) { config.name = previous; toast(`This preset cannot be built: ${e.message}`); return; }
-  if (!await ask({title: 'Ready to apply', text: presetSummary(compiled, name, health), ok: 'Apply and restart audio'})) { config.name = previous; render(); return; }
+  const confirmTitle = updating ? (replacing ? `Update ${name}?` : `Install ${name}?`) : 'Ready to apply';
+  const confirmOk = updating ? (replacing ? `Update ${name} and restart audio` : `Install ${name} and restart audio`) : 'Apply and restart audio';
+  if (!await ask({title: confirmTitle, text: presetSummary(compiled, name, health), ok: confirmOk})) { config.name = previous; render(); return; }
   applyBusy = true; renderLive();
   try {
     // The Dante engine keeps one file per sample rate; the AES67 bridge runs 48 kHz only.
@@ -556,6 +567,8 @@ async function runPreset(kind, name) {
   const title = kind === 'profile' && name === 'direct' ? 'Run without processing?' : `Run ${name}`;
   let compiled = null, document = null;
   if (row && !row.installed) {
+    const capProblem = presetCapacityProblem(name, userPresets(health), userPresetCap(health));
+    if (capProblem) { toast(capProblem); return; }
     try { document = normalise(parsePreset(JSON.stringify(presetStore.cache[name]))); compiled = await compileDraft(document, undefined, {monitor: monitorFlag(), sources: sourcesFlag()}); }
     catch (e) { toast(`${name} cannot be built: ${e.message}`); return; }
     const problem = sourcesProblem(document, health) || stripsProblem(document, health) || danteRxProblem(document, health) || danteTxProblem(document, health);
@@ -591,7 +604,7 @@ async function removeInstalled(slug) {
 }
 
 async function renamePreset(name) {
-  const taken = Object.keys(presetStore.cache || {});
+  const taken = [...Object.keys(presetStore.cache || {}), ...userPresets(health).map(p => p.slug)];
   const next = await ask({title: `Rename ${name}`, text: 'On the device the preset is installed again under the new name the next time it is run.', input: name, ok: 'Rename', validate: value => value.trim() === name ? '' : nameProblem(value, taken, name)});
   if (next === null || next === name) return;
   const row = rowsNow().presets.find(p => p.name === name);
@@ -609,12 +622,25 @@ async function renamePreset(name) {
 }
 
 async function duplicatePreset(name) {
-  const taken = Object.keys(presetStore.cache || {});
+  const taken = [...Object.keys(presetStore.cache || {}), ...userPresets(health).map(p => p.slug)];
   const next = await ask({title: `Duplicate ${name}`, text: 'The copy is saved; it is installed on the device when it is first run.', input: `${name} copy`.slice(0, 64), ok: 'Duplicate', validate: value => nameProblem(value, taken)});
   if (next === null) return;
   try { const document = clone(presetStore.cache[name]); document.name = next; await presetStore.save(next, document); toast(`${next} saved.`); }
   catch (e) { toast(`Could not duplicate: ${e.message}`); }
   render();
+}
+
+async function uninstallListed(name) {
+  const row = rowsNow().presets.find(p => p.name === name);
+  if (!row || !row.canUninstall) return;
+  if (!await ask({title: `Uninstall ${name} from the device?`, text: 'This frees an installed preset slot on the device. Its saved settings stay in the preset list and can be run again anytime.', ok: 'Uninstall'})) return;
+  applyBusy = true; renderLive();
+  try {
+    await removeInstalled(row.slug);
+    toast(`${name} uninstalled from the device. Its saved settings were kept.`);
+  } catch (e) { toast(`Could not uninstall: ${e.message}`); }
+  applyBusy = false;
+  pollHealth(); render();
 }
 
 async function removeListed(name) {
@@ -819,7 +845,7 @@ function rowsNow() {
   const choices = profileChoices(health);
   const profiles = (health?.profile?.profiles || []).filter(row => !row.user && (row.accepted || row.name === health.profile.selected))
     .map(row => ({name: row.name, description: row.description, live: row.name === health.profile.selected}));
-  return presetRows({stored: presetStore.cache || {}, installed: userPresets(health), profiles, canApply: Boolean(health) && choices.available});
+  return presetRows({stored: presetStore.cache || {}, installed: userPresets(health), profiles, canApply: Boolean(health) && choices.available, cap: health ? userPresetCap(health) : null});
 }
 
 function meterNote() { return health ? (meterAbsence(health) || 'No level data.') : 'Not connected: no levels to show.'; }
@@ -2439,6 +2465,7 @@ function act(name, v, i) {
     case 'preset-rename': renamePreset(v); return;
     case 'preset-duplicate': duplicatePreset(v); return;
     case 'preset-export': download(`${presetSlug(v) || 'preset'}.json`, JSON.stringify(presetStore.cache[v], null, 2)); return;
+    case 'preset-uninstall': uninstallListed(v); return;
     case 'preset-remove': removeListed(v); return;
     case 'log-refresh': loadLogs(); return;
     case 'log-copy': copyText(logLive[logService] || '').then(() => toast('Log copied.'), () => toast('This browser did not allow copying. Select the text instead.')); return;

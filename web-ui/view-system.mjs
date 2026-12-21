@@ -12,20 +12,26 @@ export function devicePanel(S) {
 }
 
 export function presetsPanel(S) {
-  const {fixed, presets} = S.presetRows, busy = S.busy;
+  const {fixed, presets, installedCount = 0, cap = null} = S.presetRows, busy = S.busy;
   const run = (kind, name, can) => can ? `<button type="button" data-act="preset-run" data-v="${kind};${esc(name)}" ${disabledAttr(busy)}>Run it</button>` : '';
+  const statusTag = p => p.running ? '<span class="tag on">Running</span>'
+    : p.status === 'installed' ? '<span class="tag">Installed</span>'
+    : p.status === 'installed-only' ? '<span class="tag">Installed only</span>'
+    : '<span class="tag">Saved</span>';
   const fixedRows = fixed.map(p => `<div class="preset-row ${p.running ? 'is-running' : ''}"><span><strong>${esc(p.title)}</strong> ${p.running ? '<span class="tag on">Running</span>' : ''} <span class="muted">${esc(p.note)}</span></span>
     <div class="toolbar">${run('profile', p.name, p.canRun)}</div></div>`).join('');
-  const rows = presets.map(p => `<div class="preset-row ${p.running ? 'is-running' : ''}"><span><strong>${esc(p.name)}</strong> ${p.running ? '<span class="tag on">Running</span>' : ''} ${p.name === S.editing ? '<span class="tag">Open in Processor</span>' : ''} <span class="muted">${esc(p.running ? '' : p.note)}</span></span>
+  const rows = presets.map(p => `<div class="preset-row ${p.running ? 'is-running' : ''}"><span><strong>${esc(p.name)}</strong> ${statusTag(p)} ${p.name === S.editing ? '<span class="tag">Open in Processor</span>' : ''} <span class="muted">${esc(p.running ? '' : p.note)}</span></span>
     <div class="toolbar">${run('preset', p.name, p.canRun)}
       ${p.canEdit ? `<button type="button" data-act="preset-open" data-v="${esc(p.name)}" aria-label="Open ${esc(p.name)} in the Processor">Open</button>` : ''}
-      ${p.canEdit || p.canRemove ? `<details class="menu" data-menu="${esc(p.name)}"><summary aria-label="More for ${esc(p.name)}">More</summary><div class="menu-items">
+      ${p.canEdit || p.canRemove || p.canUninstall ? `<details class="menu" data-menu="${esc(p.name)}"><summary aria-label="More for ${esc(p.name)}">More</summary><div class="menu-items">
         ${p.canRename ? `<button type="button" data-act="preset-rename" data-v="${esc(p.name)}" ${disabledAttr(busy)}>Rename</button>` : ''}
         ${p.canEdit ? `<button type="button" data-act="preset-duplicate" data-v="${esc(p.name)}">Duplicate</button>
         <button type="button" data-act="preset-export" data-v="${esc(p.name)}">Export</button>` : ''}
-        ${p.canRemove ? `<button type="button" data-act="preset-remove" data-v="${esc(p.name)}" ${disabledAttr(busy)}>Remove</button>` : ''}</div></details>` : ''}</div></div>`).join('');
+        ${p.canUninstall ? `<button type="button" data-act="preset-uninstall" data-v="${esc(p.name)}" ${disabledAttr(busy)}>Uninstall from device</button>` : ''}
+        ${p.canRemove ? `<button type="button" data-act="preset-remove" data-v="${esc(p.name)}" ${disabledAttr(busy)}>Delete</button>` : ''}</div></details>` : ''}</div></div>`).join('');
+  const slotBadge = S.connected && Number.isInteger(cap) ? `<span class="tag">${installedCount} of ${cap} installed</span> ` : '';
   return `<section class="panel" id="presets-panel" aria-label="Presets on the device">
-    <div class="row-head"><div><strong class="title">${S.connected ? 'Presets on the device' : 'Presets in this browser'}</strong> <span class="muted">${S.connected ? `Running a preset restarts audio: ${esc(S.outage)}.` : 'Not connected: these are kept in this browser and cannot run.'}</span></div>
+    <div class="row-head"><div><strong class="title">${S.connected ? 'Presets on the device' : 'Presets in this browser'}</strong> ${slotBadge}<span class="muted">${S.connected ? `Running a preset restarts audio: ${esc(S.outage)}.` : 'Not connected: these are kept in this browser and cannot run.'}</span></div>
       <label class="file-pick">Import a preset file…<input type="file" id="preset-import" accept=".json,application/json"></label></div>
     ${S.applyReason ? `<p class="banner note">${esc(S.applyReason)}</p>` : ''}
     ${fixedRows}${rows || '<p class="muted">No presets yet. Make one in the Processor and apply or save it.</p>'}</section>`;
