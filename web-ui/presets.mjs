@@ -41,6 +41,28 @@ export function presetCapacityProblem(name, installed = [], cap = 32) {
 }
 
 /**
+ * Partition installed device presets into those eligible for non-destructive
+ * eviction (not running, and backed by a saved copy in `stored`) and those
+ * protected from eviction (running or installed-only with no saved copy).
+ */
+export function evictablePresets({stored = {}, installed = []}) {
+  const storedBySlug = new Map();
+  for (const name of Object.keys(stored)) {
+    const slug = presetSlug(name);
+    if (slug && !storedBySlug.has(slug)) storedBySlug.set(slug, name);
+  }
+  const eligible = [], protectedRows = [];
+  for (const row of installed) {
+    const storedName = storedBySlug.get(row.slug);
+    if (row.live) protectedRows.push({name: storedName || row.slug, slug: row.slug, reason: 'Running now'});
+    else if (!storedName) protectedRows.push({name: row.slug, slug: row.slug, reason: 'Installed only (no saved copy)'});
+    else eligible.push({name: storedName, slug: row.slug});
+  }
+  eligible.sort((a, b) => a.name.localeCompare(b.name));
+  return {eligible, protectedRows};
+}
+
+/**
  * stored     the preset store's {name: document}
  * installed  userPresets(health): [{name, slug, description, live}]
  * profiles   the device's other profiles (no processing of yours): [{name, description, live}]

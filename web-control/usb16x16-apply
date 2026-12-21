@@ -2234,9 +2234,20 @@ class Applier:
         if clash:
             raise Refused(f"slug {slug} would collide with the existing preset user-{clash}")
         replacing = f"user-{slug}" in existing
-        if not replacing and len(existing) >= USER_PROFILE_CAP:
-            raise Refused(f"{USER_PROFILE_CAP} user presets are installed; remove one first")
         live = conf.get("PROFILE") or ""
+        evict_slug = request.get("evictSlug")
+        if evict_slug is not None:
+            if not isinstance(evict_slug, str) or not USER_SLUG.match(evict_slug) or "--" in evict_slug or evict_slug.endswith("-"):
+                raise Refused("evictSlug must be 1-24 lower-case letters, digits and single dashes")
+            evict_name = f"user-{evict_slug}"
+            if evict_name not in existing:
+                raise Refused(f"{evict_name} is not installed")
+            if evict_name == f"user-{slug}":
+                raise Refused("evictSlug cannot be the preset being installed")
+            if evict_name == live:
+                raise Refused(f"{evict_name} is the live profile; switch away before removing it")
+        if not replacing and len(existing) >= USER_PROFILE_CAP and not evict_slug:
+            raise Refused(f"{USER_PROFILE_CAP} user presets are installed; remove one first")
         expected = request.get("expectedProfile")
         if expected is not None and expected != live:
             raise Refused(f"the page expected {expected} to be live but {live} is; reload and retry")
@@ -2245,7 +2256,8 @@ class Applier:
             raise Refused(f"{UNIT} is {unit}; retry when it has settled")
         if not Path(OFFLINE_RUNNER).is_file():
             raise Refused(f"{OFFLINE_RUNNER} is not installed; user presets cannot be load-checked")
-        return {"name": name, "slug": slug, "digest": digest, "data": data, "stats": stats, "replacing": replacing}
+        return {"name": name, "slug": slug, "digest": digest, "data": data, "stats": stats, "replacing": replacing,
+                "evictSlug": evict_slug}
 
     def install_preset(self, spec: dict, conf_text: str) -> str:
         """Load-check, install the file, write the block, validate, replace."""
@@ -2561,7 +2573,7 @@ class Applier:
             "id": ident,
             "kind": kind,
             "request": request_record(request, ("kind", "profile", "expectedProfile", "requestedAt", "requestedBy",
-                                                "name", "slug", "artifactSha256", "expectedLiveSha256", "revert",
+                                                "name", "slug", "evictSlug", "artifactSha256", "expectedLiveSha256", "revert",
                                                 "user", "maxDb", "start", "startDb", "lock", "set", "levelDb", "note", "mode")),
             "startedAt": utc(self.runner.now()),
             "steps": [],
@@ -2570,6 +2582,7 @@ class Applier:
             "state": "validating",
             "error": None,
         }
+        preset_spec = None
         try:
             self.validate_envelope(request)
             self.check_kind(kind, rate_trigger, request.get("source"))
@@ -2577,7 +2590,8 @@ class Applier:
                 return self.system(kind, request)
             conf = self.conf()
             if kind == "preset":
-                spec = self.validate_preset(request, conf)
+                preset_spec = self.validate_preset(request, conf)
+                spec = preset_spec
                 self.step("validating", f"{spec['stats']['biquads']} biquads, internal {spec['stats']['internal']}, "
                                         f"{'replacing' if spec['replacing'] else 'new'} user-{spec['slug']}")
                 conf_text = read_text(self.conf_path) or ""
@@ -2626,6 +2640,10 @@ class Applier:
         reason = self.switch(target["name"], target)
         self.record_start_lines(target["name"])
         if reason is None:
+            if preset_spec and preset_spec.get("evictSlug"):
+                cur_conf = self.conf()
+                cur_text = read_text(self.conf_path) or ""
+                self.state["evicted"] = self.remove_preset({"slug": preset_spec["evictSlug"]}, cur_conf, cur_text)
             return self.finish("done")
         self.step("rolling-back", f"{reason}; returning to {previous}", ok=False)
         table = profiles(conf)
@@ -2635,6 +2653,10 @@ class Applier:
         rollback_reason = self.switch(previous, rollback_target)
         self.record_start_lines(previous)
         if rollback_reason is None:
+            if preset_spec and preset_spec.get("evictSlug") and not preset_spec.get("replacing"):
+                cur_conf = self.conf()
+                cur_text = read_text(self.conf_path) or ""
+                self.remove_preset({"slug": preset_spec["slug"]}, cur_conf, cur_text)
             return self.finish("rolled-back", reason)
         return self.finish("failed", f"{reason}; rollback to {previous} also failed: {rollback_reason}")
 
@@ -3681,16 +3703,28 @@ class DanteApplier(Applier):
             raise Refused(f"the endpoint runs at {running} Hz and the request carries no artifact for it")
         installed = [n for n in self.table() if n != DANTE_DIRECT]
         replacing = DANTE_PREFIX + slug in installed
-        if not replacing and len(installed) >= USER_PROFILE_CAP:
+        live = dante_profile_of(conf)
+        evict_slug = request.get("evictSlug")
+        if evict_slug is not None:
+            if not isinstance(evict_slug, str) or not USER_SLUG.match(evict_slug) or "--" in evict_slug or evict_slug.endswith("-"):
+                raise Refused("evictSlug must be 1-24 lower-case letters, digits and single dashes")
+            evict_name = DANTE_PREFIX + evict_slug
+            if evict_name not in installed:
+                raise Refused(f"{evict_name} is not installed")
+            if evict_name == DANTE_PREFIX + slug:
+                raise Refused("evictSlug cannot be the preset being installed")
+            if evict_name == live:
+                raise Refused(f"{evict_name} is the live profile; switch away before removing it")
+        if not replacing and len(installed) >= USER_PROFILE_CAP and not evict_slug:
             raise Refused(f"{USER_PROFILE_CAP} presets are installed; remove one first")
-        self.check_expected(request, dante_profile_of(conf))
+        self.check_expected(request, live)
         unit = self.unit_state()
         if unit not in ("active", "inactive", "failed"):
             raise Refused(f"{DANTE_UNIT} is {unit}; retry when it has settled")
         if not Path(OFFLINE_RUNNER).is_file():
             raise Refused(f"{OFFLINE_RUNNER} is not installed; presets cannot be load-checked")
         return {"name": name, "slug": slug, "digest": digest, "data": data, "stats": stats, "replacing": replacing,
-                "rates": rates}
+                "rates": rates, "evictSlug": evict_slug}
 
     def load_check(self, data: bytes, biquads: int, rate: int = NOMINAL_RATE) -> None:
         # --rate only off 48 kHz: the installed runner may predate the option.
@@ -4148,7 +4182,7 @@ class DanteApplier(Applier):
             "id": ident,
             "kind": kind,
             "request": request_record(request, ("kind", "profile", "expectedProfile", "requestedAt", "requestedBy",
-                                                "name", "slug", "artifactSha256", "expectedLiveSha256", "revert", "rate",
+                                                "name", "slug", "evictSlug", "artifactSha256", "expectedLiveSha256", "revert", "rate",
                                                 "source", "from", "user", "maxDb", "start", "startDb", "lock", "set",
                                                 "levelDb", "note")),
             "startedAt": utc(self.runner.now()),
@@ -4160,6 +4194,7 @@ class DanteApplier(Applier):
         }
         if isinstance(request.get("rateArtifacts"), dict):
             self.state["request"]["rates"] = sorted(str(key)[:6] for key in request["rateArtifacts"])
+        preset_spec = None
         try:
             self.validate_envelope(request)
             self.check_kind(kind, rate_trigger, request.get("source"))
@@ -4175,7 +4210,8 @@ class DanteApplier(Applier):
             if kind in ("preset", "profile") and request.get("danteTx") is not None:
                 dante_tx_map = self.checked_dante_tx(request["danteTx"])
             if kind == "preset":
-                spec = self.validate_preset(request, conf)
+                preset_spec = self.validate_preset(request, conf)
+                spec = preset_spec
                 self.step("validating", f"{spec['stats']['biquads']} biquads, internal {spec['stats']['internal']}, "
                                         f"{'replacing' if spec['replacing'] else 'new'} {DANTE_PREFIX}{spec['slug']}")
                 name = self.install_preset(spec)
@@ -4263,6 +4299,8 @@ class DanteApplier(Applier):
                     return self.failed_at("writing", f"{dante_tx_path} could not be written ({error.strerror or error})")
         reason = self.switch_to(new_text, target)
         if reason is None:
+            if preset_spec and preset_spec.get("evictSlug"):
+                self.state["evicted"] = self.remove_preset({"slug": preset_spec["evictSlug"]}, self.conf())
             return self.finish("done")
         self.step("rolling-back", f"{reason}; returning to {previous}", ok=False)
         if wrote_usb_return:
@@ -4272,6 +4310,8 @@ class DanteApplier(Applier):
         rollback_target = {"name": previous, "dspPreset": conf.get("DSP_PRESET") or None}
         rollback_reason = self.switch_to(previous_text, rollback_target)
         if rollback_reason is None:
+            if preset_spec and preset_spec.get("evictSlug") and not preset_spec.get("replacing"):
+                self.remove_preset({"slug": preset_spec["slug"]}, self.conf())
             return self.finish("rolled-back", reason)
         return self.finish("failed", f"{reason}; rollback to {previous} also failed: {rollback_reason}")
 

@@ -1922,7 +1922,18 @@ private:
                 line.id = src.id;
                 line.dante = src.domain == MonitorTopology::Domain::net;
                 std::size_t lowest = npos;
-                for (const MonitorTopology::SourceRow& row : src.rows) lowest = std::min(lowest, row.in);
+                // A monitor-tap strip routes src.rows through internal `ext` slots;
+                // recover the physical input index from its StripSpec so `first`
+                // stays within the USB/Dante side (0..31).
+                for (const StripSpec& st : stage_.strip_specs()) {
+                    if (st.tap == StripTap::monitor && st.source_id == src.id && st.width > 0) {
+                        for (std::size_t k = 0; k < st.width; ++k) lowest = std::min(lowest, st.channels[k]);
+                        break;
+                    }
+                }
+                if (lowest == npos) {
+                    for (const MonitorTopology::SourceRow& row : src.rows) lowest = std::min(lowest, row.in);
+                }
                 const std::size_t side = line.dante ? topology.inputs_usb : 0;
                 line.first = lowest == npos || lowest < side ? 0 : lowest - side;
                 line.width = src.width;

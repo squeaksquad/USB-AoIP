@@ -5236,11 +5236,29 @@ class Handler(BaseHTTPRequestHandler):
             return
         snapshot, _ = gate
         users = [row["name"] for row in (snapshot.get("profile") or {}).get("profiles", []) if row.get("user")]
+        selected = (snapshot.get("profile") or {}).get("selected")
         target = preset_prefix() + slug
-        if target not in users and len(users) >= USER_PRESET_CAP:
+        evict_slug = body.get("evictSlug")
+        if evict_slug is not None:
+            if not isinstance(evict_slug, str) or not USER_SLUG.match(evict_slug) or "--" in evict_slug or evict_slug.endswith("-"):
+                self.send_error_json(HTTPStatus.BAD_REQUEST, "evictSlug must name an installed preset")
+                return
+            evict_target = preset_prefix() + evict_slug
+            if evict_target not in users:
+                self.send_error_json(HTTPStatus.CONFLICT, f"{evict_target} is not installed")
+                return
+            if evict_target == target:
+                self.send_error_json(HTTPStatus.BAD_REQUEST, "evictSlug cannot be the preset being installed")
+                return
+            if evict_target == selected:
+                self.send_error_json(HTTPStatus.CONFLICT, f"{evict_target} is the live profile; switch away before removing it")
+                return
+        if target not in users and len(users) >= USER_PRESET_CAP and not evict_slug:
             self.send_error_json(HTTPStatus.CONFLICT, f"{USER_PRESET_CAP} user presets are installed; remove one first")
             return
         extra = {"kind": "preset", "name": name, "slug": slug, "artifactSha256": computed}
+        if evict_slug:
+            extra["evictSlug"] = evict_slug
         if body.get("usbReturn") is not None:
             if stack() != "dante":
                 self.send_error_json(HTTPStatus.CONFLICT, "This stack has no Dante receive side")

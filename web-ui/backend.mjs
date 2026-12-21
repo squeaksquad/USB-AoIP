@@ -1028,12 +1028,13 @@ export function presetSummary(compiled, name, health = null) {
   return lines.join('\n');
 }
 
-export async function requestPreset(name, artifact, expectedProfile, fetchImpl = globalThis.fetch, rateArtifacts = null, usbReturn = null, danteTx = null) {
+export async function requestPreset(name, artifact, expectedProfile, fetchImpl = globalThis.fetch, rateArtifacts = null, usbReturn = null, danteTx = null, evictSlug = null) {
   const payload = {name, artifact, expectedProfile};
   if (rateArtifacts && Object.keys(rateArtifacts).length) payload.rateArtifacts = rateArtifacts;
   // The preset's USB return and Dante TX maps go with it: the applier writes them before the restart.
   if (Array.isArray(usbReturn)) payload.usbReturn = usbReturn;
   if (Array.isArray(danteTx)) payload.danteTx = danteTx;
+  if (evictSlug) payload.evictSlug = evictSlug;
   const response = await sendRequest('/api/apply/preset', {body: payload}, fetchImpl);
   const body = await response.json().catch(() => null);
   if (!response.ok || !isObject(body) || body.ok !== true) {

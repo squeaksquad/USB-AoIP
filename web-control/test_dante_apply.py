@@ -454,6 +454,31 @@ class DanteApplyTest(DanteFixture):
         self.assertFalse((self.env.dsp_dir / "dante-p0.dsp").exists())
         self.assertEqual(self.commands(), [])
 
+    def test_transactional_evict_at_cap_and_rollback_safety(self):
+        for index in range(apply_module.USER_PROFILE_CAP):
+            self.env.install(f"p{index}", artifact())
+        # Refuses evicting unknown or live preset.
+        bad = self.make().apply(self.with_artifact(artifact(), kind="preset", name="New", slug="fresh", evictSlug="missing"))
+        self.assertEqual(bad["state"], "refused")
+        self.assertIn("not installed", bad["error"])
+        # Switch to p0 so p0 is live; evicting live p0 must be refused.
+        self.assertEqual(self.make().apply(self.request(profile="dante-p0"))["state"], "done")
+        live_refused = self.make().apply(self.with_artifact(artifact(), kind="preset", name="New", slug="fresh", evictSlug="p0"))
+        self.assertEqual(live_refused["state"], "refused")
+        self.assertIn("live profile", live_refused["error"])
+        # Rollback: if the new preset fails to start, evicted p1 stays intact and newly staged fresh is cleaned up.
+        rolled = self.make(fail_start_for="dante-fresh").apply(
+            self.with_artifact(artifact(), kind="preset", name="New", slug="fresh", evictSlug="p1"))
+        self.assertEqual(rolled["state"], "rolled-back")
+        self.assertTrue((self.env.dsp_dir / "dante-p1.dsp").exists(), "evicted preset survives rollback")
+        self.assertFalse((self.env.dsp_dir / "dante-fresh.dsp").exists(), "failed new preset is cleaned up on rollback")
+        # Success: fresh starts cleanly, then p1 is removed.
+        ok = self.make().apply(self.with_artifact(artifact(), kind="preset", name="New", slug="fresh", evictSlug="p1"))
+        self.assertEqual(ok["state"], "done", ok["error"])
+        self.assertEqual(ok["evicted"], "dante-p1")
+        self.assertTrue((self.env.dsp_dir / "dante-fresh.dsp").exists())
+        self.assertFalse((self.env.dsp_dir / "dante-p1.dsp").exists())
+
     def test_remove_refuses_the_live_preset_and_leaves_other_stacks_files(self):
         self.env.install("room", artifact())
         (self.env.dsp_dir / "user-room.dsp").write_bytes(artifact())     # an AES67 profile's file

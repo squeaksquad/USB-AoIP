@@ -28,7 +28,7 @@ import { defaultStrip, addStripToSource, removeStripFromSource, setStripTap, grF
 import { knobSpec, toFrac, fromFrac, knobText, knobDefault, knobGeometry, stripField, grHeight, grReadout, xferGeometry, eqGraphGeometry, eqFromGraph, bandPillText, isPassBand } from './strip-ui.mjs';
 import { sourcesView } from './view-sources.mjs';
 import { readPrefs, savePrefs } from './prefs.mjs';
-import { presetSlug, storeName, nameProblem, presetCapacityProblem, presetRows } from './presets.mjs';
+import { presetSlug, storeName, nameProblem, presetCapacityProblem, evictablePresets, presetRows } from './presets.mjs';
 import { esc, parseNumber, parseSend, msText, dbText } from './ui.mjs';
 import { statusView } from './view-status.mjs';
 import { outputsView, eqView, BAND_COLORS } from './view-outputs.mjs';
@@ -455,6 +455,41 @@ const liveProfile = () => profileChoices(health).live?.name || null;
 const outageWords = () => { const text = terms().outage; return text.charAt(0).toUpperCase() + text.slice(1); };
 function began() { applyStatus = {current: null, pending: true, inFlight: false}; startApplyPolling(); }
 
+/** Inline "Make room" modal when all installed preset slots are in use.
+ *  Returns {action: 'evict', slug, name} | {action: 'save-only'} | null. */
+function askMakeRoom({name, cap, eligible, protectedRows, canSaveOnly = true}) {
+  return new Promise(resolve => {
+    const dialog = $('#ask');
+    const protectedNote = protectedRows.length
+      ? `<p class="muted">Protected: ${protectedRows.map(r => `${esc(r.name)} (${esc(r.reason)})`).join(', ')}.</p>` : '';
+    const picker = eligible.length
+      ? `<label class="stack">Preset to uninstall after ${esc(name)} starts cleanly
+          <select id="ask-evict">${eligible.map(e => `<option value="${esc(e.slug)}">${esc(e.name)}</option>`).join('')}</select></label>
+         <p class="muted">The uninstalled preset's saved settings stay in your preset list and can be run again anytime.</p>`
+      : `<p class="warn-text">No installed presets can be safely uninstalled automatically because none of the non-running ones have a saved copy. Delete one in System → Presets first${canSaveOnly ? ', or save this draft without installing' : ''}.</p>`;
+    dialog.innerHTML = `<form method="dialog" class="ask"><strong class="title">All ${cap} device preset slots are in use</strong>
+      <p class="ask-text">Installing ${esc(name)} needs one free slot on the device.</p>${picker}${protectedNote}
+      <div class="toolbar">
+        ${eligible.length ? '<button type="submit" value="evict" class="primary">Replace slot and continue</button>' : ''}
+        ${canSaveOnly ? '<button type="submit" value="save-only">Save without installing</button>' : ''}
+        <button type="submit" value="cancel" formnovalidate>Cancel</button></div></form>`;
+    let answered = false;
+    const answer = value => { if (answered) return; answered = true; if (dialog.open) dialog.close(); resolve(value); };
+    dialog.querySelector('form').addEventListener('submit', event => {
+      event.preventDefault();
+      const val = event.submitter?.value;
+      if (val === 'evict') {
+        const sel = dialog.querySelector('#ask-evict');
+        const picked = eligible.find(e => e.slug === sel?.value) || eligible[0];
+        answer(picked ? {action: 'evict', slug: picked.slug, name: picked.name} : null);
+      } else if (val === 'save-only') answer({action: 'save-only'});
+      else answer(null);
+    });
+    dialog.addEventListener('cancel', () => answer(null), {once: true});
+    dialog.showModal();
+  });
+}
+
 /** Install the draft on the device under a name and restart audio on it. */
 async function applyDraft({saveAs = false} = {}) {
   const problem = sourcesProblem(config, health) || stripsProblem(config, health) || danteRxProblem(config, health) || danteTxProblem(config, health);
@@ -472,8 +507,21 @@ async function applyDraft({saveAs = false} = {}) {
       validate: value => nameProblem(value, taken, own)});
     if (name === null) return;
   }
-  const capProblem = presetCapacityProblem(name, installed, cap);
-  if (capProblem) { toast(capProblem); return; }
+  let evict = null;
+  if (presetCapacityProblem(name, installed, cap)) {
+    const {eligible, protectedRows} = evictablePresets({stored: presetStore.cache || {}, installed});
+    const choice = await askMakeRoom({name, cap, eligible, protectedRows, canSaveOnly: true});
+    if (!choice) return;
+    if (choice.action === 'save-only') {
+      const prevName = config.name;
+      config.name = name;
+      if (await saveDraft()) toast(`${name} saved (not installed on the device).`);
+      else config.name = prevName;
+      render();
+      return;
+    }
+    evict = choice;
+  }
   const replacing = installed.some(p => p.slug === presetSlug(name));
   const previous = config.name;
   config.name = name;
@@ -482,15 +530,21 @@ async function applyDraft({saveAs = false} = {}) {
   catch (e) { config.name = previous; toast(`This preset cannot be built: ${e.message}`); return; }
   const confirmTitle = updating ? (replacing ? `Update ${name}?` : `Install ${name}?`) : 'Ready to apply';
   const confirmOk = updating ? (replacing ? `Update ${name} and restart audio` : `Install ${name} and restart audio`) : 'Apply and restart audio';
-  if (!await ask({title: confirmTitle, text: presetSummary(compiled, name, health), ok: confirmOk})) { config.name = previous; render(); return; }
+  const evictNote = evict ? `\n\nAfter ${name} starts cleanly, ${evict.name} will be uninstalled from the device to free its slot (its saved settings stay in your list).` : '';
+  if (!await ask({title: confirmTitle, text: `${presetSummary(compiled, name, health)}${evictNote}`, ok: confirmOk})) { config.name = previous; render(); return; }
   applyBusy = true; renderLive();
   try {
     // The Dante engine keeps one file per sample rate; the AES67 bridge runs 48 kHz only.
     const others = health?.stack === 'dante' ? await compileOtherRates(config, undefined, {monitor: monitorFlag(), sources: compiled.sourcesSection}) : null;
-    const result = await requestPreset(config.name, compiled.artifact, liveProfile(), undefined, others, usbReturnEngine(health) ? presetReturnMap(config.io) : null, danteTxEngine(health) ? presetTxMap(config.io) : null);
+    const result = await requestPreset(config.name, compiled.artifact, liveProfile(), undefined, others, usbReturnEngine(health) ? presetReturnMap(config.io) : null, danteTxEngine(health) ? presetTxMap(config.io) : null, evict?.slug || null);
     toast(`${result.replacing ? 'Replacing' : 'Installing'} ${name}. ${result.note || ''}`);
-    await saveDraft();
     began();
+    // Save the editable document only after the engine confirms startup, so a
+    // rollback never leaves saved JSON and the installed artifact divergent.
+    await awaitReceipt(result.id);
+    await saveDraft();
+    toast(`${result.replacing ? 'Updated' : 'Installed'} ${name}.${evict ? ` ${evict.name} was uninstalled from the device (saved settings kept).` : ''}`);
+    pollHealth();
   } catch (e) { config.name = previous; toast(`The device refused the preset: ${e.message}`); }
   applyBusy = false;
   render();
@@ -565,23 +619,29 @@ async function runPreset(kind, name) {
   const target = kind === 'profile' ? name : `${prefix}${row?.slug}`;
   if (kind === 'preset' && !row) return;
   const title = kind === 'profile' && name === 'direct' ? 'Run without processing?' : `Run ${name}`;
-  let compiled = null, document = null;
+  let compiled = null, document = null, evict = null;
   if (row && !row.installed) {
-    const capProblem = presetCapacityProblem(name, userPresets(health), userPresetCap(health));
-    if (capProblem) { toast(capProblem); return; }
+    const installed = userPresets(health), cap = userPresetCap(health);
+    if (presetCapacityProblem(name, installed, cap)) {
+      const {eligible, protectedRows} = evictablePresets({stored: presetStore.cache || {}, installed});
+      const choice = await askMakeRoom({name, cap, eligible, protectedRows, canSaveOnly: false});
+      if (!choice || choice.action !== 'evict') return;
+      evict = choice;
+    }
     try { document = normalise(parsePreset(JSON.stringify(presetStore.cache[name]))); compiled = await compileDraft(document, undefined, {monitor: monitorFlag(), sources: sourcesFlag()}); }
     catch (e) { toast(`${name} cannot be built: ${e.message}`); return; }
     const problem = sourcesProblem(document, health) || stripsProblem(document, health) || danteRxProblem(document, health) || danteTxProblem(document, health);
     if (problem) { toast(problem); return; }
   }
-  const text = compiled ? presetSummary(compiled, name, health)
+  const evictNote = evict ? `\n\nAfter ${name} starts cleanly, ${evict.name} will be uninstalled from the device to free its slot (its saved settings stay in your list).` : '';
+  const text = compiled ? `${presetSummary(compiled, name, health)}${evictNote}`
     : `${outageWords()}. If the device does not come up clean it goes back to ${liveProfile() || 'what it ran before'} by itself. Stop playback first.`;
   if (!await ask({title, text, ok: 'Run it and restart audio'})) return;
   applyBusy = true; renderLive();
   try {
     if (compiled) {
       const others = health?.stack === 'dante' ? await compileOtherRates(document, undefined, {monitor: monitorFlag(), sources: compiled.sourcesSection}) : null;
-      await requestPreset(name, compiled.artifact, liveProfile(), undefined, others, usbReturnEngine(health) ? presetReturnMap(document.io) : null, danteTxEngine(health) ? presetTxMap(document.io) : null);
+      await requestPreset(name, compiled.artifact, liveProfile(), undefined, others, usbReturnEngine(health) ? presetReturnMap(document.io) : null, danteTxEngine(health) ? presetTxMap(document.io) : null, evict?.slug || null);
     } else await requestProfile(target, liveProfile());
     // With nothing unsaved in the editor, show what is about to run.
     if (row?.stored && !changes() && !fresh) { try { adopt(validateConfig(parsePreset(JSON.stringify(presetStore.cache[name]))), {from: name}); } catch { /* the list still runs it */ } }

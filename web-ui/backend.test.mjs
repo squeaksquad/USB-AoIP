@@ -1345,3 +1345,12 @@ test('compileDraft with an input strip computes shapeKey and plainShapeKey witho
   assert.notEqual(withStrip.shapeKey, withoutStrip.shapeKey, 'adding a strip changes the artifact shape');
   assert.equal(withStrip.plainShapeKey, withoutStrip.plainShapeKey, 'plainShapeKey hashes the base pipeline under strips and monitor');
 });
+
+test('requestPreset carries evictSlug only when provided', async () => {
+  const bodies = [];
+  const fake = async (_url, init) => { bodies.push(JSON.parse(init.body)); return ok({ok: true, id: '1'}); };
+  await requestPreset('A', 'usb16x16-dsp 1\nend\n', 'direct', fake);
+  await requestPreset('B', 'usb16x16-dsp 1\nend\n', 'direct', fake, null, null, null, 'old-slot');
+  assert.equal('evictSlug' in bodies[0], false);
+  assert.equal(bodies[1].evictSlug, 'old-slot');
+});

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { presetSlug, storeName, nameProblem, presetCapacityProblem, presetRows } from './presets.mjs';
+import { presetSlug, storeName, nameProblem, presetCapacityProblem, evictablePresets, presetRows } from './presets.mjs';
 
 test('slug and store name', () => {
   assert.equal(presetSlug('Immersive · stereo subs'), 'immersive-stereo-subs');
@@ -24,6 +24,23 @@ test('presetCapacityProblem allows in-place replacement at capacity and refuses 
   assert.equal(presetCapacityProblem('P 0', installed, 32), '', 'replacing an installed slug is allowed at capacity');
   assert.equal(presetCapacityProblem('Fresh', installed.slice(0, 31), 32), '', 'under capacity is allowed');
   assert.match(presetCapacityProblem('Fresh', installed, 32), /All 32 device preset slots are in use/);
+});
+
+test('evictablePresets protects running and installed-only presets', () => {
+  const {eligible, protectedRows} = evictablePresets({
+    stored: {'Live Room': {}, 'Studio B': {}, 'Studio A': {}, 'Saved Only': {}},
+    installed: [
+      {slug: 'live-room', live: true},
+      {slug: 'studio-b', live: false},
+      {slug: 'studio-a', live: false},
+      {slug: 'cli-only', live: false},
+    ],
+  });
+  assert.deepEqual(eligible, [{name: 'Studio A', slug: 'studio-a'}, {name: 'Studio B', slug: 'studio-b'}]);
+  assert.deepEqual(protectedRows, [
+    {name: 'Live Room', slug: 'live-room', reason: 'Running now'},
+    {name: 'cli-only', slug: 'cli-only', reason: 'Installed only (no saved copy)'},
+  ]);
 });
 
 test('rows join what is saved with what is installed', () => {
