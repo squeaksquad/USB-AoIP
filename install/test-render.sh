@@ -87,6 +87,7 @@ same /usr/local/bin/dante/discovery/discover.py dante/discovery/discover.py
 same /usr/local/bin/dante/discovery/rate_control.py dante/discovery/rate_control.py
 same /usr/local/bin/dante/discovery/decoder.py dante/discovery/decoder.py
 same /usr/local/bin/grid_monitor.py                      web-control/grid_monitor.py
+same /usr/local/bin/usb_volume.py                      web-control/usb_volume.py
 same /usr/local/bin/usb16x16-web                        web-control/usb16x16-web
 same /usr/local/bin/usb16x16-apply                      web-control/usb16x16-apply
 same $u/usb16x16-web.service                            web-control/usb16x16-web.service

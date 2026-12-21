@@ -4058,7 +4058,7 @@ class MonitorStore:
         return state
 
     def change(self, patch: dict, status: dict, max_db: float,
-               src_max_db: float = MONITOR_SRC_MAX_DEFAULT) -> tuple[dict, int]:
+               src_max_db: float = MONITOR_SRC_MAX_DEFAULT, *, expected_seq=None) -> tuple[dict, int]:
         """Merge a checked patch, write the run file, and return the state.
         A level above max_db is lowered to it, and a source trim or cue above
         src_max_db to that (the owner enforces the limits; this is so the
@@ -4070,6 +4070,8 @@ class MonitorStore:
         trims. OSError when the run file cannot be written: nothing is
         changed then."""
         with self._lock:
+            if expected_seq is not None and self.seq != expected_seq:
+                raise MonitorRefusal(HTTPStatus.CONFLICT, "Control Room changed during USB update")
             self.follow_version(status)
             self.adopt(status)
             state = self.seeded(self.state, status)
@@ -4616,6 +4618,25 @@ def read_grid(monitor):
         return grid_settings(json.loads(read_monitor_file(monitor.keep_path.with_name("grid.json"), 1024)))
     except (OSError, ValueError):
         return {"enabled": False, "sources": [], "outputs": []}
+
+
+def usb_volume_worker(stop, monitor, collector):
+    import usb_volume
+
+    def snapshot():
+        status, _ = monitor_available(collector.snapshot())
+        if status and status["state"] == "applied" and status["seq"] != monitor.seq:
+            # Wait for the owner to acknowledge a web, Grid or USB change.
+            return {"state": "pending"}
+        return status
+
+    def apply(body, status):
+        limits = read_monitor_limits()
+        state, _ = monitor.change(monitor_patch(body, status), status, limits["maxDb"],
+                                  limits["srcMaxDb"], expected_seq=status["seq"])
+        return state
+
+    usb_volume.run(stop, snapshot, apply, MonitorRefusal)
 
 
 def grid_worker(stop, monitor, collector, presets=None):
@@ -6277,6 +6298,9 @@ def main() -> int:
 
     grid = threading.Thread(target=grid_worker, args=(monitor_stop, monitor, collector, Handler.presets), name="grid", daemon=True)
     grid.start()
+    if os.environ.get("USB_AOIP_USB_VOLUME") == "1":
+        threading.Thread(target=usb_volume_worker, args=(monitor_stop, monitor, collector),
+                         name="usb-volume", daemon=True).start()
     threading.Thread(target=events.watch, args=(monitor_stop, lambda: monitor_signature(collector)),
                      name="monitor-events", daemon=True).start()
     if stack() == "dante" and os.environ.get("USB_AOIP_DANTE_FOLLOW_USB") == "1":

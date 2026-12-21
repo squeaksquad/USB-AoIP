@@ -761,3 +761,26 @@ same handler.
 Meters are still polled, now at 50 ms (`pollMsMin` 50, `METER_POLL_MS` 50).
 That matches the owner's 20 Hz tap. Static files were already sent with
 `Cache-Control: no-cache` and an ETag, so a reload revalidates every module.
+
+### USB host volume and mute (opt-in)
+
+Set `Environment=USB_AOIP_USB_VOLUME=1` under `[Service]` in a
+`usb16x16-web.service` drop-in and reload systemd and restart that service
+to enable. Remove the setting and repeat to disable. No PCM stream is opened.
+Any attached USB host can then control Main, including while listening to a
+non-USB source. The last change persists like a Grid or web edit.
+
+The Pi's UAC2Gadget **PCM Capture** mixer is the Mac's output. The worker
+reads it every 50 ms. After two seconds of configured USB at startup or
+reconnect, Control Room sets the initial level and mute. Later host changes
+apply to all speaker sets through the monitor store, subject to the −96 dB
+floor and configured ceiling. Main reports the active speaker level (first
+speaker under All) and mute when all speakers are muted. Fractional levels
+round down to whole dB for USB feedback only. Headphones, trims and DIM
+stay independent. Host changes arriving after the startup interval are
+treated as intentional, including any delayed host restore.
+
+Offline tests: `cd web-control && python3 -m unittest test_usb_volume`.
+For hardware validation, use a quiet speaker setting with playback stopped.
+Verify the Mac follows the initial level, one volume step and mute in each
+direction, Grid feedback, and reconnect with a different saved Mac level.

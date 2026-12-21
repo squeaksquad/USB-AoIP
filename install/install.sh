@@ -401,6 +401,7 @@ EOF
     put_raw 644 "dante/discovery/$f" "/usr/local/bin/dante/discovery/$f"
   done
   put_file 644 $w/grid_monitor.py                       /usr/local/bin/grid_monitor.py
+  put_file 644 $w/usb_volume.py                       /usr/local/bin/usb_volume.py
   put_file 755 $w/usb16x16-web                          /usr/local/bin/usb16x16-web
   put_file 755 $w/usb16x16-apply                        /usr/local/bin/usb16x16-apply
   put_file 644 $w/usb16x16-web.service $units/usb16x16-web.service \
