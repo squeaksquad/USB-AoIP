@@ -100,7 +100,8 @@ The research record:
 | [`history/`](history/) | The AES67 path that came first, superseded installers and configs, experiments. Kept as written, not needed to run anything. |
 | [`EVIDENCE.md`](EVIDENCE.md) | The raw measurement evidence lives in [its own repository](https://github.com/squeaksquad/USB-AoIP-evidence). |
 | [`work/MOVED.md`](work/MOVED.md) | Maps the paths the handoff cites (the layout before 2026-11-10) to where things are now. |
-| [`CLAUDE.md`](CLAUDE.md) | A dense map of every directory and script, written for AI coding sessions. |
+| [`CLAUDE.md`](CLAUDE.md) | Working rules and pointers for AI coding sessions. |
+| [`docs/REPO_MAP.md`](docs/REPO_MAP.md) | A dense map of every directory and script. Search it rather than reading it through. |
 
 ## Installing
 
