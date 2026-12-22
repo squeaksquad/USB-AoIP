@@ -26,9 +26,11 @@ while read -r want path; do
   [ -n "$want" ] || continue
   [ "$(sha "$repo/$path")" = "$want" ] || bad "pin: $path is not ${want:0:8}"
 done < "$repo/install/pins.sha256"
+# The patched header is the one of 6408ceda (2026-12-19), tested there and built into the
+# installed owner 3fc13d28; dante/owner/monitor_ctl.hpp is the development line and moves on.
 cp "$repo/dante/owner/point-of-record/monitor_ctl.hpp" "$tmp/monitor_ctl.hpp"
 patch -s -p1 -F 0 -d "$tmp" < "$repo/dante/owner/monitor-level96.patch" &&
-  cmp -s "$tmp/monitor_ctl.hpp" "$repo/dante/owner/monitor_ctl.hpp" || bad "monitor floor patch differs from the tested header"
+  [ "$(sha "$tmp/monitor_ctl.hpp")" = 7aa61f90d5a0644495bd88b3aa3235cab545c839bfe921eef6be97b70fdf1227 ] || bad "monitor floor patch does not give the header the development unit's owner was built from"
 while read -r name value; do
   case "$name" in ''|'#'*|*_url|rust_toolchain|kernel_*) continue ;; esac
   grep -q "$value" "$repo/dante/SOURCES.lock" || bad "sources.pins: $name $value is not in dante/SOURCES.lock"
