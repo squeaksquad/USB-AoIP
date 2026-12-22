@@ -19910,3 +19910,36 @@ and ULN-2 over MADI `96k Frame` follow automatically too), and a **Sample
 rate** panel (44.1 / 48 / 88.2 / 96 kHz) on System in `web-ui/`. Deployed to
 `audio-dev` with backups `*.pre-1230` (web-only restart, zero audio
 interruption; `audio.offeredRates: [44100, 48000, 88200, 96000]`).
+
+## 2026-12-21 — Playback gaps from usbaudiod drift; cause of the empty packets open
+
+**FOUND 2026-12-21 (operator heard bad USB playback in Pro Tools and system
+audio at 48 kHz).** All times EST. In the stream opened at 21:26:50 (Pro Tools
+at 256) usbaudiod logged 50 zero-length IN transfers in 56 minutes. Each moved
+`ioDriftNS` by about 125 us, one microframe (0.021 to 6.417 ms). At about
+22:16:34, with drift at 5.48 ms (256 frames is 5.33 ms), `out_holes` went from
+flat to about 11,240 a minute: 187.5 a second, one all-channel hole every 256
+frames, already in the audio as the gadget delivered it. No resync, fault or
+net error on the owner, and no CoreAudio overload on the device. Reading: past
+one buffer of drift the HAL writes too late; seen once, not proven. Reopening
+the stream (buffer change, 22:24:09) reset the drift and stopped the holes.
+
+**MEASURED the same night, one 20-minute window each, playback running:**
+- volume link off (`USB_AOIP_USB_VOLUME=0`, runtime drop-in, 22:27-22:47): 0
+- volume link on (22:49-23:09, Pro Tools at 128): 1, in the second of the web
+  service restart, none after
+- volume link on, Pro Tools back at 256 (23:14-23:34): 0
+
+Neither the volume link's polling nor the 256 buffer alone brings it back. The
+empty packets' frame numbers are spread over the 2048 ms wrap, so it is not the
+dwc2 wrap fault (the patched kernel is the configured boot image). They match no
+journal event on the Pi. The cause is OPEN. Not excluded: something drawn at the
+stream's start, or load on the Mac or on the Pi's CPU 0 (all USB interrupts, and
+the web service is pinned there). The runtime drop-in is removed; nothing on the
+Pi changed.
+
+**INSTALLED 2026-12-21 on the Mac: `tools/diag/usb-drift-watch.py`** as the
+LaunchAgent `com.bryandimaio.usb-drift-watch`. It warns at 2 ms of drift and
+each 2 ms more, and records Mac load each minute and a Pi reading at a burst, an
+alert and once per stream. Replayed on the bad session it alerts at 21:41:49.
+When it fires, read `~/Library/Logs/USB-AoIP/drift-YYYYMMDD.jsonl` first.
