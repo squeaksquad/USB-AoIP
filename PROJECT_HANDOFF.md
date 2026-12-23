@@ -19943,3 +19943,37 @@ LaunchAgent `com.bryandimaio.usb-drift-watch`. It warns at 2 ms of drift and
 each 2 ms more, and records Mac load each minute and a Pi reading at a burst, an
 alert and once per stream. Replayed on the bad session it alerts at 21:41:49.
 When it fires, read `~/Library/Logs/USB-AoIP/drift-YYYYMMDD.jsonl` first.
+
+## 2026-12-22 — The playback gaps again, at the same drift; empty-packet trace staged
+
+**FOUND 2026-12-22 (operator heard glitching; 48 kHz).** All times EST. In the
+stream opened at 18:33:56, `out_holes` went from almost flat to about 11,250 a
+minute at 19:44:46 to 19:45:11, as drift passed 5.46 to 5.58 ms (5.48 ms on
+2026-12-21). The rate is again one hole every 256 frames. 56 empty packets in 96
+minutes; the owner showed no loss, resync, fault or net error. The day's streams
+of 45 minutes or more had 30 to 37 empty packets an hour. Not explained by "one
+buffer of drift": 95, 182 and 106 holes in the minutes ending 15:11:08, 15:12:08
+and 15:30:08, at about 2.4 and 3.3 to 3.6 ms.
+
+**HYPOTHESIS, from the 6.18.34 source, not measured.** Outside descriptor DMA,
+dwc2 arms one isochronous IN transfer at a time, from the previous one's
+completion interrupt. An interrupt or handler delayed by most of a 125 us
+microframe on CPU 0 would miss the next slot whatever `req_number` is. The host
+would get an empty packet, and the request would come back with -ENODATA.
+
+**STAGED 2026-12-22, NOT RUN: `tools/diag/usb-empty-trace.sh`** (c6897dc3) in
+`/home/bdimaio/usb-16x16-work/`. `light` records failed completions, to test
+whether they are the Mac's empty packets; `full` also keeps CPU 0's last ~0.3 s
+and saves it at each -ENODATA. Kernel tracepoints only, in its own tracefs
+instances. The reader `tools/diag/usb-empty-read.py` is tested on made-up trace
+text only. Run `check` first: no filter, trigger or event has been tried on the Pi.
+
+**MEASURED 2026-12-22, `usb-empty-trace.sh` c6897dc3 on the Pi: nothing to trace on
+a silent stream.** `check` accepted every event, filter and trigger. The stream was
+a small CoreAudio player sending zeros on USB-AoIP, 48 kHz, buffer 512, Pro Tools
+closed. `light` 22:20:02 to 22:40:02 and `full` 22:40:35 to 23:10:35 EST: no empty
+packet on the Mac, no failed completion on the Pi, no capture, `out_holes` still.
+At the afternoon's 30 to 37 an hour, 50 minutes would have had 25 to 31. So the
+empty packets need something this stream lacked (Mac load, Pro Tools, real audio and
+the 256 buffer all differed), and tracing itself did not cause any. The -ENODATA
+hypothesis is NOT tested. Next: `full` with a Pro Tools session playing at 256.
