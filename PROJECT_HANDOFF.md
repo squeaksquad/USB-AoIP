@@ -19977,3 +19977,19 @@ At the afternoon's 30 to 37 an hour, 50 minutes would have had 25 to 31. So the
 empty packets need something this stream lacked (Mac load, Pro Tools, real audio and
 the 256 buffer all differed), and tracing itself did not cause any. The -ENODATA
 hypothesis is NOT tested. Next: `full` with a Pro Tools session playing at 256.
+
+**MEASURED 2026-12-23, `full` c6897dc3 with Pro Tools (128, 48 kHz) and RX playing:
+again no empty packet.** 07:26:25 to 07:56:25 EST: none on the Mac (its system log
+agrees), no failed completion, no capture, `out_holes` still, drift 0.271 ms. The rate
+of 2026-12-22 would have given 15 to 18. So Pro Tools and RX playing do not bring it back
+by themselves; the -ENODATA hypothesis is still NOT tested.
+
+**FOUND 2026-12-23, a correlation only.** The Mac's `coreaudiod`, `usbaudiod` and
+`MHLinkServer` all restarted at 2026-12-22 21:12:36 to :37. The streams of 45 minutes or
+more before it had 30 to 37 empty packets an hour; about 81 minutes in three streams since
+had none. Against it: 14 and 20 minute windows before the restart were clean too. The Grid
+on the Pi is not needed (07:18 on 2026-12-22 was bad with it unplugged). USB-AoIP sits
+behind two USB 2.0 hubs on the Mac, the second shared with the Fireface UC, not tested as
+a factor.
+In the `full` runs the USB interrupt rate read about 21,015 a second against 21,850 to
+22,015 without it: the trace changes the timing a little.
