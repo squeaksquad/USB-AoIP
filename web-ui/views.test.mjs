@@ -169,6 +169,12 @@ test('System: the sample-rate switcher shows the offered rates, the running one 
   const busy = sampleRatePanel(state(createConfig(), {connected: true, sampleRate: sr({busy: true, note: {text: 'Switching to 96 kHz…', tone: 'busy'}})}));
   assert.equal([...busy.matchAll(/data-act="sample-rate"[^>]* disabled/g)].length, 4, 'every button off while a change is under way');
   assert.match(busy, /class="action-note tone-busy">Switching to 96 kHz…/);
+  // The Dante follow switch: drawn only when the service reports it.
+  assert.doesNotMatch(html, /dante-follow/);
+  const withFollow = f => sampleRatePanel(state(createConfig(), {connected: true, sampleRate: sr({follow: f})}));
+  assert.match(withFollow({available: true, on: true, reason: ''}), /data-act="dante-follow" aria-pressed="true"\s*>Follow: on</);
+  assert.match(withFollow({available: true, on: false, reason: ''}), /data-act="dante-follow" aria-pressed="false"\s*>Follow: off</);
+  assert.match(withFollow({available: false, on: false, reason: 'MADI <x>'}), /MADI &lt;x&gt;[\s\S]*data-act="dante-follow" aria-pressed="false" disabled/);
   // Nothing to switch between, not connected, or not offered (AES67, monitor role): no panel.
   assert.equal(sampleRatePanel(state(createConfig(), {connected: true, sampleRate: sr({rates: [48000]})})), '');
   assert.equal(sampleRatePanel(state(createConfig(), {connected: false, sampleRate: sr()})), '');

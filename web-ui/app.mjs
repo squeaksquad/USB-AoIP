@@ -10,7 +10,7 @@ import { resetBand } from './reset-band.mjs';
 import { getBus, applyBusLayout, setHeadphoneMode, setHeadphonePair, setHeadphoneMatrix, createHeadphoneBus, removeBus, setBusEqLink, setBusOutputs, speakerGroupSourceIds, addSpeakerSet, speakerSetSize, subShareChoices } from './buses.mjs';
 import { resetEq, setEqBypass, mirrorLinkedEq, exportEq, importEq } from './eq-tools.mjs';
 import { polarityNote } from './crossover-notes.mjs';
-import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, deviceModeLabel, formatRate, deviceName, fetchLogs, systemFacts, browserStore, piStore, POLL_MS, requestProfile, fetchApplyStatus, applyFinished, applyLine, applyStepLabel, profileChoices, APPLY_POLL_MS, compileDraft, compileOtherRates, runningRate, monitorEngine, presetSummary, requestPreset, removePreset, userPresets, userPresetCap, fetchMeters, METER_POLL_MS, liveState, requestLive, requestCommit, awaitReceipt, requestShutdown, requestReboot, requestRestartAudio, requestRestartClock, requestPtpTimestamps, requestRate, offeredRates, requestBundle, requestPassword, fetchSupportBundle, stackTerms, statusCards, meterRows, TAP_MAX_CHANNELS, preFaderBank, fetchMonitor, MonitorStream, postMonitor, requestMonitorLimits, requestMonitorReference, sourcesEngine, sourcesProblem, stripsEngine, stripsProblem, sourceBanks, sourceGrMap, usbReturnEngine, deviceIo, deviceUsbReturn, requestUsbReturn, danteRxProblem, danteTxEngine, deviceDanteTx, requestDanteTx, danteTxProblem } from './backend.mjs';
+import { readHealth, onAccessProblem, pageNotices, pillState, meterAbsence, deviceModeLabel, formatRate, deviceName, fetchLogs, systemFacts, browserStore, piStore, POLL_MS, requestProfile, fetchApplyStatus, applyFinished, applyLine, applyStepLabel, profileChoices, APPLY_POLL_MS, compileDraft, compileOtherRates, runningRate, monitorEngine, presetSummary, requestPreset, removePreset, userPresets, userPresetCap, fetchMeters, METER_POLL_MS, liveState, requestLive, requestCommit, awaitReceipt, requestShutdown, requestReboot, requestRestartAudio, requestRestartClock, requestPtpTimestamps, requestRate, requestDanteFollow, offeredRates, requestBundle, requestPassword, fetchSupportBundle, stackTerms, statusCards, meterRows, TAP_MAX_CHANNELS, preFaderBank, fetchMonitor, MonitorStream, postMonitor, requestMonitorLimits, requestMonitorReference, sourcesEngine, sourcesProblem, stripsEngine, stripsProblem, sourceBanks, sourceGrMap, usbReturnEngine, deviceIo, deviceUsbReturn, requestUsbReturn, danteRxProblem, danteTxEngine, deviceDanteTx, requestDanteTx, danteTxProblem } from './backend.mjs';
 import { confirmDialog, passwordProblem, actionNote, bundlePath, BUNDLE_FILE } from './actions.mjs';
 import { reduceMonitor, Overlay, patchKeys, monitorValues, MonitorSender, setPatch, patchKey, soloPress, mutePress, setLabels, controlRoom, safetyNotes, clampLevel, clampTrim, clampMax,
   monitorOffered, monitorKind, readGroups, saveGroups, addGroup, removeGroup, peakText, dbWords, ledRing, knobAngle, stateLine,
@@ -944,7 +944,7 @@ function viewState() {
     actions: Array.isArray(health?.control?.apply?.actions) ? health.control.apply.actions : [], actionNote: actionLocal || actionNote(current),
     safety: monitorKind(health, 'monitor-limits') && monitor ? {limits: monitor.limits, notes: safetyNotes(monitor.limits), note: safetyNote, busy: busyNow(), sources: monitor.version >= 2} : null,
     sampleRate: operatorRole(role) && health?.stack === 'dante' && choices.available && offeredRates(health).length > 1
-      ? {rates: offeredRates(health), rate: health?.audio?.sampleRate, note: rateNote, busy: busyNow()} : null,
+      ? {rates: offeredRates(health), rate: health?.audio?.sampleRate, note: rateNote, busy: busyNow(), follow: health?.danteFollow || null} : null,
     ptpTimestamps: operatorRole(role) && health?.clock?.timestamps?.changeable ? {...health.clock.timestamps, note: ptpTsNote, busy: busyNow()} : null,
     canApply: Boolean(health) && choices.available, applyReason: health && !choices.available ? (choices.reason || 'This device cannot switch presets.') : '',
     outage: terms().outage, presetRows: rowsNow(), editing: draftStoreName,
@@ -1451,6 +1451,28 @@ async function changeRate(rate) {
     rateNote = {text: `Sample rate set to ${to}.`, tone: 'ok'};
     toast(rateNote.text);
   } catch (e) { rateNote = {text: `Not changed: ${e.message}`, tone: 'bad'}; toast(rateNote.text); }
+  applyBusy = false;
+  await pollHealth();
+  render();
+}
+
+/** Whether the managed Dante devices follow the Pi's rate: takes effect at once,
+ *  no restart. Turning it on asks first, as a second controller would fight it. */
+async function changeFollow() {
+  const follow = health?.danteFollow;
+  if (!operatorRole(role) || !follow?.available || busyNow()) return;
+  const on = !follow.on;
+  if (on && !await ask({
+    title: 'Let the Pi set the Dante devices’ rate?',
+    text: 'After a rate change from the Mac’s USB-AoIP or this page, the Pi sets the managed Dante devices to match. Quit Dante Switcher on the Mac first: two rate controllers fight each other.',
+    ok: 'Turn on',
+  })) return;
+  applyBusy = true; rateNote = {text: 'Saving…', tone: 'busy'}; render();
+  try {
+    await requestDanteFollow(on);
+    rateNote = {text: `Dante devices follow: ${on ? 'on' : 'off'}.`, tone: 'ok'};
+  } catch (e) { rateNote = {text: `Not changed: ${e.message}`, tone: 'bad'}; }
+  toast(rateNote.text);
   applyBusy = false;
   await pollHealth();
   render();
@@ -2520,6 +2542,7 @@ function act(name, v, i) {
     case 'sf-lock': if (monitor) changeLimits({lock: !monitor.limits.lock}); return;
     case 'ptp-ts': changePtpTimestamps(v); return;
     case 'sample-rate': changeRate(Number(v)); return;
+    case 'dante-follow': changeFollow(); return;
     case 'preset-run': { const [kind, target] = v.split(';'); runPreset(kind, target); return; }
     case 'preset-open': openPreset(v); return;
     case 'preset-rename': renamePreset(v); return;

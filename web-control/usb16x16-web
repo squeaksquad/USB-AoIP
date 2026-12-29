@@ -90,7 +90,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse, parse_qs
 
-VERSION = "1.23.0"
+VERSION = "1.24.0"
 
 RUN_DIR = Path(os.environ.get("USB16X16_RUN_DIR", "/run/usb16x16"))
 DAEMON_API = os.environ.get("USB16X16_DAEMON_API", "http://127.0.0.1:8080")
@@ -1688,17 +1688,18 @@ class Collector:
         with self._lock:
             return self._snapshot
 
-    def snapshot_json(self, role: str, open_monitor: bool) -> bytes:
+    def snapshot_json(self, role: str, open_monitor: bool, follow: dict | None = None) -> bytes:
         with self._lock:
             snap = self._snapshot
             if snap is not self._health_cache_snap:
                 self._health_cache_snap = snap
                 self._health_cache_bytes = {}
-            key = (role, open_monitor)
+            key = (role, open_monitor, follow and (follow["available"], follow["on"], follow["reason"]))
             cached = self._health_cache_bytes.get(key)
             if cached is not None:
                 return cached
-        body = json.dumps({**snap, "access": {"role": role, "openMonitor": open_monitor}},
+        extra = {"danteFollow": follow} if follow else {}
+        body = json.dumps({**snap, **extra, "access": {"role": role, "openMonitor": open_monitor}},
                           separators=(",", ":")).encode("utf-8")
         with self._lock:
             if self._health_cache_snap is snap:
@@ -4705,12 +4706,56 @@ def sync_dante(body, collector):
     return control.synchronize(config, body, scan_dante, send, ready)
 
 
-def follow_usb(stop, collector, config, previous):
-    """Consume a new successful USB rate receipt once, never on startup."""
+class DanteFollow:
+    """Whether the managed Dante devices follow a USB or page rate change: the
+    operator's switch on System, kept in `path`. With no file, web.env's
+    USB_AOIP_DANTE_FOLLOW_USB decides, as before 1.24.0; a file that cannot be
+    read means off. It only turns following on or off: what may be sent, and to
+    which devices, stays in web.env (rate_control.policy)."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._lock = threading.Lock()
+        try:
+            saved = json.loads(read_monitor_file(path, 256))
+            self._on = isinstance(saved, dict) and saved.get("enabled") is True
+        except FileNotFoundError:
+            self._on = os.environ.get("USB_AOIP_DANTE_FOLLOW_USB") == "1"
+        except (OSError, ValueError) as error:
+            print(f"{path}: {error}; Dante follow is off", file=sys.stderr, flush=True)
+            self._on = False
+
+    def policy(self) -> dict:
+        config = discovery_modules()[1].policy(os.environ)
+        return {**config, "follow": config["enabled"] and self._on}
+
+    def state(self) -> dict | None:
+        """Health's danteFollow block; None off the Dante stack."""
+        if stack() != "dante":
+            return None
+        try:
+            config = self.policy()
+        except ImportError as error:
+            return {"available": False, "on": False, "reason": f"Rate control unavailable: {error}"}
+        return {"available": config["enabled"], "on": config["follow"], "reason": config["reason"]}
+
+    def set(self, enabled: bool) -> None:
+        with self._lock:
+            write_monitor_file(self.path, json.dumps({"enabled": enabled}).encode("ascii"))
+            self._on = enabled
+
+
+def follow_usb(stop, collector, config, previous, enabled=lambda: True):
+    """Consume a new successful USB rate receipt once, never on startup.
+    While `enabled` is false receipts are passed over, so turning following on
+    never acts on a change made while it was off."""
     _, control = discovery_modules()
     while not stop.wait(1):
         current = apply_state()["current"] or {}
         ident = current.get("id")
+        if not enabled():
+            previous = ident
+            continue
         rate = control.usb_event(current)
         if not ident or ident == previous or rate is None:
             continue
@@ -4754,6 +4799,8 @@ class Handler(BaseHTTPRequestHandler):
     monitor: "MonitorStore | None" = None
     # The event streams' wakeup (MonitorEvents); None: GET /api/monitor/events answers 503.
     monitor_events: "MonitorEvents | None" = None
+    # The Dante follow switch (DanteFollow); None until main() makes it.
+    follow: "DanteFollow | None" = None
 
     # ---- plumbing
 
@@ -5015,7 +5062,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
         elif route == "/api/health":
             # The shared snapshot is not touched: the access block is this request's.
-            self.send_json_bytes(self.collector.snapshot_json(self.role, self.open_monitor))
+            follow = self.follow.state() if self.follow and self.role == "operator" else None
+            self.send_json_bytes(self.collector.snapshot_json(self.role, self.open_monitor, follow))
         elif route == "/api/grid" and self.monitor:
             self.send_json({"ok": True, **read_grid(self.monitor)})
         elif route == "/api/meters":
@@ -5126,6 +5174,21 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, str(error))
                 finally:
                     _discovery_lock.release()
+        elif route == "/api/dante/follow" and self.follow:
+            body = self.small_body()
+            if body is None:
+                return
+            state = self.follow.state()
+            if set(body) != {"enabled"} or type(body["enabled"]) is not bool:
+                self.send_error_json(HTTPStatus.BAD_REQUEST, "Expected enabled, true or false")
+            elif not state or not state["available"]:
+                self.send_error_json(HTTPStatus.CONFLICT, state["reason"] if state else "Dante is not active")
+            else:
+                try:
+                    self.follow.set(body["enabled"])
+                    self.send_json({"ok": True, "danteFollow": self.follow.state()})
+                except OSError as error:
+                    self.send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, str(error))
         elif route == "/api/dante/discover":
             body = self.small_body()
             if body is None:
@@ -5139,7 +5202,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 try:
                     result = scan_dante()
-                    result["rateControl"] = discovery_modules()[1].policy(os.environ)
+                    result["rateControl"] = (self.follow.policy() if self.follow
+                                             else discovery_modules()[1].policy(os.environ))
                 except (ImportError, OSError, ValueError) as error:
                     self.send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, f"Discovery unavailable: {error}")
                 else:
@@ -6303,11 +6367,14 @@ def main() -> int:
                          name="usb-volume", daemon=True).start()
     threading.Thread(target=events.watch, args=(monitor_stop, lambda: monitor_signature(collector)),
                      name="monitor-events", daemon=True).start()
-    if stack() == "dante" and os.environ.get("USB_AOIP_DANTE_FOLLOW_USB") == "1":
-        config = discovery_modules()[1].policy(os.environ)
-        if config["follow"]:
+    follow = DanteFollow(Path(arguments.monitor_state_dir) / "dante-follow.json")
+    Handler.follow = follow
+    if stack() == "dante":
+        state = follow.state()
+        if state["available"]:
             previous = (apply_state()["current"] or {}).get("id")
-            threading.Thread(target=follow_usb, args=(monitor_stop, collector, config, previous),
+            threading.Thread(target=follow_usb,
+                             args=(monitor_stop, collector, follow.policy(), previous, lambda: follow.policy()["follow"]),
                              name="dante-follow", daemon=True).start()
 
     # systemd stops the service with SIGTERM: leave through the finally below,

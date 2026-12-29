@@ -19993,3 +19993,28 @@ behind two USB 2.0 hubs on the Mac, the second shared with the Fireface UC, not 
 a factor.
 In the `full` runs the USB interrupt rate read about 21,015 a second against 21,850 to
 22,015 without it: the trace changes the timing a little.
+
+## 2026-12-29 — MHLink as the main device; a page switch for Dante following
+
+**INSTALLED 2026-12-29 10:09:42 EST on `audio-dev`: web 1.24.0** (dfb0199d; page
+app 576a1232, backend b3cc6526, view-system 0ae4c87f), from 1.23.0 (674d50cd).
+System, Sample rate now has "Dante devices follow", on or off at once with no
+restart (POST /api/dante/follow, operator only). It is kept in
+`/var/lib/usb-aoip-monitor/dante-follow.json`; until first used, web.env's
+`USB_AOIP_DANTE_FOLLOW_USB` decides. It cannot arm the sender or choose devices:
+the clock and managed-ID settings stay in web.env. Applier unchanged. Copied by
+hand, not with install-access.sh; kept copies are `*.pre-1240` beside each of the
+four files. To roll back, put those back and restart `usb16x16-web`.
+access.sha256 re-pinned (b731235d). Page, web, discovery, access and render tests
+pass. The switch has not been clicked in a browser on the unit.
+
+**Rate control handed to the Mac.** The operator wants MHLink as the main device,
+which the Pi cannot see, so `USB_AOIP_DANTE_FOLLOW_USB=0` at 10:07:21 (previous file:
+`/etc/usb-aoip/web.env.pre-mhlink`) and DanteSwitcher.app is running again. Turn the
+page's switch on only with that app quit.
+
+**Clocking seen 2026-12-29 10:10 EST (Dante Controller).** `FF-PULSE-16-DX` leads
+with Clock Source External Clock and Sync to External on, so the 2026-12-20 setup
+(Clock Source Dante) is no longer in force. `USB_AOIP_DANTE_CLOCK=dante` is still in
+web.env, so the page's switch can be turned on, but it must stay off while the Pulse
+is on external clock. The ULN-2's own clock source was not checked.

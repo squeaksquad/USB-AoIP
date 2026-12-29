@@ -1152,6 +1152,8 @@ export const requestRestartClock = (fetchImpl = globalThis.fetch) => requestActi
 export const requestPtpTimestamps = (mode, fetchImpl = globalThis.fetch) => requestAction('/api/apply/ptp-timestamps', {mode: String(mode)}, 'Clock timestamps', fetchImpl);
 /** The operator's sample-rate switcher (web 1.23.0): one offered rate, queued as a page rate change. */
 export const requestRate = (rate, fetchImpl = globalThis.fetch) => requestAction('/api/apply/rate', {rate: Number(rate)}, 'Sample rate', fetchImpl);
+/** Whether the managed Dante devices follow a USB or page rate change (web 1.24.0). */
+export const requestDanteFollow = (enabled, fetchImpl = globalThis.fetch) => requestAction('/api/dante/follow', {enabled: Boolean(enabled)}, 'Dante follow', fetchImpl);
 export const requestBundle = (fetchImpl = globalThis.fetch) => requestAction('/api/apply/bundle', {}, 'Support bundle', fetchImpl);
 /** The password goes to the service, which hashes it; it is never kept by the page. */
 export const requestPassword = (password, fetchImpl = globalThis.fetch) => requestAction('/api/apply/password', {password: String(password)}, 'Password', fetchImpl);

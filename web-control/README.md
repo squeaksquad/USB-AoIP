@@ -706,8 +706,14 @@ the browser. No settings are installed by default.
   heartbeat IDs, leader first, followed by remote hardware followers. Omit
   this Pi, DVS and any unmanaged devices. Only standard hardware port 8700
   is supported. An absent or invalid list keeps writes disabled.
-* USB_AOIP_DANTE_FOLLOW_USB defaults off. Only `1` with both prerequisites
-  starts a worker for newly completed USB-origin rate changes. It ignores
+* USB_AOIP_DANTE_FOLLOW_USB is the starting value of the page's switch
+  (System, Sample rate, "Dante devices follow", web 1.24.0) and defaults off.
+  Once the switch is used, `dante-follow.json` in the monitor state directory
+  decides instead and this setting is ignored; an unreadable file means off.
+  POST /api/dante/follow `{"enabled": bool}` sets it, operator only, at once
+  and with no restart, and is refused without both prerequisites above. Off
+  does not stop a sync already running. When on, a worker acts on newly
+  completed USB- and page-origin rate changes. It ignores
   the existing receipt on startup, rollbacks, Dante changes and stale events.
   Results go to the web journal. Manual sync is available after a missed
   event. Removing the clock setting and restarting web disables both paths.

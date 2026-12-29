@@ -1,6 +1,13 @@
 # Next-session pickup prompt
 
-## Start here — 2026-12-20
+## Start here — 2026-12-29
+
+Web is **1.24.0** (System has a "Dante devices follow" switch). The Pi's following is
+**off** and `DanteSwitcher.app` on the Mac controls the rate, with MHLink as the main
+device: the handoff's 2026-12-29 entry. This replaces what the 2026-12-20 section
+below says about `USB_AOIP_DANTE_FOLLOW_USB=1` and keeping the app quit.
+
+## Earlier — 2026-12-20
 
 Read the 2026-12-19 / 2026-12-20 entry at the end of [the handoff](../PROJECT_HANDOFF.md).
 The installed stack on `aoip` (`audio-dev`) is owner `3fc13d28` (−96 dB floor,

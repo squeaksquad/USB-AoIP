@@ -97,6 +97,55 @@ class DiscoveryTests(base.ServerCase):
             self.web.follow_usb(stop, None, config, "old")
             sync.assert_called_once_with({"leader": "leader", "devices": config["managed"], "rate": 96000}, None)
 
+    def test_follow_off_passes_receipts_over(self):
+        from unittest.mock import Mock
+        import time
+        stop = Mock()
+        stop.wait.side_effect = [False, False, False, True]
+        def state(ident):
+            return {"current": {"id": ident, "kind": "rate", "state": "done",
+                                "finishedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                "rate": {"from": 48000, "to": 96000, "source": "usb"}}}
+        enabled = Mock(side_effect=[False, True, True])
+        config = {"managed": ["leader"]}
+        with patch.object(self.web, "apply_state", side_effect=[state("a"), state("a"), state("b")]), \
+                patch.object(self.web, "sync_dante") as sync:
+            self.web.follow_usb(stop, None, config, "old", enabled)
+            sync.assert_called_once()   # b only: a was made while it was off
+
+    def test_follow_switch(self):
+        import tempfile
+        from pathlib import Path
+        self.web._stack['name'] = 'dante'
+        leader = "0200000000010000"
+        env = {"USB_AOIP_DANTE_CLOCK": "dante", "USB_AOIP_DANTE_MANAGED": leader, "USB_AOIP_DANTE_FOLLOW_USB": "1"}
+        def post(body, auth=True):
+            code, _, data = self.call('POST', '/api/dante/follow', headers=base.CHANGE, body=json.dumps(body).encode(), auth=auth)
+            return code, data
+        def health(auth=True):
+            return json.loads(self.call('GET', '/api/health', auth=auth)[2]).get("danteFollow")
+        with tempfile.TemporaryDirectory() as d, patch.dict(self.web.os.environ, env):
+            path = Path(d) / "dante-follow.json"
+            with patch.object(self.web.Handler, 'follow', self.web.DanteFollow(path)):
+                self.assertEqual(health(), {"available": True, "on": True, "reason": ""})   # web.env, no file yet
+                self.assertEqual(post({"enabled": False}, auth=False)[0], 401)
+                for bad in ({}, {"enabled": 0}, {"enabled": True, "devices": []}):
+                    self.assertEqual(post(bad)[0], 400)
+                self.assertEqual(post({"enabled": False})[0], 200)
+                self.assertFalse(health()["on"])                       # at once, past the health cache
+                self.assertFalse(self.web.DanteFollow(path).policy()["follow"])   # kept, over web.env
+                self.web.Handler.open_monitor = True
+                self.assertIsNone(health(auth=False))                  # not the monitor role's
+                with patch.dict(self.web.os.environ, {"USB_AOIP_DANTE_CLOCK": "madi"}):
+                    self.assertEqual(post({"enabled": True})[0], 409)  # the page cannot arm the sender
+                self.assertEqual(post({"enabled": True})[0], 200)
+                self.assertTrue(health()["on"])
+                self.web._stack['name'] = 'aes67'
+                self.assertIsNone(health())
+                self.assertEqual(post({"enabled": True})[0], 409)
+            path.write_text("nonsense")
+            self.assertFalse(self.web.DanteFollow(path).policy()["follow"])
+
     def test_follow_a_page_receipt_too(self):
         from unittest.mock import Mock
         import time

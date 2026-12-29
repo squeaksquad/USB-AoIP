@@ -122,18 +122,24 @@ export function clockTimestampsPanel(S) {
  * The operator's sample-rate switcher: drawn on a Dante unit whose service
  * offers more than one rate and can apply (S.sampleRate set by app.mjs). The
  * running rate is pressed; every button is off while a change is under way.
- * S.sampleRate = {rates, rate, busy, note}.
+ * S.sampleRate = {rates, rate, busy, note, follow}; follow is health's danteFollow
+ * ({available, on, reason}), null from a service older than 1.24.0.
  */
 export function sampleRatePanel(S) {
   const sr = S.sampleRate;
   if (!S.connected || !sr || !Array.isArray(sr.rates) || sr.rates.length < 2) return '';
   const label = rate => `${Number((rate / 1000).toFixed(1))} kHz`;
+  const f = sr.follow;
+  const follow = !f ? '' : `<div class="row-head split"><div><strong class="title">Dante devices follow</strong> <span class="muted">${f.available
+    ? 'When on, the Pi sets the managed Dante devices after a rate change from the Mac’s USB-AoIP or this page. Turn it off while Dante Switcher runs on the Mac: only one may control the rate.'
+    : esc(f.reason || 'Rate control is not set up on this device.')}</span></div>
+      <button type="button" class="toggle" data-act="dante-follow" ${pressed(f.on)} ${disabledAttr(!f.available || Boolean(sr.busy))}>${f.on ? 'Follow: on' : 'Follow: off'}</button></div>`;
   return `<section class="panel" id="sample-rate-panel" aria-label="Sample rate">
     <div class="row-head split"><div><strong class="title">Sample rate</strong> <span class="muted">Switching restarts audio (${esc(S.outage)}) and asks the Mac’s USB-AoIP to follow, and the Dante devices too when Follow is on.</span></div>
       <span role="status" class="action-note${sr.note ? ` tone-${esc(sr.note.tone)}` : ''}">${esc(sr.note?.text || '')}</span></div>
     <div class="toolbar" role="group" aria-label="Sample rate">${sr.rates.map(rate =>
       `<button type="button" data-act="sample-rate" data-v="${rate}" ${pressed(sr.rate === rate)} ${disabledAttr(Boolean(sr.busy))}>${esc(label(rate))}</button>`
-    ).join('')}</div></section>`;
+    ).join('')}</div>${follow}</section>`;
 }
 
 export function systemView(S) {
@@ -412,7 +418,7 @@ export function rateControlPanel(scan, ui = {}) {
   const choices = `<option value="">Pi’s rate${plan.actual ? ' (' + khz(plan.actual) + ')' : ''}</option>` +
     PREVIEW_RATES.map(r => `<option value="${r}" ${ui.preview === r ? 'selected' : ''}>${khz(r)}</option>`).join('');
   const state = rc.enabled
-    ? `<p class="muted">The Pi follows the Mac over USB. Follow: ${rc.follow ? 'on' : 'off'} (set on the device).</p>`
+    ? `<p class="muted">The Pi follows the Mac over USB. Follow: ${rc.follow ? 'on' : 'off'} when scanned (change it under Sample rate).</p>`
     : `<p class="warn-text">Rate control is off${rc.reason ? '. ' + esc(rc.reason) : ''}${!rc.managed?.length ? ' The preview includes all remote devices.' : ''}</p>`;
   let action = '';
   if (plan.preview) action = '<p class="muted">Preview only. A hypothetical rate is never sent.</p>';
