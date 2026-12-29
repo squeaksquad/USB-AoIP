@@ -17,8 +17,8 @@ jobs:
     name: Web UI and DSP compiler (node --test)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 25
       - run: node --test web-ui/*.test.mjs
@@ -28,8 +28,8 @@ jobs:
     name: Web control and Dante tools (unittest)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
       - name: web-control
@@ -47,7 +47,7 @@ jobs:
     env:
       CXXFLAGS_STRICT: -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: DSP core (cmake, ctest)
         run: |
           cmake -S dsp-core -B build/dsp-core -DCMAKE_BUILD_TYPE=Release
@@ -102,7 +102,7 @@ jobs:
     name: Start wrapper and start check (bash)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: bash dante/service/test-dante-start.sh
       - run: bash dante/service/test-dante-start.sh transport
       - run: bash dante/service/test-dante-startcheck.sh
@@ -112,7 +112,7 @@ jobs:
     name: Installer render test (development unit reproduces the point of record)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # test-access.sh reads the development unit's files from the tag layout-2026-11-01
       - run: bash install/test-render.sh
@@ -148,7 +148,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo apt-get update -q && sudo apt-get install -y -q build-essential cmake pkg-config libasound2-dev curl git patch
       - run: USB_AOIP_JOBS=4 install/install.sh build --build-dir "$RUNNER_TEMP/usb-aoip-build"
       - name: The same with the draft Statime port-state patch (PTP_STATE=1), to prove it applies and compiles
@@ -164,7 +164,7 @@ jobs:
     container: debian:trixie
     steps:
       - run: apt-get update -q && apt-get install -y -q ca-certificates curl gnupg git patch perl kmod
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Raspberry Pi package archive
         run: |
           # The archive's current keyring is its own package; the key file on the
